@@ -1,1074 +1,488 @@
 #include "visualizer.hpp"
 
-#include "apu.hpp"
-#include "bus.hpp"
-#include "cpu.hpp"
-#include "ppu.hpp"
+#include "dsp1.hpp"
+#include "sa1.hpp"
+#include "superfx.hpp"
+#include "system.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
+#include <complex>
+#include <cstdarg>
 #include <cstdio>
-#include <cstring>
+
+using ui::FontId;
+using ui::Rect;
 
 namespace {
-constexpr int kPrettyGlyphWidth = 5;
-constexpr int kPrettyGlyphHeight = 7;
-constexpr int kPrettyGlyphAdvance = 6;
 
-static const uint32_t MINI_FONT[] = {
-    0x000000,0x448400,0xAA0000,0xAEAEA0,0x4E6E40,0xA26480,0x4A4AC0,0x440000,
-    0x248840,0x844820,0x0A4A00,0x04E400,0x000480,0x00E000,0x000040,0x224880,
-    0xEAAE00,0x4C4E00,0xE2E8E0,0xE2E2E0,0xAAE220,0xE8E2E0,0xE8EAE0,0xE22220,
-    0xEAEAE0,0xEAE2E0,0x040400,0x040480,0x248420,0x0E0E00,0x842480,0xE24040,
-    0x4AEA40,0x4AEAA0,0xCACAC0,0x688860,0xCAAAAC,0xE8C8E0,0xE8C880,0x68AA60,
-    0xAAEAA0,0xE444E0,0x222A40,0xAACAA0,0x8888E0,0xAEEAA0,0xAEEEA0,0x4AAA40,
-    0xCAC880,0x4AAE60,0xCACAA0,0x684260,0xE44440,0xAAAA40,0xAAA440,0xAAEEA0,
-    0xAA4AA0,0xAA4440,0xE248E0,0xC88C00,0x884220,0xC22C00,0x4A0000,0x0000E0,
-    0x840000,0x06AA60,0x88CAC0,0x068860,0x226A60,0x04E860,0x24E440,0x06A620,
-    0x88CAA0,0x404440,0x20224C,0x88ACA0,0xC444E0,0x0AEEA0,0x0CAAA0,0x04AA40,
-    0x0CAC80,0x06A620,0x068880,0x0E82E0,0x4E44E0,0x0AAA60,0x0AAA40,0x0AEEA0,
-    0x0A44A0,0x0AA620,0x0E24E0,0x648460,0x444440,0xC424C0,0x05A000,0x000000,
-};
-
-struct PrettyGlyph {
-    char ch;
-    const char* rows[kPrettyGlyphHeight];
-};
-
-static const PrettyGlyph PRETTY_FONT[] = {
-    {'A', {" ### ","#   #","#   #","#####","#   #","#   #","#   #"}},
-    {'B', {"#### ","#   #","#   #","#### ","#   #","#   #","#### "}},
-    {'C', {" ### ","#   #","#    ","#    ","#    ","#   #"," ### "}},
-    {'D', {"#### ","#   #","#   #","#   #","#   #","#   #","#### "}},
-    {'E', {"#####","#    ","#    ","#### ","#    ","#    ","#####"}},
-    {'F', {"#####","#    ","#    ","#### ","#    ","#    ","#    "}},
-    {'G', {" ####","#    ","#    ","# ###","#   #","#   #"," ####"}},
-    {'H', {"#   #","#   #","#   #","#####","#   #","#   #","#   #"}},
-    {'I', {"#####","  #  ","  #  ","  #  ","  #  ","  #  ","#####"}},
-    {'J', {"#####","    #","    #","    #","#   #","#   #"," ### "}},
-    {'K', {"#   #","#  # ","# #  ","##   ","# #  ","#  # ","#   #"}},
-    {'L', {"#    ","#    ","#    ","#    ","#    ","#    ","#####"}},
-    {'M', {"#   #","## ##","# # #","# # #","#   #","#   #","#   #"}},
-    {'N', {"#   #","##  #","# # #","#  ##","#   #","#   #","#   #"}},
-    {'O', {" ### ","#   #","#   #","#   #","#   #","#   #"," ### "}},
-    {'P', {"#### ","#   #","#   #","#### ","#    ","#    ","#    "}},
-    {'Q', {" ### ","#   #","#   #","#   #","# # #","#  ##"," ####"}},
-    {'R', {"#### ","#   #","#   #","#### ","# #  ","#  # ","#   #"}},
-    {'S', {" ####","#    ","#    "," ### ","    #","    #","#### "}},
-    {'T', {"#####","  #  ","  #  ","  #  ","  #  ","  #  ","  #  "}},
-    {'U', {"#   #","#   #","#   #","#   #","#   #","#   #"," ### "}},
-    {'V', {"#   #","#   #","#   #","#   #","#   #"," # # ","  #  "}},
-    {'W', {"#   #","#   #","#   #","# # #","# # #","## ##","#   #"}},
-    {'X', {"#   #","#   #"," # # ","  #  "," # # ","#   #","#   #"}},
-    {'Y', {"#   #","#   #"," # # ","  #  ","  #  ","  #  ","  #  "}},
-    {'Z', {"#####","    #","   # ","  #  "," #   ","#    ","#####"}},
-    {'0', {" ### ","#   #","#  ##","# # #","##  #","#   #"," ### "}},
-    {'1', {"  #  "," ##  ","  #  ","  #  ","  #  ","  #  ","#####"}},
-    {'2', {" ### ","#   #","    #","   # ","  #  "," #   ","#####"}},
-    {'3', {" ### ","#   #","    #"," ### ","    #","#   #"," ### "}},
-    {'4', {"   # ","  ## "," # # ","#  # ","#####","   # ","   # "}},
-    {'5', {"#####","#    ","#    ","#### ","    #","#   #"," ### "}},
-    {'6', {" ### ","#   #","#    ","#### ","#   #","#   #"," ### "}},
-    {'7', {"#####","    #","   # ","  #  "," #   "," #   "," #   "}},
-    {'8', {" ### ","#   #","#   #"," ### ","#   #","#   #"," ### "}},
-    {'9', {" ### ","#   #","#   #"," ####","    #","#   #"," ### "}},
-    {'.', {"     ","     ","     ","     ","     "," ##  "," ##  "}},
-    {'/', {"    #","   # ","   # ","  #  "," #   "," #   ","#    "}},
-    {'-', {"     ","     ","     ","#####","     ","     ","     "}},
-    {':', {"     "," ##  "," ##  ","     "," ##  "," ##  ","     "}},
-    {'+', {"     ","  #  ","  #  ","#####","  #  ","  #  ","     "}},
-    {',', {"     ","     ","     ","     "," ##  "," ##  "," #   "}},
-    {'!', {"  #  ","  #  ","  #  ","  #  ","  #  ","     ","  #  "}},
-    {'?', {" ### ","#   #","    #","   # ","  #  ","     ","  #  "}},
-    {'(', {"   # ","  #  "," #   "," #   "," #   ","  #  ","   # "}},
-    {')', {" #   ","  #  ","   # ","   # ","   # ","  #  "," #   "}},
-    {' ', {"     ","     ","     ","     ","     ","     ","     "}},
-};
-
-const PrettyGlyph* findPrettyGlyph(char ch) {
-    for (const PrettyGlyph& glyph : PRETTY_FONT) {
-        if (glyph.ch == ch) return &glyph;
-    }
-    return nullptr;
+std::string fmt(const char* f, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(buf, sizeof buf, f, ap);
+    va_end(ap);
+    return buf;
 }
 
-void drawChar(uint32_t* pixels, int stride, int height, int cx, int cy, char ch, uint32_t color) {
-    if (const PrettyGlyph* glyph = findPrettyGlyph(ch)) {
-        for (int y = 0; y < kPrettyGlyphHeight; y++) {
-            for (int x = 0; x < kPrettyGlyphWidth; x++) {
-                if (glyph->rows[y][x] == ' ') continue;
-                const int px = cx + x;
-                const int py = cy + y;
-                if (px >= 0 && px < stride && py >= 0 && py < height) {
-                    pixels[py * stride + px] = color;
-                }
-            }
-        }
-        return;
-    }
+uint32_t heatColor(int v) {
+    // black -> blue -> green -> yellow -> white
+    v = std::clamp(v, 0, 255);
+    if (v < 64) return 0xFF000000u | (uint32_t)(v * 3);
+    if (v < 128) return 0xFF000000u | ((uint32_t)((v - 64) * 4) << 8) | (uint32_t)(192 - (v - 64) * 3);
+    if (v < 192) return 0xFF000000u | ((uint32_t)((v - 128) * 4) << 16) | 0xFF00u;
+    return 0xFFFFFF00u | (uint32_t)((v - 192) * 4);
+}
 
-    if (ch < 32 || ch > 127) return;
-    const uint32_t glyph = MINI_FONT[ch - 32];
-    for (int y = 0; y < 6; y++) {
-        for (int x = 0; x < 4; x++) {
-            if (((glyph >> (23 - (y * 4 + x))) & 1u) == 0) continue;
-            const int px = cx + x;
-            const int py = cy + y;
-            if (px >= 0 && px < stride && py >= 0 && py < height) {
-                pixels[py * stride + px] = color;
+void fft(std::vector<std::complex<float>>& a) {
+    const std::size_t n = a.size();
+    for (std::size_t i = 1, j = 0; i < n; ++i) {
+        std::size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (std::size_t len = 2; len <= n; len <<= 1) {
+        const float ang = -6.2831853f / (float)len;
+        const std::complex<float> wl(std::cos(ang), std::sin(ang));
+        for (std::size_t i = 0; i < n; i += len) {
+            std::complex<float> w(1);
+            for (std::size_t k = 0; k < len / 2; ++k) {
+                const auto u = a[i + k], v = a[i + k + len / 2] * w;
+                a[i + k] = u + v;
+                a[i + k + len / 2] = u - v;
+                w *= wl;
             }
         }
     }
 }
 
-bool pointInRect(int x, int y, const SDL_Rect& rect) {
-    return x >= rect.x && y >= rect.y && x < rect.x + rect.w && y < rect.y + rect.h;
+} // namespace
+
+void Visualizer::blackBox(Rect r) {
+    canvas.fill(r, 0xFF000000u);
+    canvas.bevel({r.x - 2, r.y - 2, r.w + 4, r.h + 4}, *ctx.theme, true);
 }
 
-SDL_Point logicalPointFromWindow(int logical_w, int logical_h, int x, int y) {
-    if (logical_w <= 0 || logical_h <= 0) return {-1, -1};
-    if (x < 0 || x >= logical_w || y < 0 || y >= logical_h) return {-1, -1};
-    return {x, y};
+void Visualizer::textLines(Rect r, const std::vector<std::string>& lines, FontId f) {
+    const int lh = ui::Canvas::lineHeight(f);
+    canvas.pushClip(r);
+    for (std::size_t i = 0; i < lines.size(); ++i) canvas.text(r.x, r.y + (int)i * lh, lines[i], ctx.theme->text, f);
+    canvas.popClip();
 }
 
-constexpr SDL_Rect kFullscreenButton{760, 20, 176, 30};
-constexpr std::array<SDL_Rect, 4> kTabRects = {{
-    SDL_Rect{24, 20, 88, 30},
-    SDL_Rect{124, 20, 88, 30},
-    SDL_Rect{224, 20, 88, 30},
-    SDL_Rect{324, 20, 88, 30},
-}};
-constexpr SDL_Rect kResolutionLabelRect{414, 80, 42, 12};
-constexpr std::array<SDL_Rect, 2> kResolutionRects = {{
-    SDL_Rect{464, 74, 52, 22},
-    SDL_Rect{522, 74, 52, 22},
-}};
-constexpr std::array<const char*, 2> kResolutionLabels = {{
-    "LOW",
-    "MID",
-}};
-constexpr uint32_t kVizBackground = 0xFF000000u;
-constexpr uint32_t kVizGrid = 0xFF050505u;
-constexpr uint32_t kVizPanelFill = 0xFF060606u;
-constexpr uint32_t kVizPanelAltFill = 0xFF0C0C0Cu;
-constexpr uint32_t kVizBorder = 0xFF808080u;
-constexpr uint32_t kVizBorderActive = 0xFFFFFFFFu;
-constexpr uint32_t kVizText = 0xFFFFFFFFu;
-constexpr uint32_t kVizTextSoft = 0xFFD8D8D8u;
-constexpr uint32_t kVizTextMuted = 0xFF9A9A9Au;
-constexpr uint32_t kVizAxis = 0xFF2A2A2Au;
-
-struct SpectrogramPreset {
-    int width;
-    int height;
-    int window_size;
-};
-
-SpectrogramPreset presetForResolution(Visualizer::SpectrogramResolution resolution) {
-    switch (resolution) {
-    case Visualizer::SpectrogramResolution::Low:
-        return {320, 180, 256};
-    case Visualizer::SpectrogramResolution::Medium:
-    default:
-        return {480, 224, 384};
-    }
-}
-
-const char* labelForResolution(Visualizer::SpectrogramResolution resolution) {
-    return kResolutionLabels[std::min<std::size_t>(1, (std::size_t)resolution)];
-}
-}
-
-Visualizer::Visualizer() {
-    pixels.fill(kVizBackground);
-    setSpectrogramResolution(SpectrogramResolution::Low);
-}
-
-Visualizer::~Visualizer() {
-    destroy();
-}
-
-bool Visualizer::init() {
-    window = SDL_CreateWindow("Super Furamicom Visualizer",
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        WIN_W, WIN_H, SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
-    if (!window) return false;
-    SDL_GetWindowPosition(window, &windowed_bounds.x, &windowed_bounds.y);
-    SDL_GetWindowSize(window, &windowed_bounds.w, &windowed_bounds.h);
-    SDL_SetWindowMinimumSize(window, MIN_W, MIN_H);
-
-    renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
-    if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
-    if (!renderer) {
-        SDL_DestroyWindow(window);
-        window = nullptr;
-        return false;
-    }
-    SDL_RenderSetLogicalSize(renderer, WIN_W, WIN_H);
-    refreshScaleMode();
-    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
-        SDL_TEXTUREACCESS_STREAMING, WIN_W, WIN_H);
-    if (!texture) {
-        destroy();
-        return false;
-    }
-
-    return true;
-}
-
-void Visualizer::show() {
-    if (!window) return;
-    SDL_ShowWindow(window);
-}
-
-void Visualizer::setFullscreen(bool enable) {
-    if (!window || fullscreen == enable) return;
-
-    if (enable) {
-        SDL_GetWindowPosition(window, &windowed_bounds.x, &windowed_bounds.y);
-        SDL_GetWindowSize(window, &windowed_bounds.w, &windowed_bounds.h);
-        if (SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP) == 0) {
-            fullscreen = true;
-            refreshScaleMode();
+void Visualizer::heatmap(Rect r, const uint8_t* data, std::size_t size) {
+    blackBox(r);
+    if (!data || !size || r.w <= 0 || r.h <= 0) return;
+    const std::size_t cells = (std::size_t)r.w * r.h;
+    for (int y = 0; y < r.h; ++y)
+        for (int x = 0; x < r.w; ++x) {
+            const std::size_t i = ((std::size_t)y * r.w + x) * size / cells;
+            const uint8_t v = data[std::min(i, size - 1)];
+            canvas.pixel(r.x + x, r.y + y, v ? heatColor(64 + v * 3 / 4) : 0xFF000000u);
         }
-        return;
-    }
-
-    if (SDL_SetWindowFullscreen(window, 0) == 0) {
-        fullscreen = false;
-        SDL_SetWindowPosition(window, windowed_bounds.x, windowed_bounds.y);
-        SDL_SetWindowSize(window, windowed_bounds.w, windowed_bounds.h);
-        refreshScaleMode();
-    }
 }
 
-void Visualizer::placeBeside(SDL_Window* anchor, int gap) {
-    if (!window || !anchor) return;
-
-    int anchor_x = 0;
-    int anchor_y = 0;
-    int anchor_w = 0;
-    int anchor_h = 0;
-    SDL_GetWindowPosition(anchor, &anchor_x, &anchor_y);
-    SDL_GetWindowSize(anchor, &anchor_w, &anchor_h);
-
-    SDL_Rect usable_bounds{};
-    const int display_index = SDL_GetWindowDisplayIndex(anchor);
-    const bool have_bounds = display_index >= 0 &&
-        SDL_GetDisplayUsableBounds(display_index, &usable_bounds) == 0;
-
-    int target_x = anchor_x + anchor_w + gap;
-    int target_y = anchor_y;
-
-    if (have_bounds) {
-        if (target_x + WIN_W > usable_bounds.x + usable_bounds.w) {
-            target_x = anchor_x - WIN_W - gap;
-        }
-        if (target_x < usable_bounds.x) {
-            target_x = std::max(usable_bounds.x, usable_bounds.x + (usable_bounds.w - WIN_W) / 2);
-        }
-        target_y = std::clamp(target_y, usable_bounds.y,
-            usable_bounds.y + std::max(0, usable_bounds.h - WIN_H));
-    }
-
-    SDL_SetWindowPosition(window, target_x, target_y);
-}
-
-void Visualizer::destroy() {
-    fullscreen = false;
-    if (texture) {
-        SDL_DestroyTexture(texture);
-        texture = nullptr;
-    }
-    if (renderer) {
-        SDL_DestroyRenderer(renderer);
-        renderer = nullptr;
-    }
-    if (window) {
-        SDL_DestroyWindow(window);
-        window = nullptr;
-    }
-}
-
-uint32_t Visualizer::getWindowID() const {
-    return window ? SDL_GetWindowID(window) : 0;
-}
-
-bool Visualizer::processEvent(const SDL_Event& e) {
-    if (!window) return false;
-    const uint32_t wid = SDL_GetWindowID(window);
-
-    if (e.type == SDL_WINDOWEVENT && e.window.windowID == wid) {
-        if (e.window.event == SDL_WINDOWEVENT_CLOSE) {
-            destroy();
-            return false;
-        }
-        if (!fullscreen &&
-            (e.window.event == SDL_WINDOWEVENT_MOVED ||
-             e.window.event == SDL_WINDOWEVENT_RESIZED ||
-             e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)) {
-            SDL_GetWindowPosition(window, &windowed_bounds.x, &windowed_bounds.y);
-            SDL_GetWindowSize(window, &windowed_bounds.w, &windowed_bounds.h);
-            refreshScaleMode();
-        }
-    }
-
-    if (e.type == SDL_KEYDOWN && e.key.windowID == wid) {
-        switch (e.key.keysym.sym) {
-        case SDLK_1: active_panel = 0; break;
-        case SDLK_2: active_panel = 1; break;
-        case SDLK_3: active_panel = 2; break;
-        case SDLK_4: active_panel = 3; break;
-        case SDLK_TAB: active_panel = (active_panel + 1) % 4; break;
-        case SDLK_MINUS:
-        case SDLK_KP_MINUS:
-            if (active_panel == 2) {
-                const int index = std::max(0, (int)spectrogram_resolution - 1);
-                setSpectrogramResolution((SpectrogramResolution)index);
-            }
-            break;
-        case SDLK_EQUALS:
-        case SDLK_KP_PLUS:
-            if (active_panel == 2) {
-                const int index = std::min(1, (int)spectrogram_resolution + 1);
-                setSpectrogramResolution((SpectrogramResolution)index);
-            }
-            break;
-        case SDLK_F11:
-            setFullscreen(!fullscreen);
-            break;
-        case SDLK_RETURN:
-            if ((e.key.keysym.mod & KMOD_ALT) != 0) {
-                setFullscreen(!fullscreen);
-            }
-            break;
-        default: break;
-        }
-    }
-
-    if (e.type == SDL_MOUSEBUTTONDOWN &&
-        e.button.windowID == wid &&
-        e.button.button == SDL_BUTTON_LEFT) {
-        const SDL_Point point = toLogicalPoint(e.button.x, e.button.y);
-        if (point.x >= 0 && point.y >= 0) {
-            handleClick(point.x, point.y);
-        }
-    }
-
-    return true;
-}
-
-SDL_Point Visualizer::toLogicalPoint(int window_x, int window_y) const {
-    return logicalPointFromWindow(WIN_W, WIN_H, window_x, window_y);
-}
-
-void Visualizer::handleClick(int x, int y) {
-    for (int i = 0; i < (int)kTabRects.size(); i++) {
-        if (pointInRect(x, y, kTabRects[(std::size_t)i])) {
-            active_panel = i;
-            return;
-        }
-    }
-
-    if (pointInRect(x, y, kFullscreenButton)) {
-        setFullscreen(!fullscreen);
-        return;
-    }
-
-    if (active_panel != 2) return;
-
-    for (int i = 0; i < (int)kResolutionRects.size(); i++) {
-        if (pointInRect(x, y, kResolutionRects[(std::size_t)i])) {
-            setSpectrogramResolution((SpectrogramResolution)i);
-            return;
-        }
-    }
-}
-
-void Visualizer::refreshScaleMode() {
-    if (!renderer || !window) return;
-    int window_w = 0;
-    int window_h = 0;
-    SDL_GetWindowSize(window, &window_w, &window_h);
-    const SDL_bool integer_scale = (window_w >= WIN_W && window_h >= WIN_H) ? SDL_TRUE : SDL_FALSE;
-    SDL_RenderSetIntegerScale(renderer, integer_scale);
-}
-
-float Visualizer::clamp01(float value) {
-    if (!std::isfinite(value)) return 0.0f;
-    return std::clamp(value, 0.0f, 1.0f);
-}
-
-void Visualizer::setSpectrogramResolution(SpectrogramResolution resolution) {
-    spectrogram_resolution = resolution;
-    const SpectrogramPreset preset = presetForResolution(resolution);
-    spectrogram_w = preset.width;
-    spectrogram_h = preset.height;
-    spectrogram_window = preset.window_size;
-    spectrogram_head = 0;
-    last_audio_frame = 0;
-    spectrogram.assign((size_t)spectrogram_w * spectrogram_h, kVizBackground);
-}
-
-uint32_t Visualizer::lerpColor(uint32_t a, uint32_t b, float t) {
-    t = clamp01(t);
-    auto lerp = [t](int lhs, int rhs) {
-        return lhs + (int)((rhs - lhs) * t);
-    };
-
-    const int ar = (a >> 16) & 0xFF;
-    const int ag = (a >> 8) & 0xFF;
-    const int ab = a & 0xFF;
-    const int br = (b >> 16) & 0xFF;
-    const int bg = (b >> 8) & 0xFF;
-    const int bb = b & 0xFF;
-    return 0xFF000000u |
-           ((uint32_t)lerp(ar, br) << 16) |
-           ((uint32_t)lerp(ag, bg) << 8) |
-           (uint32_t)lerp(ab, bb);
-}
-
-uint32_t Visualizer::heatColor(float t) {
-    static const uint32_t kStops[] = {
-        0xFF04030A, 0xFF1C1241, 0xFF6D0A77, 0xFFD5005F,
-        0xFFFF3A00, 0xFFFFA500, 0xFFFFF4A8,
-    };
-
-    t = clamp01(t);
-    const float scaled = t * 6.0f;
-    const int index = std::min(5, (int)scaled);
-    return lerpColor(kStops[index], kStops[index + 1], scaled - index);
-}
-
-uint32_t Visualizer::snesColorToARGB(uint16_t c15) {
-    uint8_t r = (uint8_t)((c15 & 0x001F) << 3); r |= (r >> 5);
-    uint8_t g = (uint8_t)(((c15 >> 5) & 0x1F) << 3); g |= (g >> 5);
-    uint8_t b = (uint8_t)(((c15 >> 10) & 0x1F) << 3); b |= (b >> 5);
-    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
-}
-
-void Visualizer::putPixel(int x, int y, uint32_t color) {
-    if (x >= 0 && x < WIN_W && y >= 0 && y < WIN_H) {
-        pixels[(size_t)y * WIN_W + x] = color;
-    }
-}
-
-void Visualizer::drawRect(int x, int y, int w, int h, uint32_t color) {
-    if (w <= 0 || h <= 0) return;
-    for (int py = 0; py < h; py++) {
-        const int yy = y + py;
-        if (yy < 0 || yy >= WIN_H) continue;
-        for (int px = 0; px < w; px++) {
-            const int xx = x + px;
-            if (xx < 0 || xx >= WIN_W) continue;
-            pixels[(size_t)yy * WIN_W + xx] = color;
-        }
-    }
-}
-
-void Visualizer::drawRectOutline(int x, int y, int w, int h, uint32_t color) {
-    if (w <= 1 || h <= 1) return;
-    drawRect(x, y, w, 1, color);
-    drawRect(x, y + h - 1, w, 1, color);
-    drawRect(x, y, 1, h, color);
-    drawRect(x + w - 1, y, 1, h, color);
-}
-
-void Visualizer::drawText(int x, int y, const char* text, uint32_t color) {
-    if (!text) return;
-    for (int i = 0; text[i] != '\0'; i++) {
-        drawChar(pixels.data(), WIN_W, WIN_H, x + i * kPrettyGlyphAdvance, y, text[i], color);
-    }
-}
-
-void Visualizer::clear(uint32_t color) {
-    pixels.fill(color);
-}
-
-void Visualizer::drawBackground() {
-    clear(kVizBackground);
-
-    for (int y = 0; y < WIN_H; y += 4) {
-        drawRect(0, y, WIN_W, 1, kVizGrid);
-    }
-    for (int x = 0; x < WIN_W; x += 48) {
-        drawRect(x, 0, 1, WIN_H, kVizGrid);
-    }
-}
-
-void Visualizer::drawPanel(int x, int y, int w, int h, uint32_t fill, uint32_t border) {
-    drawRect(x, y, w, h, fill);
-    drawRectOutline(x, y, w, h, border);
-    drawRect(x, y, w, 2, border);
-}
-
-void Visualizer::drawPanelTitle(int x, int y, const char* text, uint32_t color) {
-    drawText(x, y, text, color);
-}
-
-void Visualizer::drawTabs() {
-    static const char* labels[] = { "1 CPU", "2 PPU", "3 APU", "4 MEM" };
-    for (int i = 0; i < 4; i++) {
-        const uint32_t fill = i == active_panel ? kVizPanelAltFill : kVizPanelFill;
-        const uint32_t border = i == active_panel ? kVizBorderActive : kVizBorder;
-        const SDL_Rect rect = kTabRects[(std::size_t)i];
-        drawPanel(rect.x, rect.y, rect.w, rect.h, fill, border);
-        drawText(rect.x + 14, rect.y + 11, labels[i], kVizText);
-    }
-
-    drawText(428, 31, "TAB CYCLES VIEWS", kVizText);
-
-    const uint32_t fullscreen_fill = fullscreen ? kVizPanelAltFill : kVizPanelFill;
-    const uint32_t fullscreen_border = fullscreen ? kVizBorderActive : kVizBorder;
-    drawPanel(kFullscreenButton.x, kFullscreenButton.y, kFullscreenButton.w, kFullscreenButton.h,
-        fullscreen_fill, fullscreen_border);
-    drawText(kFullscreenButton.x + 16, kFullscreenButton.y + 11,
-        fullscreen ? "F11 WINDOWED" : "F11 FULLSCREEN",
-        kVizText);
-}
-
-void Visualizer::drawFramePreview(const PPU& ppu, int x, int y, int scale) {
-    const uint32_t* frame = ppu.getFramebuffer();
-    if (!frame || scale <= 0) return;
-
-    for (int py = 0; py < 224; py++) {
-        for (int px = 0; px < 256; px++) {
-            const uint32_t color = frame[(size_t)py * 256 + px];
-            drawRect(x + px * scale, y + py * scale, scale, scale, color);
-        }
-    }
-}
-
-void Visualizer::drawPaletteStrip(const PPU& ppu, int x, int y, int swatch, int cols) {
-    const uint8_t* cgram = ppu.getCGRAMData();
-    if (!cgram || swatch <= 0 || cols <= 0) return;
-
-    for (int i = 0; i < 256; i++) {
-        const uint16_t c15 = (uint16_t)cgram[i * 2] | ((uint16_t)cgram[i * 2 + 1] << 8);
-        const int px = x + (i % cols) * swatch;
-        const int py = y + (i / cols) * swatch;
-        drawRect(px, py, swatch - 1, swatch - 1, snesColorToARGB(c15));
-    }
-}
-
-void Visualizer::drawCPUHistoryPlot(const CPU& cpu, int x, int y, int w, int h) {
-    const size_t count = cpu.hasHistoryWrapped() ? CPU::kDebugHistory : cpu.getHistoryPos();
-    if (count < 2) return;
-
-    const size_t start = cpu.hasHistoryWrapped() ? cpu.getHistoryPos() : 0;
-    auto histIndex = [start, count](size_t i) {
-        return (start + i) % CPU::kDebugHistory;
-    };
-
-    auto drawTrace = [this, x, y, w, h, count](auto fetch, uint32_t color, float scale) {
-        int prev_x = x;
-        int prev_y = y + h / 2;
-        for (size_t i = 0; i < count; i++) {
-            const float t = count > 1 ? (float)i / (float)(count - 1) : 0.0f;
-            const int plot_x = x + (int)(t * (float)(w - 1));
-            const int plot_y = y + h - 1 - (int)(fetch(i) * scale * (float)(h - 1));
-            const int dx = plot_x - prev_x;
-            const int dy = plot_y - prev_y;
-            const int steps = std::max(std::abs(dx), std::abs(dy));
-            for (int step = 0; step <= steps; step++) {
-                const float s = steps > 0 ? (float)step / (float)steps : 0.0f;
-                putPixel(prev_x + (int)(dx * s), prev_y + (int)(dy * s), color);
-            }
-            prev_x = plot_x;
-            prev_y = plot_y;
-        }
-    };
-
-    for (int gy = 0; gy <= 4; gy++) {
-        const int yy = y + (gy * (h - 1)) / 4;
-        drawRect(x, yy, w, 1, kVizAxis);
-    }
-
-    drawTrace([&](size_t i) {
-        return (float)(cpu.getPCHistory()[histIndex(i)] & 0xFFFF) / 65535.0f;
-    }, heatColor(0.95f), 1.0f);
-    drawTrace([&](size_t i) {
-        return (float)cpu.getAHistory()[histIndex(i)] / 65535.0f;
-    }, 0xFFFF4D6D, 1.0f);
-    drawTrace([&](size_t i) {
-        return (float)cpu.getXHistory()[histIndex(i)] / 65535.0f;
-    }, 0xFFFFA54A, 1.0f);
-    drawTrace([&](size_t i) {
-        return (float)cpu.getYHistory()[histIndex(i)] / 65535.0f;
-    }, 0xFFFFE9B4, 1.0f);
-}
-
-void Visualizer::drawCPUAddressHeatmap(const CPU& cpu, int x, int y, int w, int h) {
-    const size_t count = cpu.hasHistoryWrapped() ? CPU::kDebugHistory : cpu.getHistoryPos();
-    if (count == 0 || w <= 0 || h <= 0) return;
-
-    std::array<uint16_t, 256 * 256> bins{};
-    bins.fill(0);
-    const size_t start = cpu.hasHistoryWrapped() ? cpu.getHistoryPos() : 0;
-    uint16_t max_hits = 0;
-    for (size_t i = 0; i < count; i++) {
-        const size_t idx = (start + i) % CPU::kDebugHistory;
-        const uint32_t pc = cpu.getPCHistory()[idx];
-        const int bank = (int)((pc >> 16) & 0xFF);
-        const int page = (int)((pc >> 8) & 0xFF);
-        uint16_t& slot = bins[(size_t)bank * 256 + (size_t)page];
-        if (slot < 0xFFFF) slot++;
-        max_hits = std::max(max_hits, slot);
-    }
-
-    for (int gy = 0; gy <= 4; gy++) {
-        const int yy = y + (gy * (h - 1)) / 4;
-        drawRect(x, yy, w, 1, kVizAxis);
-    }
-    for (int gx = 0; gx <= 4; gx++) {
-        const int xx = x + (gx * (w - 1)) / 4;
-        drawRect(xx, y, 1, h, kVizAxis);
-    }
-
-    for (int py = 0; py < h; py++) {
-        const int bank = std::clamp((py * 256) / std::max(1, h), 0, 255);
-        for (int px = 0; px < w; px++) {
-            const int page = std::clamp((px * 256) / std::max(1, w), 0, 255);
-            const uint16_t hits = bins[(size_t)bank * 256 + (size_t)page];
-            if (hits == 0) continue;
-            const float t = max_hits > 0 ? (float)hits / (float)max_hits : 0.0f;
-            putPixel(x + px, y + py, heatColor(0.08f + 0.92f * t));
-        }
-    }
-
-    const int current_bank = (cpu.getProgramCounter() >> 16) & 0xFF;
-    const int current_page = (cpu.getProgramCounter() >> 8) & 0xFF;
-    const int marker_x = x + (current_page * std::max(1, w - 1)) / 255;
-    const int marker_y = y + (current_bank * std::max(1, h - 1)) / 255;
-    drawRect(marker_x - 1, y, 3, h, 0xFFFFFFFFu);
-    drawRect(x, marker_y - 1, w, 3, 0xFFFFFFFFu);
-}
-
-void Visualizer::drawMemoryHeatmap(const uint8_t* data,
-                                   std::size_t size,
-                                   int bytes_per_row,
-                                   int x,
-                                   int y,
-                                   int w,
-                                   int h,
-                                   bool heat) {
-    if (!data || size == 0 || w <= 0 || h <= 0) return;
-    const int row_width = std::max(1, bytes_per_row);
-    const int rows = std::max(1, (int)((size + (std::size_t)row_width - 1) / (std::size_t)row_width));
-
-    for (int py = 0; py < h; py++) {
-        const int src_row = std::clamp((py * rows) / std::max(1, h), 0, rows - 1);
-        for (int px = 0; px < w; px++) {
-            const int src_col = std::clamp((px * row_width) / std::max(1, w), 0, row_width - 1);
-            const std::size_t index = std::min(size - 1, (std::size_t)src_row * (std::size_t)row_width + (std::size_t)src_col);
-            const float t = (float)data[index] / 255.0f;
-            putPixel(x + px, y + py, heat ? heatColor(t) : lerpColor(0xFF030303u, 0xFFFFFFFFu, t));
-        }
-    }
-}
-
-void Visualizer::drawLayerContributionBars(const PPU& ppu, int x, int y, int w, int h) {
-    static const char* labels[] = { "BD", "BG1", "BG2", "BG3", "BG4", "OBJL", "OBJH" };
-    const auto& main_counts = ppu.getFrameMainSourceCounts();
-    const auto& sub_counts = ppu.getFrameSubSourceCounts();
-    const uint32_t total_pixels = std::max<uint32_t>(1, 256u * 224u);
-    const int rows = 7;
-    const int row_h = std::max(14, h / rows);
-
-    for (int i = 0; i < rows; i++) {
-        const int cy = y + i * row_h;
-        const int label_x = x;
-        const int main_x = x + 46;
-        const int bar_w = std::max(24, w - 58);
-        const float main_fill = (float)main_counts[(std::size_t)i] / (float)total_pixels;
-        const float sub_fill = (float)sub_counts[(std::size_t)i] / (float)total_pixels;
-        drawText(label_x, cy + 2, labels[i], kVizText);
-        drawRect(main_x, cy + 1, bar_w, 7, kVizAxis);
-        drawRect(main_x, cy + 1, (int)(bar_w * main_fill), 7, heatColor(0.18f + 0.78f * main_fill));
-        drawRect(main_x, cy + 10, bar_w, 4, kVizAxis);
-        drawRect(main_x, cy + 10, (int)(bar_w * sub_fill), 4, 0xFF6EA8FFu);
-    }
-}
-
-void Visualizer::drawWaveform(const APU& apu, int x, int y, int w, int h) {
-    const auto& history = apu.getRecentAudioMono();
-    const size_t available = apu.hasRecentAudioHistory() ? history.size() : apu.getRecentAudioWritePos();
-    if (available < 2) return;
-
-    drawRect(x, y + h / 2, w, 1, kVizAxis);
-
-    const size_t write_pos = apu.getRecentAudioWritePos();
-    auto sampleAt = [&](size_t i) {
-        if (apu.hasRecentAudioHistory()) {
-            const size_t idx = (write_pos + history.size() - available + i) % history.size();
-            return history[idx];
-        }
-        return history[i];
-    };
-
-    int prev_x = x;
-    int prev_y = y + h / 2;
-    for (int px = 0; px < w; px++) {
-        const size_t idx = (size_t)((double)px * (double)(available - 1) / (double)std::max(1, w - 1));
-        const float normalized = (float)sampleAt(idx) / 32768.0f;
-        const int py = y + h / 2 - (int)(normalized * (float)(h / 2 - 4));
-        const int dx = (x + px) - prev_x;
-        const int dy = py - prev_y;
-        const int steps = std::max(std::abs(dx), std::abs(dy));
-        for (int step = 0; step <= steps; step++) {
-            const float s = steps > 0 ? (float)step / (float)steps : 0.0f;
-            putPixel(prev_x + (int)(dx * s), prev_y + (int)(dy * s), heatColor(0.62f));
-        }
-        prev_x = x + px;
-        prev_y = py;
-    }
-}
-
-void Visualizer::updateSpectrogram(const APU& apu) {
-    if (!apu.hasRecentAudioHistory() || spectrogram.empty() || spectrogram_w <= 0 || spectrogram_h <= 0) return;
-    if (apu.getGeneratedAudioFrames() == last_audio_frame) return;
-    last_audio_frame = apu.getGeneratedAudioFrames();
-
-    const auto& history = apu.getRecentAudioMono();
-    const size_t hist_size = history.size();
-    const size_t write_pos = apu.getRecentAudioWritePos();
-    const int window_size = std::min<int>(spectrogram_window, (int)hist_size);
-    if (window_size < 32) return;
-    const double max_freq = (double)APU::kOutputHz * 0.5;
-
-    for (int y = 0; y < spectrogram_h; y++) {
-        const double norm = 1.0 - ((double)y / (double)std::max(1, spectrogram_h - 1));
-        const double freq = 30.0 * std::pow(max_freq / 30.0, norm);
-        const double omega = 2.0 * 3.14159265358979323846 * freq / (double)APU::kOutputHz;
-        const double coeff = 2.0 * std::cos(omega);
-        double s_prev = 0.0;
-        double s_prev2 = 0.0;
-
-        for (int n = 0; n < window_size; n++) {
-            const size_t idx = (write_pos + hist_size - window_size + n) % hist_size;
-            const double sample = (double)history[idx] / 32768.0;
-            const double s = sample + coeff * s_prev - s_prev2;
-            s_prev2 = s_prev;
-            s_prev = s;
-        }
-
-        double power = s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2;
-        if (!std::isfinite(power) || power < 0.0) {
-            power = 0.0;
-        }
-        const double db = power > 0.0 ? 10.0 * std::log10(power) : -120.0;
-        const float normalized = clamp01((float)((db + 38.0) / 28.0));
-        spectrogram[(size_t)y * spectrogram_w + spectrogram_head] = heatColor(normalized);
-    }
-
-    spectrogram_head = (spectrogram_head + 1) % spectrogram_w;
-}
-
-void Visualizer::drawSpectrogram(int x, int y, int w, int h) {
-    if (spectrogram.empty() || spectrogram_w <= 0 || spectrogram_h <= 0) return;
-    for (int py = 0; py < h; py++) {
-        const int src_y = std::clamp((py * spectrogram_h) / std::max(1, h), 0, spectrogram_h - 1);
-        for (int px = 0; px < w; px++) {
-            const int sample_x = std::clamp((px * spectrogram_w) / std::max(1, w), 0, spectrogram_w - 1);
-            const int src_x = (spectrogram_head + sample_x) % spectrogram_w;
-            putPixel(x + px, y + py, spectrogram[(size_t)src_y * spectrogram_w + src_x]);
-        }
-    }
-}
-
-void Visualizer::drawVoiceMeters(const APU& apu, int x, int y, int w, int h) {
-    const auto voices = apu.getVoiceDebug();
-    const int cols = 2;
-    const int rows = 4;
-    const int cell_w = (w - 12) / cols;
-    const int cell_h = (h - 16) / rows;
-
-    for (int i = 0; i < 8; i++) {
-        const int cx = x + 4 + (i % cols) * cell_w;
-        const int cy = y + 4 + (i / cols) * cell_h;
-        const auto& voice = voices[i];
-        drawPanel(cx, cy, cell_w - 6, cell_h - 6,
-            voice.active ? kVizPanelAltFill : kVizBackground,
-            voice.active ? kVizBorderActive : kVizBorder);
-
-        char line[64];
-        std::snprintf(line, sizeof(line), "V%d SRC:%02X P:%04X", i, voice.source_number, voice.pitch);
-        drawText(cx + 8, cy + 8, line, kVizText);
-
-        std::snprintf(line, sizeof(line), "ENV:%03X OUT:%02X", voice.envelope, voice.outx & 0xFF);
-        drawText(cx + 8, cy + 20, line, kVizText);
-
-        const float env_fill = (float)voice.envelope / 2047.0f;
-        const float out_fill = std::min(1.0f, std::abs((int)voice.last_output) / 32768.0f);
-        drawRect(cx + 8, cy + 34, cell_w - 24, 10, kVizAxis);
-        drawRect(cx + 8, cy + 34, (int)((cell_w - 24) * env_fill), 10, heatColor(env_fill));
-        drawRect(cx + 8, cy + 50, cell_w - 24, 8, kVizAxis);
-        drawRect(cx + 8, cy + 50, (int)((cell_w - 24) * out_fill), 8, heatColor(out_fill));
-
-        char flags[32];
-        std::snprintf(flags, sizeof(flags), "%s%s%s L:%d R:%d",
-            voice.releasing ? "REL " : "",
-            voice.noise_enabled ? "NON " : "",
-            voice.pitch_mod_enabled ? "PMON " : "",
-            voice.volume_left, voice.volume_right);
-        drawText(cx + 8, cy + 64, flags, kVizText);
-    }
-}
-
-void Visualizer::drawCPUView(const CPU& cpu) {
-    drawPanel(24, 68, 288, 238, kVizPanelFill, kVizBorder);
-    drawPanelTitle(36, 80, "65816 CORE", kVizText);
-
-    char line[128];
-    std::snprintf(line, sizeof(line), "PC %06X  OP %02X", cpu.getProgramCounter(), cpu.getLastOpcode());
-    drawText(36, 102, line, kVizText);
-    std::snprintf(line, sizeof(line), "A %04X  X %04X  Y %04X", cpu.getA(), cpu.getX(), cpu.getY());
-    drawText(36, 116, line, kVizText);
-    std::snprintf(line, sizeof(line), "SP %04X D %04X DB %02X", cpu.getSP(), cpu.getD(), cpu.getDB());
-    drawText(36, 130, line, kVizText);
-    std::snprintf(line, sizeof(line), "P %02X  E %d  HALT %d", cpu.getP(), cpu.isEmulationMode() ? 1 : 0, cpu.isHalted() ? 1 : 0);
-    drawText(36, 144, line, kVizText);
-
-    drawText(36, 176, "RECENT FLOW", kVizText);
-    const size_t count = cpu.hasHistoryWrapped() ? CPU::kDebugHistory : cpu.getHistoryPos();
-    const size_t start = cpu.hasHistoryWrapped() ? cpu.getHistoryPos() : 0;
-    const size_t show = std::min<size_t>(8, count);
-    for (size_t i = 0; i < show; i++) {
-        const size_t idx = (start + count - show + i) % CPU::kDebugHistory;
-        std::snprintf(line, sizeof(line), "%06X A%04X X%04X Y%04X",
-            cpu.getPCHistory()[idx], cpu.getAHistory()[idx], cpu.getXHistory()[idx], cpu.getYHistory()[idx]);
-        drawText(36, 190 + (int)i * 12, line, kVizText);
-    }
-
-    drawPanel(328, 68, 608, 238, kVizPanelFill, kVizBorder);
-    drawPanelTitle(340, 80, "EXECUTION TRACE", kVizText);
-    drawCPUHistoryPlot(cpu, 340, 104, 584, 186);
-    drawText(340, 286, "PC  A  X  Y", kVizText);
-
-    drawPanel(24, 328, 912, 368, kVizPanelFill, kVizBorder);
-    drawPanelTitle(36, 340, "BANK / PAGE EXECUTION HEATMAP", kVizText);
-    drawCPUAddressHeatmap(cpu, 36, 364, 888, 292);
-    std::snprintf(line, sizeof(line), "CURRENT BANK %02X  PAGE %02X  HISTORY %zu",
-        (cpu.getProgramCounter() >> 16) & 0xFF,
-        (cpu.getProgramCounter() >> 8) & 0xFF,
-        cpu.hasHistoryWrapped() ? CPU::kDebugHistory : cpu.getHistoryPos());
-    drawText(36, 666, line, kVizText);
-    drawText(36, 680, "X PAGE 00-FF  Y BANK 00-FF  HEAT SHOWS RECENT EXECUTION DENSITY", kVizTextMuted);
-}
-
-void Visualizer::drawPPUView(const PPU& ppu) {
-    drawPanel(24, 68, 560, 500, kVizPanelFill, kVizBorder);
-    drawPanelTitle(36, 80, "PPU MEMORY ATLAS", kVizText);
-    drawText(36, 98, "VRAM", kVizText);
-    drawMemoryHeatmap(ppu.getVRAMData(), ppu.getVRAMSize(), 256, 36, 112, 536, 272, true);
-    drawText(36, 398, "OAM", kVizText);
-    drawMemoryHeatmap(ppu.getOAMData(), ppu.getOAMSize(), 32, 36, 412, 248, 120, false);
-    drawText(310, 398, "CGRAM", kVizText);
-    drawMemoryHeatmap(ppu.getCGRAMData(), ppu.getCGRAMSize(), 32, 310, 412, 250, 30, false);
-    drawPaletteStrip(ppu, 310, 450, 7, 16);
-
-    drawPanel(608, 68, 328, 248, kVizPanelFill, kVizBorder);
-    drawPanelTitle(620, 80, "PPU STATE", kVizText);
-
-    char line[128];
-    std::snprintf(line, sizeof(line), "MODE %d  INIDISP %02X", ppu.getBGMode() & 0x07, ppu.getINIDISP());
-    drawText(620, 102, line, kVizText);
-    std::snprintf(line, sizeof(line), "TM %02X TS %02X TMW %02X TSW %02X",
-        ppu.getTMMain(), ppu.getTMSub(), ppu.getTMW(), ppu.getTSW());
-    drawText(620, 116, line, kVizText);
-    std::snprintf(line, sizeof(line), "CGWSEL %02X CGADSUB %02X FIX %04X",
-        ppu.getCGWSEL(), ppu.getCGADSUB(), ppu.getFixedColor());
-    drawText(620, 130, line, kVizText);
-    std::snprintf(line, sizeof(line), "W12 %02X W34 %02X WOBJ %02X",
-        ppu.getW12SEL(), ppu.getW34SEL(), ppu.getWOBJSEL());
-    drawText(620, 144, line, kVizText);
-    std::snprintf(line, sizeof(line), "WH %02X %02X %02X %02X",
-        ppu.getWH0(), ppu.getWH1(), ppu.getWH2(), ppu.getWH3());
-    drawText(620, 158, line, kVizText);
-    std::snprintf(line, sizeof(line), "WLOG %02X OBJLOG %02X",
-        ppu.getWBGLOG(), ppu.getWOBJLOG());
-    drawText(620, 172, line, kVizText);
-    std::snprintf(line, sizeof(line), "VRAM %zu  CGRAM %zu  OAM %zu",
-        ppu.countNonZeroVRAM(), ppu.countNonZeroCGRAM(), ppu.countNonZeroOAM());
-    drawText(620, 186, line, kVizText);
-    std::snprintf(line, sizeof(line), "PIXELS %zu  VBL %d",
-        ppu.countNonBlackPixels(), ppu.getVBlank() ? 1 : 0);
-    drawText(620, 200, line, kVizText);
-
-    for (int bg = 0; bg < 4; bg++) {
-        std::snprintf(line, sizeof(line), "BG%d SC %02X HOFS %04X VOFS %04X",
-            bg + 1, ppu.getBGSC(bg), ppu.getBGHOFS(bg), ppu.getBGVOFS(bg));
-        drawText(620, 224 + bg * 12, line, kVizText);
-    }
-
-    drawPanel(608, 340, 328, 228, kVizPanelFill, kVizBorder);
-    drawPanelTitle(620, 352, "SCREEN SOURCE MIX", kVizText);
-    drawLayerContributionBars(ppu, 620, 376, 304, 172);
-    std::snprintf(line, sizeof(line), "COLMATH %u  BLACKWIN %u",
-        ppu.getFrameColorMathPixels(), ppu.getFrameBlackWindowPixels());
-    drawText(620, 556, line, kVizText);
-
-    drawPanel(24, 588, 912, 108, kVizPanelFill, kVizBorder);
-    drawPanelTitle(36, 600, "LAYER AND WINDOW DIAGNOSTICS", kVizText);
-    std::snprintf(line, sizeof(line), "BG12NBA %02X BG34NBA %02X VMAIN %02X VRAM %04X CGRAM %02X OAM %04X",
-        ppu.getBGNBA(0), ppu.getBGNBA(1), ppu.getVMAIN(),
-        ppu.getVRAMAddress(), ppu.getCGRAMAddress(), ppu.getOAMAddress());
-    drawText(36, 624, line, kVizText);
-    drawText(36, 638, "MAIN BARS = MAIN SCREEN  SMALL BARS = SUB SCREEN", kVizTextMuted);
-}
-
-void Visualizer::drawAPUView(const APU& apu) {
-    updateSpectrogram(apu);
-
-    drawPanel(24, 68, 620, 276, kVizPanelFill, kVizBorder);
-    drawPanelTitle(36, 80, "LIVE SPECTROGRAM", kVizText);
-    drawText(kResolutionLabelRect.x, kResolutionLabelRect.y, "RES", kVizText);
-    for (int i = 0; i < (int)kResolutionRects.size(); i++) {
-        const bool active = i == (int)spectrogram_resolution;
-        const SDL_Rect rect = kResolutionRects[(std::size_t)i];
-        drawPanel(rect.x, rect.y, rect.w, rect.h,
-            active ? kVizPanelAltFill : kVizPanelFill,
-            active ? kVizBorderActive : kVizBorder);
-        drawText(rect.x + 12, rect.y + 8, kResolutionLabels[(std::size_t)i],
-            kVizText);
-    }
-    drawSpectrogram(36, 104, 596, 224);
-
-    drawPanel(24, 360, 620, 172, kVizPanelFill, kVizBorder);
-    drawPanelTitle(36, 372, "WAVEFORM", kVizText);
-    drawWaveform(apu, 36, 396, 596, 120);
-
-    drawPanel(668, 68, 268, 190, kVizPanelFill, kVizBorder);
-    drawPanelTitle(680, 80, "SPC700 STATE", kVizText);
-
-    char line[160];
-    std::snprintf(line, sizeof(line), "PC %04X A %02X X %02X Y %02X",
-        apu.getSPCPC(), apu.getSPCA(), apu.getSPCX(), apu.getSPCY());
-    drawText(680, 102, line, kVizText);
-    std::snprintf(line, sizeof(line), "SP %02X PSW %02X DSP %02X",
-        apu.getSPCSP(), apu.getSPCPSW(), apu.getDSPAddress());
-    drawText(680, 116, line, kVizText);
-    std::snprintf(line, sizeof(line), "CTRL %02X TEST %02X NOISE %04X",
-        apu.getControlReg(), apu.getTestReg(), (uint16_t)apu.getNoiseSample() & 0xFFFF);
-    drawText(680, 130, line, kVizText);
-    std::snprintf(line, sizeof(line), "UP %d BYTES %zu EXEC %04X",
-        apu.hasUploadedProgram() ? 1 : 0, apu.getUploadedBytes(), apu.getExecuteAddress());
-    drawText(680, 144, line, kVizText);
-    std::snprintf(line, sizeof(line), "READY %d RUN %d BAD %d",
-        apu.isDriverReady() ? 1 : 0, apu.isUserCodeRunning() ? 1 : 0, apu.hasUnsupportedOpcode() ? 1 : 0);
-    drawText(680, 158, line, kVizText);
-    std::snprintf(line, sizeof(line), "FRAMES %llu ACTIVE %llu",
-        (unsigned long long)apu.getGeneratedAudioFrames(),
-        (unsigned long long)apu.getNonZeroAudioFrames());
-    drawText(680, 172, line, kVizText);
-    std::snprintf(line, sizeof(line), "PEAK %d KON %02X FLG %02X",
-        apu.getAudioPeakSample(), apu.getDSPRegister(0x4C), apu.getDSPRegister(0x6C));
-    drawText(680, 186, line, kVizText);
-    std::snprintf(line, sizeof(line), "SPEC %s %dx%d",
-        labelForResolution(spectrogram_resolution), spectrogram_w, spectrogram_h);
-    drawText(680, 200, line, kVizText);
-
-    drawPanel(668, 276, 268, 256, kVizPanelFill, kVizBorder);
-    drawPanelTitle(680, 288, "VOICE METERS", kVizText);
-    drawVoiceMeters(apu, 676, 304, 252, 220);
-
-    drawPanel(24, 548, 912, 148, kVizPanelFill, kVizBorder);
-    drawPanelTitle(36, 560, "PORTS AND TIMERS", kVizText);
-
-    const auto& cpu_ports = apu.getCpuToSPCPorts();
-    const auto& spc_ports = apu.getSPCToCpuPorts();
-    std::snprintf(line, sizeof(line), "CPU->SPC %02X %02X %02X %02X    SPC->CPU %02X %02X %02X %02X",
-        cpu_ports[0], cpu_ports[1], cpu_ports[2], cpu_ports[3],
-        spc_ports[0], spc_ports[1], spc_ports[2], spc_ports[3]);
-    drawText(36, 586, line, kVizText);
-
-    const auto timers = apu.getTimerDebug();
-    for (int i = 0; i < 3; i++) {
-        std::snprintf(line, sizeof(line), "T%d EN %d TARGET %02X ST2 %02X ST3 %02X DIV %d PERIOD %d",
-            i, timers[i].enabled ? 1 : 0, timers[i].target, timers[i].stage2,
-            timers[i].stage3, timers[i].divider, timers[i].period);
-        drawText(36, 606 + i * 14, line, kVizText);
-    }
-}
-
-void Visualizer::drawMemoryView(const CPU& cpu, const PPU& ppu, const APU& apu) {
-    const Bus* bus = cpu.getBus();
-    const uint8_t* wram = bus ? bus->getWRAMData() : nullptr;
-    const std::size_t wram_size = bus ? bus->getWRAMSize() : 0;
-
-    drawPanel(24, 68, 560, 308, kVizPanelFill, kVizBorder);
-    drawPanelTitle(36, 80, "WRAM 128K", kVizText);
-    drawMemoryHeatmap(wram, wram_size, 256, 36, 104, 536, 248, true);
-
-    drawPanel(608, 68, 328, 308, kVizPanelFill, kVizBorder);
-    drawPanelTitle(620, 80, "APU RAM 64K", kVizText);
-    drawMemoryHeatmap(apu.getRAMData(), 64 * 1024, 256, 620, 104, 304, 248, true);
-
-    drawPanel(24, 396, 560, 300, kVizPanelFill, kVizBorder);
-    drawPanelTitle(36, 408, "VRAM 64K", kVizText);
-    drawMemoryHeatmap(ppu.getVRAMData(), ppu.getVRAMSize(), 256, 36, 432, 536, 232, true);
-    char line[160];
-    std::snprintf(line, sizeof(line), "VRAM %04X  CGRAM %02X  OAM %04X",
-        ppu.getVRAMAddress(), ppu.getCGRAMAddress(), ppu.getOAMAddress());
-    drawText(36, 674, line, kVizText);
-
-    drawPanel(608, 396, 328, 140, kVizPanelFill, kVizBorder);
-    drawPanelTitle(620, 408, "OAM / CGRAM", kVizText);
-    drawText(620, 428, "OAM", kVizText);
-    drawMemoryHeatmap(ppu.getOAMData(), ppu.getOAMSize(), 32, 620, 442, 140, 76, false);
-    drawText(776, 428, "CGRAM", kVizText);
-    drawMemoryHeatmap(ppu.getCGRAMData(), ppu.getCGRAMSize(), 32, 776, 442, 148, 18, false);
-    drawPaletteStrip(ppu, 776, 456, 5, 16);
-
-    drawPanel(608, 556, 328, 140, kVizPanelFill, kVizBorder);
-    drawPanelTitle(620, 568, "POINTERS AND BUS", kVizText);
-    if (bus) {
-        std::snprintf(line, sizeof(line), "WRAMADDR %05X  OPEN %02X", (unsigned)bus->getWRAMAddress(), bus->getOpenBus());
-        drawText(620, 592, line, kVizText);
-        std::snprintf(line, sizeof(line), "JOY1 %04X  JOY2 %04X", bus->getJoy1AutoRead(), bus->getJoy2AutoRead());
-        drawText(620, 606, line, kVizText);
-        std::snprintf(line, sizeof(line), "4016R %llu  4016W %llu",
-            (unsigned long long)bus->getJoy4016Reads(),
-            (unsigned long long)bus->getJoy4016Writes());
-        drawText(620, 620, line, kVizText);
+void Visualizer::draw(System& sys) {
+    if (!isOpen()) return;
+    beginDraw();
+    const ui::Theme& t = *ctx.theme;
+    canvas.clear(t.face);
+    const Rect body{6, 6, canvas.width() - 12, canvas.height() - 12};
+    static const std::vector<std::string> names = {"CPU", "Video", "Audio", "Memory", "Chips"};
+    ctx.tabs(ui::id("vis.tabs"), body, names, tab);
+    const Rect area{body.x + 10, body.y + 30, body.w - 20, body.h - 40};
+    if (!sys.loaded()) {
+        ctx.label(area, "No game is running.", 0);
     } else {
-        drawText(620, 592, "BUS DATA UNAVAILABLE", kVizTextMuted);
+        switch (tab) {
+        case 0: drawCPU(sys, area); break;
+        case 1: drawVideo(sys, area); break;
+        case 2: drawAudio(sys, area); break;
+        case 3: drawMemory(sys, area); break;
+        default: drawChips(sys, area); break;
+        }
     }
-    std::snprintf(line, sizeof(line), "SPC PC %04X  DSP %02X  FRAMES %llu",
-        apu.getSPCPC(), apu.getDSPAddress(), (unsigned long long)apu.getGeneratedAudioFrames());
-    drawText(620, 634, line, kVizText);
-    std::snprintf(line, sizeof(line), "CPU PC %06X  OP %02X", cpu.getProgramCounter(), cpu.getLastOpcode());
-    drawText(620, 648, line, kVizText);
+    present();
 }
 
-void Visualizer::update(const CPU& cpu, const PPU& ppu, const APU& apu) {
-    if (!window || !renderer || !texture) return;
+// ---------------------------------------------------------------- CPU
 
-    drawBackground();
-    drawTabs();
+void Visualizer::drawCPU(System& sys, Rect a) {
+    const CPU& cpu = sys.cpu;
+    const int left_w = 250;
+    ctx.groupBox({a.x, a.y, left_w, 200}, "Registers");
+    const uint8_t p = cpu.getP();
+    std::string flags;
+    const char* names = "NVMXDIZC";
+    for (int i = 0; i < 8; ++i) flags += (p & (0x80 >> i)) ? names[i] : '.';
+    textLines({a.x + 10, a.y + 20, left_w - 20, 170}, {
+        fmt("PC  %02X:%04X   op %02X %s", cpu.getPB(), cpu.getProgramCounter() & 0xFFFF, cpu.getLastOpcode(), CPU::mnemonic(cpu.getLastOpcode())),
+        fmt("A   %04X   X  %04X", cpu.getA(), cpu.getX()),
+        fmt("Y   %04X   S  %04X", cpu.getY(), cpu.getSP()),
+        fmt("D   %04X   DB %02X", cpu.getD(), cpu.getDB()),
+        fmt("P   %02X  %s %s", p, flags.c_str(), cpu.isEmulationMode() ? "emu" : "native"),
+        fmt("state  %s", cpu.isHalted() ? "stopped" : (cpu.isWaiting() ? "waiting (WAI)" : "running")),
+        fmt("instructions %llu", (unsigned long long)cpu.getInstructionCount()),
+        fmt("line %3d  frame %llu", sys.bus.vLine(), (unsigned long long)sys.bus.frameCount()),
+        fmt("NMITIMEN %02X  FastROM %s", sys.bus.nmitimen(), sys.bus.fastROM() ? "on" : "off"),
+    });
 
-    switch (active_panel) {
-    case 0:
-        drawCPUView(cpu);
-        break;
-    case 1:
-        drawPPUView(ppu);
-        break;
-    case 2:
-        drawAPUView(apu);
-        break;
-    case 3:
-        drawMemoryView(cpu, ppu, apu);
-        break;
-    default:
-        drawAPUView(apu);
-        break;
+    // recent instructions
+    const auto& pcs = cpu.getPCHistory();
+    const std::size_t count = cpu.hasHistoryWrapped() ? CPU::kDebugHistory : cpu.getHistoryPos();
+    const Rect recent{a.x, a.y + 210, left_w, a.h - 210};
+    ctx.groupBox(recent, "Recent instructions");
+    std::vector<std::string> lines;
+    const int rows = std::max(0, (recent.h - 26) / ui::Canvas::lineHeight(FontId::Mono));
+    for (int i = 0; i < rows && i < (int)count; ++i) {
+        const std::size_t idx = (cpu.getHistoryPos() + CPU::kDebugHistory - 1 - i) % CPU::kDebugHistory;
+        const uint32_t pc = pcs[idx];
+        const uint8_t op = sys.bus.peek(pc);
+        lines.push_back(fmt("%02X:%04X  %02X  %s", pc >> 16, pc & 0xFFFF, op, CPU::mnemonic(op)));
+    }
+    textLines({recent.x + 10, recent.y + 20, recent.w - 20, recent.h - 26}, lines);
+
+    // PC trace plot
+    const Rect plot_box{a.x + left_w + 10, a.y, a.w - left_w - 10, a.h / 2 - 5};
+    ctx.groupBox(plot_box, "Program counter, last 1024 instructions");
+    const Rect plot{plot_box.x + 10, plot_box.y + 22, plot_box.w - 20, plot_box.h - 32};
+    blackBox(plot);
+    if (count > 1) {
+        int px = -1, py = -1;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t idx = cpu.hasHistoryWrapped() ? (cpu.getHistoryPos() + i) % CPU::kDebugHistory : i;
+            const int x = plot.x + (int)(i * (plot.w - 1) / (count - 1));
+            const int y = plot.y + plot.h - 1 - (int)((pcs[idx] & 0xFFFF) * (plot.h - 1) / 0xFFFF);
+            if (px >= 0) canvas.line(px, py, x, y, 0xFF55DDFFu);
+            px = x;
+            py = y;
+        }
     }
 
-    SDL_UpdateTexture(texture, nullptr, pixels.data(), WIN_W * (int)sizeof(uint32_t));
-    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-    SDL_RenderClear(renderer);
-    SDL_RenderCopy(renderer, texture, nullptr, nullptr);
-    SDL_RenderPresent(renderer);
+    // where code runs from: bank x page heat
+    for (auto& v : page_heat) v = v * 15 / 16;
+    for (std::size_t i = 0; i < count; ++i) page_heat[(pcs[i] >> 8) & 0xFFFF] = 255;
+    const Rect heat_box{plot_box.x, plot_box.y + plot_box.h + 10, plot_box.w, a.h - plot_box.h - 10};
+    ctx.groupBox(heat_box, "Code locations (bank down, page across)");
+    const Rect heat{heat_box.x + 10, heat_box.y + 22, heat_box.w - 20, heat_box.h - 32};
+    blackBox(heat);
+    for (int y = 0; y < heat.h; ++y)
+        for (int x = 0; x < heat.w; ++x) {
+            const int bank = y * 256 / heat.h, page = x * 256 / heat.w;
+            const uint32_t v = page_heat[(bank << 8) | page];
+            if (v) canvas.pixel(heat.x + x, heat.y + y, heatColor((int)v));
+        }
+}
+
+// ---------------------------------------------------------------- video
+
+void Visualizer::drawVideo(System& sys, Rect a) {
+    const PPU& ppu = sys.ppu;
+    const ui::Theme& t = *ctx.theme;
+    const int lines = ppu.visibleLines();
+    const int pw = std::min(a.w / 2 - 10, 512);
+    const int ph = pw * lines / 256 / 1;
+    const Rect pic_box{a.x, a.y, pw + 20, std::min(ph, a.h / 2) + 32};
+    ctx.groupBox(pic_box, fmt("Picture (mode %d%s)", ppu.bgMode(), ppu.frameUsedHiRes() ? ", hi-res" : ""));
+    const Rect pic{pic_box.x + 10, pic_box.y + 22, pw, pic_box.h - 32};
+    blackBox(pic);
+    canvas.blit(ppu.frame(), PPU::kWidth, lines, PPU::kWidth, pic);
+
+    // palette
+    const Rect pal_box{pic_box.x + pic_box.w + 10, a.y, a.w - pic_box.w - 10, pic_box.h};
+    ctx.groupBox(pal_box, "Palette (click a row for the tile view)");
+    const int sw = std::max(4, std::min((pal_box.w - 20) / 16, (pal_box.h - 32) / 16));
+    const Rect pal{pal_box.x + 10, pal_box.y + 22, sw * 16, sw * 16};
+    blackBox(pal);
+    for (int i = 0; i < 256; ++i)
+        canvas.fill({pal.x + (i % 16) * sw, pal.y + (i / 16) * sw, sw - 1, sw - 1}, PPU::toARGB(ppu.cgramWords()[i]));
+    if (ctx.hovered(pal) && ctx.in.pressed) tile_palette = (ctx.in.my - pal.y) / sw;
+    canvas.frame({pal.x - 1, pal.y + tile_palette * sw - 1, sw * 16 + 1, sw + 1}, 0xFFFFFFFFu);
+
+    // registers
+    const Rect reg_box{a.x, pic_box.y + pic_box.h + 10, 300, a.h - pic_box.h - 10};
+    ctx.groupBox(reg_box, "Registers");
+    std::vector<std::string> regs = {
+        fmt("INIDISP %02X   OBSEL %02X", ppu.inidisp(), ppu.objSelect()),
+        fmt("main %02X  sub %02X", ppu.mainLayers(), ppu.subLayers()),
+        fmt("CGWSEL %02X  CGADSUB %02X", ppu.windowControl(), ppu.mathControl()),
+        fmt("fixed color %04X", ppu.fixedColor()),
+    };
+    for (int n = 0; n < 4; ++n)
+        regs.push_back(fmt("BG%d map %04X chr %04X  %03X,%03X", n + 1, ppu.bgMapBase(n), ppu.bgCharBase(n), ppu.bgHScroll(n), ppu.bgVScroll(n)));
+    regs.push_back(fmt("M7 A%04X B%04X C%04X D%04X", (uint16_t)ppu.m7(0), (uint16_t)ppu.m7(1), (uint16_t)ppu.m7(2), (uint16_t)ppu.m7(3)));
+    regs.push_back(fmt("M7 X %d  Y %d  sel %02X", ppu.m7(4), ppu.m7(5), ppu.m7Select()));
+    regs.push_back(fmt("sprites: range over %s, time over %s", ppu.rangeOver() ? "yes" : "no", ppu.timeOver() ? "yes" : "no"));
+    textLines({reg_box.x + 10, reg_box.y + 20, reg_box.w - 20, reg_box.h - 26}, regs);
+
+    // tiles (4bpp view of VRAM)
+    const Rect tile_box{reg_box.x + reg_box.w + 10, reg_box.y, a.w - reg_box.w - 10, reg_box.h};
+    ctx.groupBox(tile_box, fmt("Video RAM as 4bpp tiles, palette %d", tile_palette & 15));
+    const Rect tiles{tile_box.x + 10, tile_box.y + 22, tile_box.w - 20, tile_box.h - 32};
+    blackBox(tiles);
+    const int per_row = 32;
+    const int scale = std::max(1, std::min(tiles.w / (per_row * 8), 3));
+    const uint16_t* vram = ppu.vramWords();
+    const uint16_t* cg = ppu.cgramWords();
+    for (int tile = 0; tile < 2048; ++tile) {
+        const int tx = tiles.x + (tile % per_row) * 8 * scale;
+        const int ty = tiles.y + (tile / per_row) * 8 * scale;
+        if (ty >= tiles.y + tiles.h) break;
+        for (int row = 0; row < 8; ++row) {
+            const uint16_t p01 = vram[(tile * 16 + row) & 0x7FFF], p23 = vram[(tile * 16 + 8 + row) & 0x7FFF];
+            for (int col = 0; col < 8; ++col) {
+                const int bit = 7 - col;
+                const int c = ((p01 >> bit) & 1) | (((p01 >> (8 + bit)) & 1) << 1) | (((p23 >> bit) & 1) << 2) | (((p23 >> (8 + bit)) & 1) << 3);
+                if (!c) continue;
+                const uint32_t argb = PPU::toARGB(cg[((tile_palette & 15) * 16 + c) & 0xFF]);
+                if (scale == 1) canvas.pixel(tx + col, ty + row, argb);
+                else canvas.fill({tx + col * scale, ty + row * scale, scale, scale}, argb);
+            }
+        }
+    }
+    (void)t;
+}
+
+// ---------------------------------------------------------------- audio
+
+void Visualizer::drawAudio(System& sys, Rect a) {
+    const APU& apu = sys.apu;
+    const int top_h = std::max(120, a.h / 3);
+    const Rect wave_box{a.x, a.y, a.w / 2 - 5, top_h};
+    ctx.groupBox(wave_box, "Output");
+    const Rect wave{wave_box.x + 10, wave_box.y + 22, wave_box.w - 20, wave_box.h - 32};
+    blackBox(wave);
+    int16_t samples[1024];
+    apu.copyScope(samples, 1024);
+    canvas.hline(wave.x, wave.y + wave.h / 2, wave.w, 0xFF203040u);
+    int px = -1, py = 0;
+    for (int x = 0; x < wave.w; ++x) {
+        const int s = samples[x * 1024 / wave.w];
+        const int y = wave.y + wave.h / 2 - s * (wave.h / 2 - 1) / 32768;
+        if (px >= 0) canvas.line(px, py, wave.x + x, y, 0xFF66FF99u);
+        px = wave.x + x;
+        py = y;
+    }
+
+    // spectrogram
+    const Rect spec_box{a.x + a.w / 2 + 5, a.y, a.w - a.w / 2 - 5, top_h};
+    ctx.groupBox(spec_box, "Spectrum over time");
+    const Rect spec{spec_box.x + 10, spec_box.y + 22, spec_box.w - 20, spec_box.h - 32};
+    blackBox(spec);
+    if (spec.w != spec_cols || spec.h != spec_bins) {
+        spec_cols = std::max(1, spec.w);
+        spec_bins = std::max(1, spec.h);
+        spectrogram.assign((std::size_t)spec_cols * spec_bins, 0xFF000000u);
+        spec_head = 0;
+    }
+    if (apu.samplesMade() != last_sample_count) {
+        last_sample_count = apu.samplesMade();
+        std::vector<std::complex<float>> buf(512);
+        for (int i = 0; i < 512; ++i) {
+            const float w = 0.5f - 0.5f * std::cos(6.2831853f * i / 511.0f);
+            buf[i] = std::complex<float>(samples[512 + i] / 32768.0f * w, 0);
+        }
+        fft(buf);
+        for (int b = 0; b < spec_bins; ++b) {
+            // log frequency axis from ~30 Hz to 16 kHz
+            const float f = 30.0f * std::pow(16000.0f / 30.0f, (float)b / (float)std::max(1, spec_bins - 1));
+            const int k = std::clamp((int)(f * 512 / 32000), 1, 255);
+            const float mag = std::abs(buf[k]);
+            const int level = (int)std::clamp(40.0f * std::log10(1.0f + mag * 40.0f), 0.0f, 255.0f);
+            spectrogram[(std::size_t)(spec_bins - 1 - b) * spec_cols + spec_head] = heatColor(level * 2);
+        }
+        spec_head = (spec_head + 1) % spec_cols;
+    }
+    for (int y = 0; y < spec.h; ++y)
+        for (int x = 0; x < spec.w; ++x) {
+            const int col = (spec_head + x) % spec_cols;
+            canvas.pixel(spec.x + x, spec.y + y, spectrogram[(std::size_t)y * spec_cols + col]);
+        }
+
+    // voices
+    const Rect voice_box{a.x, a.y + top_h + 10, a.w - 280, a.h - top_h - 10};
+    ctx.groupBox(voice_box, "Voices");
+    const int row_h = std::max(18, std::min(30, (voice_box.h - 30) / 8));
+    for (int v = 0; v < 8; ++v) {
+        const DSP::VoiceInfo info = apu.sound().voiceInfo(v);
+        const int y = voice_box.y + 22 + v * row_h;
+        const bool muted = !(apu.getVoiceMask() & (1 << v));
+        canvas.text(voice_box.x + 10, y + 2, fmt("%d", v + 1), ctx.theme->text, FontId::Bold);
+        canvas.text(voice_box.x + 26, y + 2, fmt("src %02X  pitch %04X  %s", info.source, info.pitch,
+                                                    muted ? "muted" : (!info.playing ? "idle" : (info.releasing ? "release" : "on"))),
+                    ctx.theme->text, FontId::Mono);
+        const int bx = voice_box.x + 26 + ui::Canvas::textWidth("src 00  pitch 0000  release ", FontId::Mono) + 6;
+        const int bw = std::max(20, voice_box.x + voice_box.w - 10 - bx);
+        const Rect env{bx, y + 2, bw, row_h / 2 - 2};
+        const Rect out{bx, y + row_h / 2 + 1, bw, row_h / 2 - 3};
+        blackBox(env);
+        blackBox(out);
+        canvas.fill({env.x, env.y, info.envelope * env.w / 0x800, env.h}, 0xFF4FA3FFu);
+        const int level = std::min(out.w, std::abs((int)info.output) * out.w / 32768 * 2);
+        canvas.fill({out.x, out.y, level, out.h}, 0xFF66FF99u);
+    }
+
+    // sound CPU
+    const Rect smp_box{voice_box.x + voice_box.w + 10, voice_box.y, 270, voice_box.h};
+    ctx.groupBox(smp_box, "Sound CPU");
+    const auto& r = apu.smp().getRegisters();
+    const auto& in = apu.portsToSMP();
+    const auto& outp = apu.portsToCPU();
+    textLines({smp_box.x + 10, smp_box.y + 20, smp_box.w - 20, smp_box.h - 26}, {
+        fmt("PC %04X  op %02X %s", r.pc, apu.smp().getLastOpcode(), SPC700::mnemonic(apu.smp().getLastOpcode())),
+        fmt("A %02X X %02X Y %02X SP %02X", r.a, r.x, r.y, r.sp),
+        fmt("PSW %02X", r.psw),
+        fmt("in  %02X %02X %02X %02X", in[0], in[1], in[2], in[3]),
+        fmt("out %02X %02X %02X %02X", outp[0], outp[1], outp[2], outp[3]),
+        fmt("T0 %s/%3d  T1 %s/%3d", apu.timer(0).enabled ? "on " : "off", apu.timer(0).target,
+            apu.timer(1).enabled ? "on " : "off", apu.timer(1).target),
+        fmt("T2 %s/%3d", apu.timer(2).enabled ? "on " : "off", apu.timer(2).target),
+        fmt("KON %02X KOFF %02X ENDX %02X", apu.dspRegister(0x4C), apu.dspRegister(0x5C), apu.dspRegister(0x7C)),
+        fmt("FLG %02X EON %02X NON %02X", apu.dspRegister(0x6C), apu.dspRegister(0x4D), apu.dspRegister(0x3D)),
+        fmt("MVOL %3d %3d EVOL %3d %3d", (int8_t)apu.dspRegister(0x0C), (int8_t)apu.dspRegister(0x1C),
+            (int8_t)apu.dspRegister(0x2C), (int8_t)apu.dspRegister(0x3C)),
+        fmt("echo at %04X, %d ms", apu.dspRegister(0x6D) << 8, (apu.dspRegister(0x7D) & 15) * 16),
+        fmt("peak %d", apu.peakLevel()),
+    });
+}
+
+// ---------------------------------------------------------------- memory
+
+void Visualizer::drawMemory(System& sys, Rect a) {
+    static const std::vector<std::string> regions = {"Work RAM (128 KB)", "Sound RAM (64 KB)", "Video RAM (64 KB)", "Sprite RAM (544 B)",
+                                                     "Palette RAM (512 B)", "Cartridge RAM"};
+    ctx.label({a.x, a.y, 60, 22}, "Region:");
+    ctx.combo(ui::id("vis.mem.region"), {a.x + 60, a.y, 200, 22}, mem_view, regions);
+
+    const uint8_t* data = nullptr;
+    std::size_t size = 0;
+    switch (mem_view) {
+    case 0: data = sys.bus.wramData(); size = 0x20000; break;
+    case 1: data = sys.apu.ram(); size = 0x10000; break;
+    case 2: data = sys.ppu.vramBytes(); size = 0x10000; break;
+    case 3: data = sys.ppu.oamBytes(); size = 544; break;
+    case 4: data = reinterpret_cast<const uint8_t*>(sys.ppu.cgramWords()); size = 512; break;
+    default:
+        if (sys.cart && !sys.cart->saveRAM().empty()) { data = sys.cart->saveRAM().data(); size = sys.cart->saveRAM().size(); }
+        break;
+    }
+    const int pages = (int)((size + 255) / 256);
+    mem_page = std::clamp(mem_page, 0, std::max(0, pages - 1));
+
+    const Rect map_box{a.x, a.y + 30, a.w / 2 - 5, a.h - 30};
+    ctx.groupBox(map_box, "Overview (click to jump)");
+    const Rect map{map_box.x + 10, map_box.y + 22, map_box.w - 20, map_box.h - 32};
+    heatmap(map, data, size);
+    if (size && ctx.hovered(map) && ctx.in.down) {
+        const std::size_t at = ((std::size_t)(ctx.in.my - map.y) * map.w + (ctx.in.mx - map.x)) * size / ((std::size_t)map.w * map.h);
+        mem_page = (int)std::min<std::size_t>(at / 256, (std::size_t)std::max(0, pages - 1));
+    }
+
+    const Rect hex_box{a.x + a.w / 2 + 5, a.y + 30, a.w - a.w / 2 - 5, a.h - 30};
+    ctx.groupBox(hex_box, fmt("Page %04X", mem_page * 256));
+    std::vector<std::string> lines;
+    if (!data) lines.push_back("Nothing to show.");
+    for (int row = 0; data && row < 16; ++row) {
+        const std::size_t base = (std::size_t)mem_page * 256 + row * 16;
+        if (base >= size) break;
+        std::string line = fmt("%05X ", (unsigned)base);
+        std::string text;
+        for (int i = 0; i < 16; ++i) {
+            if (base + i < size) {
+                const uint8_t b = data[base + i];
+                line += fmt("%02X ", b);
+                text += (b >= 32 && b < 127) ? (char)b : '.';
+            }
+        }
+        lines.push_back(line + " " + text);
+    }
+    textLines({hex_box.x + 10, hex_box.y + 22, hex_box.w - 36, hex_box.h - 30}, lines);
+    ctx.scrollbar(ui::id("vis.mem.sb"), {hex_box.x + hex_box.w - 24, hex_box.y + 20, 16, hex_box.h - 28}, mem_page, 1, pages);
+    if (ctx.hovered(hex_box) && ctx.in.wheel) mem_page = std::clamp(mem_page - ctx.in.wheel, 0, std::max(0, pages - 1));
+}
+
+// ---------------------------------------------------------------- chips
+
+void Visualizer::drawChips(System& sys, Rect a) {
+    Cartridge& cart = *sys.cart;
+    const auto& info = cart.info();
+    ctx.groupBox({a.x, a.y, 300, 120}, "Cartridge");
+    textLines({a.x + 10, a.y + 20, 280, 96}, {
+        fmt("%s", info.title.c_str()),
+        fmt("board  %s", cart.mapperName().c_str()),
+        fmt("ROM %u KB  RAM %u KB%s", (unsigned)(info.rom_size / 1024), (unsigned)(info.ram_size / 1024), info.battery ? " (battery)" : ""),
+        fmt("region %s  checksum %s", info.region == Cartridge::Region::PAL ? "PAL" : "NTSC", info.checksum_ok ? "ok" : "mismatch"),
+        fmt("chipset byte %02X  map mode %02X", info.chipset, info.map_mode),
+    });
+
+    const Rect detail{a.x, a.y + 130, 300, a.h - 130};
+    if (const SuperFX* g = cart.superfx()) {
+        ctx.groupBox(detail, g->chipName());
+        const uint16_t sfr = g->getSFR();
+        std::vector<std::string> lines;
+        for (int i = 0; i < 16; i += 2) lines.push_back(fmt("R%-2d %04X   R%-2d %04X", i, g->reg(i), i + 1, g->reg(i + 1)));
+        lines.push_back(fmt("SFR %04X %s%s%s%s%s", sfr, (sfr & 0x20) ? "GO " : "", (sfr & 0x8000) ? "IRQ " : "", (sfr & 0x2) ? "Z" : "-",
+                            (sfr & 0x4) ? "C" : "-", (sfr & 0x8) ? "S" : "-"));
+        lines.push_back(fmt("PBR %02X ROMBR %02X RAMBR %02X", g->getPBR(), g->getROMBR(), g->getRAMBR()));
+        lines.push_back(fmt("CBR %04X SCBR %02X SCMR %02X", g->getCBR(), g->getSCBR(), g->getSCMR()));
+        lines.push_back(fmt("COLR %02X POR %02X CLSR %d CFGR %02X", g->getCOLR(), g->getPOR(), g->getCLSR(), g->getCFGR()));
+        lines.push_back(fmt("runs %llu  instr %llu", (unsigned long long)g->stats().starts, (unsigned long long)g->stats().instructions));
+        lines.push_back(fmt("pixels %llu  cache fills %llu", (unsigned long long)g->stats().plots, (unsigned long long)g->stats().cache_misses));
+        lines.push_back(fmt("last start %02X:%04X", g->stats().last_start_bank, g->stats().last_start_pc));
+        textLines({detail.x + 10, detail.y + 20, detail.w - 20, detail.h - 26}, lines);
+
+        // the GSU's own frame buffer, drawn the way PLOT lays it out
+        const Rect fb_box{a.x + 310, a.y, a.w - 310, a.h};
+        ctx.groupBox(fb_box, "GSU screen buffer");
+        const Rect fb{fb_box.x + 10, fb_box.y + 22, fb_box.w - 20, fb_box.h - 32};
+        blackBox(fb);
+        const auto& ram = cart.saveRAM();
+        const uint8_t scmr = g->getSCMR();
+        const int bpp = (scmr & 3) == 0 ? 2 : ((scmr & 3) == 3 ? 8 : 4);
+        int mode = ((scmr >> 4) & 2) | ((scmr >> 2) & 1);
+        if (g->getPOR() & 0x10) mode = 3;
+        const int height = mode == 0 ? 128 : (mode == 1 ? 160 : (mode == 2 ? 192 : 256));
+        const int scale = std::max(1, std::min(fb.w / 256, fb.h / height));
+        for (int y = 0; y < height && !ram.empty(); ++y)
+            for (int x = 0; x < 256; ++x) {
+                int tile;
+                switch (mode) {
+                case 0: tile = (x >> 3) * 16 + (y >> 3); break;
+                case 1: tile = (x >> 3) * 20 + (y >> 3); break;
+                case 2: tile = (x >> 3) * 24 + (y >> 3); break;
+                default: tile = ((y & 0x80) ? 0x200 : 0) + ((x & 0x80) ? 0x100 : 0) + ((y >> 3) & 15) * 16 + ((x >> 3) & 15); break;
+                }
+                const std::size_t row = (std::size_t)g->getSCBR() * 1024 + (std::size_t)tile * bpp * 8 + (y & 7) * 2;
+                int c = 0;
+                for (int p = 0; p < bpp; ++p) {
+                    const uint8_t plane = ram[(row + ((p >> 1) << 4) + (p & 1)) % ram.size()];
+                    c |= ((plane >> (7 - (x & 7))) & 1) << p;
+                }
+                if (!c) continue;
+                const uint32_t argb = bpp == 8 ? PPU::toARGB(sys.ppu.cgramWords()[c]) : PPU::toARGB(sys.ppu.cgramWords()[c & 0xFF]);
+                canvas.fill({fb.x + x * scale, fb.y + y * scale, scale, scale}, argb);
+            }
+    } else if (const SA1* s = cart.sa1()) {
+        ctx.groupBox(detail, "SA-1");
+        const CPU& c = s->core();
+        textLines({detail.x + 10, detail.y + 20, detail.w - 20, detail.h - 26}, {
+            fmt("state %s", s->running() ? "running" : "held"),
+            fmt("control %02X", s->controlRegister()),
+            fmt("PC %06X  op %02X %s", c.getProgramCounter(), c.getLastOpcode(), CPU::mnemonic(c.getLastOpcode())),
+            fmt("A %04X X %04X Y %04X", c.getA(), c.getX(), c.getY()),
+            fmt("S %04X D %04X DB %02X P %02X", c.getSP(), c.getD(), c.getDB(), c.getP()),
+            fmt("instructions %llu", (unsigned long long)c.getInstructionCount()),
+        });
+    } else if (const DSP1* d = cart.dsp1()) {
+        ctx.groupBox(detail, "DSP-1");
+        textLines({detail.x + 10, detail.y + 20, detail.w - 20, detail.h - 26}, {
+            fmt("last command %02X", d->lastCommand()),
+            fmt("commands run %u", d->commandsRun()),
+            fmt("status %02X", d->readStatus()),
+        });
+    } else {
+        ctx.groupBox(detail, "Coprocessor");
+        ctx.label({detail.x + 10, detail.y + 22, detail.w - 20, 20}, "This game has no extra chip.");
+    }
 }

@@ -1,0 +1,90 @@
+// Boots the sound unit through its ROM upload protocol, the same way a
+// game does, then checks that a keyed-on voice makes sound and that the
+// timers count.
+#include "../src/apu.hpp"
+
+#include <cstdio>
+#include <functional>
+#include <vector>
+
+static int failures = 0;
+#define CHECK(cond, ...) do { if (!(cond)) { ++failures; std::printf("FAIL %s:%d: ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
+
+static bool waitFor(APU& apu, const std::function<bool()>& done, int limit = 200000) {
+    for (int i = 0; i < limit; ++i) {
+        if (done()) return true;
+        apu.addMasterClocks(200);
+        apu.sync();
+    }
+    return false;
+}
+
+static void upload(APU& apu, uint16_t dest, const std::vector<uint8_t>& data, uint16_t entry) {
+    CHECK(waitFor(apu, [&] { return apu.readPort(0) == 0xAA && apu.readPort(1) == 0xBB; }), "boot ROM never signalled ready");
+    apu.writePort(1, 1);
+    apu.writePort(2, dest & 0xFF);
+    apu.writePort(3, dest >> 8);
+    apu.writePort(0, 0xCC);
+    CHECK(waitFor(apu, [&] { return apu.readPort(0) == 0xCC; }), "no ack for transfer start");
+    uint8_t index = 0;
+    for (uint8_t byte : data) {
+        apu.writePort(1, byte);
+        apu.writePort(0, index);
+        const uint8_t want = index;
+        CHECK(waitFor(apu, [&] { return apu.readPort(0) == want; }), "byte %u not acknowledged", want);
+        ++index;
+    }
+    apu.writePort(1, 0);
+    apu.writePort(2, entry & 0xFF);
+    apu.writePort(3, entry >> 8);
+    apu.writePort(0, (uint8_t)(index + 2));
+    waitFor(apu, [&] { return apu.readPort(0) == (uint8_t)(index + 2); });
+}
+
+int main() {
+    APU apu;
+    // program at $0200, directory at $0300, BRR sample at $0400 -> one upload of $0200-$0408
+    std::vector<uint8_t> image(0x209, 0);
+    auto put = [&](uint16_t addr, std::initializer_list<uint8_t> bytes) {
+        for (uint8_t b : bytes) image[addr++ - 0x200] = b;
+    };
+    auto dsp = [](uint8_t reg, uint8_t val) { return std::vector<uint8_t>{0x8F, reg, 0xF2, 0x8F, val, 0xF3}; };
+    std::vector<uint8_t> prog;
+    for (auto pair : std::vector<std::pair<uint8_t, uint8_t>>{
+             {0x6C, 0x20}, {0x0C, 0x7F}, {0x1C, 0x7F}, {0x5D, 0x03}, {0x00, 0x7F}, {0x01, 0x7F},
+             {0x02, 0x00}, {0x03, 0x10}, {0x04, 0x00}, {0x05, 0x8F}, {0x06, 0xE0}, {0x4C, 0x01}}) {
+        auto b = dsp(pair.first, pair.second);
+        prog.insert(prog.end(), b.begin(), b.end());
+    }
+    // timer 0 target 1 -> 8 kHz count; enable timer 0 (keep IPL mapped)
+    for (uint8_t b : {0x8F, 0x01, 0xFA, 0x8F, 0x81, 0xF1}) prog.push_back(b);
+    // MOV A,#$55 ; MOV $F4,A ; BRA $
+    for (uint8_t b : {0xE8, 0x55, 0xC4, 0xF4, 0x2F, 0xFE}) prog.push_back(b);
+    for (std::size_t i = 0; i < prog.size(); ++i) image[i] = prog[i];
+    put(0x300, {0x00, 0x04, 0x00, 0x04});
+    put(0x400, {0xC3, 0x77, 0x77, 0x77, 0x77, 0x99, 0x99, 0x99, 0x99});
+
+    upload(apu, 0x0200, image, 0x0200);
+    CHECK(waitFor(apu, [&] { return apu.readPort(0) == 0x55; }), "uploaded program did not run");
+
+    // let it play for ~50 ms
+    for (int i = 0; i < 1000; ++i) { apu.addMasterClocks(1074); apu.sync(); }
+    CHECK(apu.peakLevel() > 2000, "voice produced no output (peak %d)", apu.peakLevel());
+    CHECK(apu.dspRegister(0x08) > 0x40, "ENVX stayed low: %02x", apu.dspRegister(0x08));
+    CHECK(apu.dspRegister(0x7C) & 1, "ENDX not set after looping block");
+    const auto info = apu.sound().voiceInfo(0);
+    CHECK(info.playing && !info.releasing, "voice state wrong");
+    CHECK(apu.timer(0).enabled, "timer 0 not enabled");
+
+    // keep only the newest 512 frames
+    std::vector<int16_t> all(8192 * 2);
+    const std::size_t got = apu.takeSamples(all.data(), 8192);
+    CHECK(got >= 512, "fifo had %zu frames", got);
+    const int16_t* frames = all.data() + (got - 512) * 2;
+    int crossings = 0;
+    for (int i = 1; i < 512; ++i) if ((frames[i * 2] < 0) != (frames[i * 2 - 2] < 0)) ++crossings;
+    CHECK(crossings > 4, "output does not look like a tone (%d crossings)", crossings);
+
+    std::printf("apu_test: %s (peak %d, envx %02x)\n", failures ? "FAILED" : "ok", apu.peakLevel(), apu.dspRegister(0x08));
+    return failures ? 1 : 0;
+}

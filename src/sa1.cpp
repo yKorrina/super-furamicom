@@ -1,1413 +1,481 @@
 #include "sa1.hpp"
-#include <algorithm>
-#include <cstring>
-#include <iostream>
 
-// 65816 flag bits
-enum : uint8_t {
-    FLAG_C = 0x01,
-    FLAG_Z = 0x02,
-    FLAG_I = 0x04,
-    FLAG_D = 0x08,
-    FLAG_X = 0x10,  // index 8-bit (native), break (emulation)
-    FLAG_M = 0x20,  // accumulator 8-bit (native)
-    FLAG_V = 0x40,
-    FLAG_N = 0x80,
-};
+#include "mirror.hpp"
 
-SA1::SA1() {
-    bwram.resize(64 * 1024, 0);
+SA1::SA1(const uint8_t* rom_data, std::size_t size, std::vector<uint8_t>& bw)
+    : rom(rom_data), rom_size(size), bwram(bw) {
+    cpu.connectBus(&bus);
+    cpu.setInternalClocks(2);
     reset();
 }
 
 void SA1::reset() {
-    sa1cpu = {};
-    sa1cpu.P = 0x34;
-    sa1cpu.E = true;
-    sa1cpu.SP = 0x01FF;
-    sa1cpu.halted = true;
-    sa1cpu.waiting = false;
-
     iram.fill(0);
-
-    sa1_control = 0x20; // SA-1 halted at power on
-    snes_irq_enable = 0;
-    sa1_cpu_control = 0;
-    sa1_irq_enable = 0;
-    sa1_reset_vector = 0;
-    sa1_nmi_vector = 0;
-    sa1_irq_vector = 0;
-    snes_nmi_vector = 0;
-    snes_irq_vector = 0;
-    snes_to_sa1_msg = 0;
-
-    rom_bank_c = 0;
-    rom_bank_d = 1;
-    rom_bank_e = 2;
-    rom_bank_f = 3;
-
-    snes_bwram_bank = 0;
-    sa1_bwram_bank = 0;
-    bwram_write_enable = 0;
-    sa1_bwram_write_en = 0;
-    bitmap_mode = 0;
-
-    math_a = 0;
-    math_b = 0;
-    math_control = 0;
-    math_result = 0;
-    math_overflow = false;
-
-    dma_control = 0;
-    dma_src_device = 0;
-    dma_src_addr = 0;
-    dma_dst_addr = 0;
-    dma_length = 0;
-    dma_running = false;
-
-    vda = 0;
-    vlbit_buffer = 0;
-    vlbit_remaining = 0;
+    budget = 0;
+    ccnt = 0x20;
+    sie = scnt = cie = 0;
+    sfr_flags = cfr_flags = 0;
+    crv = cnv = civ = snv = siv = 0;
+    prev_nmi = false;
+    tmc = 0;
+    hcnt = vcnt = 0;
+    timer_h = timer_v = timer_clock = 0;
+    latched_h = latched_v = 0;
+    mmc = {{0, 1, 2, 3}};
+    bmaps = bmap = 0;
+    sbwe = cbwe = bwpa = 0;
+    siwp = ciwp = 0;
+    dcnt = cdma = 0;
+    sda = dda = 0;
+    dtc = 0;
+    bbf = 0;
+    brf.fill(0);
+    brf_row = brf_tile = 0;
+    mcnt = 0;
+    ma = mb = 0;
+    mr = 0;
+    overflow = false;
     vbd = 0;
-
-    snes_irq_pending = false;
-    sa1_irq_from_snes = false;
-    sa1_nmi_from_snes = false;
-    snes_irq_flags = 0;
-    sa1_irq_flags = 0;
-
-    override_snes_nmi = false;
-    override_snes_irq = false;
-
-    h_count = 0;
-    v_count = 0;
-
-    cycle_accumulator = 0;
+    vda = 0;
+    vbit = 0;
 }
 
-void SA1::setROM(const uint8_t* data, std::size_t size) {
-    rom = data;
-    rom_size = size;
-}
+// ---------------------------------------------------------------- memory
 
-// --- Flag helpers ---
-
-void SA1::setFlag(uint8_t flag, bool v) {
-    if (v) sa1cpu.P |= flag;
-    else   sa1cpu.P &= ~flag;
-}
-
-bool SA1::getFlag(uint8_t flag) const {
-    return (sa1cpu.P & flag) != 0;
-}
-
-void SA1::updateNZ8(uint8_t val) {
-    setFlag(FLAG_Z, val == 0);
-    setFlag(FLAG_N, (val & 0x80) != 0);
-}
-
-void SA1::updateNZ16(uint16_t val) {
-    setFlag(FLAG_Z, val == 0);
-    setFlag(FLAG_N, (val & 0x8000) != 0);
-}
-
-// --- ROM address mapping ---
-
-uint32_t SA1::mapROMAddress(uint32_t address) const {
-    uint8_t bank = (address >> 16) & 0xFF;
-    uint16_t offset = address & 0xFFFF;
-
-    // HiROM banks $C0-$FF
-    if (bank >= 0xC0) {
-        uint8_t rom_bank_select;
-        if (bank <= 0xCF) rom_bank_select = rom_bank_c;
-        else if (bank <= 0xDF) rom_bank_select = rom_bank_d;
-        else if (bank <= 0xEF) rom_bank_select = rom_bank_e;
-        else rom_bank_select = rom_bank_f;
-        uint32_t phys = ((uint32_t)(rom_bank_select & 0x07) << 20) | ((uint32_t)(bank & 0x0F) << 16) | offset;
-        return rom_size ? (phys % rom_size) : 0;
+std::size_t SA1::romOffset(uint8_t bank, uint16_t addr) const {
+    if (!(bank & 0x40)) {
+        // LoROM windows: $00-$1F -> C, $20-$3F -> D, $80-$9F -> E, $A0-$BF -> F
+        const int area = ((bank >> 6) & 2) | ((bank >> 5) & 1);
+        const uint8_t reg = mmc[area];
+        const std::size_t block = (reg & 0x80) ? (reg & 7) : (std::size_t)area;
+        return block * 0x100000 + (std::size_t)(bank & 0x1F) * 0x8000 + (addr & 0x7FFF);
     }
+    const int area = (bank >> 4) & 3;                  // $C0/$D0/$E0/$F0
+    return (std::size_t)(mmc[area] & 7) * 0x100000 + ((std::size_t)(bank & 0x0F) << 16) + addr;
+}
 
-    // LoROM banks $00-$3F, $80-$BF (offset >= $8000)
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x8000) {
-        uint8_t mapped_bank = bank & 0x3F;
-        uint8_t rom_bank_select;
-        if (mapped_bank <= 0x1F) rom_bank_select = rom_bank_c;
-        else rom_bank_select = rom_bank_d;
-        uint32_t phys = ((uint32_t)(rom_bank_select & 0x07) << 20) |
-                         ((uint32_t)(mapped_bank & 0x1F) << 15) |
-                         (uint32_t)(offset & 0x7FFF);
-        return rom_size ? (phys % rom_size) : 0;
+uint8_t SA1::romByte(std::size_t offset) const {
+    return rom_size ? rom[mirrorOffset(offset, rom_size)] : 0;
+}
+
+uint8_t SA1::bwByte(std::size_t offset) const {
+    return bwram.empty() ? 0 : bwram[mirrorOffset(offset, bwram.size())];
+}
+
+void SA1::bwWrite(std::size_t offset, uint8_t v, bool from_snes) {
+    if (bwram.empty()) return;
+    offset = mirrorOffset(offset, bwram.size());
+    const std::size_t protected_size = (std::size_t)256 << (bwpa & 0x0F);
+    const bool enabled = from_snes ? (sbwe & 0x80) : (cbwe & 0x80);
+    if (!enabled && offset < protected_size) return;
+    bwram[offset] = v;
+}
+
+// The $60-$6F view packs 2 or 4 pixels into each BW-RAM byte.
+uint8_t SA1::bitmapRead(std::size_t pixel) const {
+    if (bbf & 0x80) return (bwByte(pixel >> 2) >> ((pixel & 3) * 2)) & 3;
+    return (bwByte(pixel >> 1) >> ((pixel & 1) * 4)) & 15;
+}
+
+void SA1::bitmapWrite(std::size_t pixel, uint8_t v) {
+    if (bwram.empty()) return;
+    if (bbf & 0x80) {
+        const std::size_t at = mirrorOffset(pixel >> 2, bwram.size());
+        const int shift = (int)(pixel & 3) * 2;
+        bwram[at] = (uint8_t)((bwram[at] & ~(3 << shift)) | ((v & 3) << shift));
+    } else {
+        const std::size_t at = mirrorOffset(pixel >> 1, bwram.size());
+        const int shift = (int)(pixel & 1) * 4;
+        bwram[at] = (uint8_t)((bwram[at] & ~(15 << shift)) | ((v & 15) << shift));
     }
+}
 
-    // Banks $40-$7F (LoROM mapped to banks E/F)
-    if (bank >= 0x40 && bank <= 0x7F && offset >= 0x8000) {
-        uint8_t mapped_bank = bank - 0x40;
-        uint8_t rom_bank_select = (mapped_bank <= 0x1F) ? rom_bank_e : rom_bank_f;
-        uint32_t phys = ((uint32_t)(rom_bank_select & 0x07) << 20) |
-                         ((uint32_t)(mapped_bank & 0x1F) << 15) |
-                         (uint32_t)(offset & 0x7FFF);
-        return rom_size ? (phys % rom_size) : 0;
+void SA1::iramWrite(uint16_t offset, uint8_t v, bool from_snes) {
+    offset &= 0x7FF;
+    const uint8_t mask = from_snes ? siwp : ciwp;
+    if (!((mask >> (offset >> 8)) & 1)) return;
+    iram[offset] = v;
+}
+
+// ---------------------------------------------------------------- SNES side
+
+bool SA1::snesRead(uint32_t address, uint8_t& value) {
+    const uint8_t bank = (uint8_t)(address >> 16);
+    const uint16_t a = (uint16_t)address;
+
+    // character conversion type 1 hands out converted tiles to the SNES DMA
+    const bool converting = (dcnt & 0xB0) == 0xA0 && !(cdma & 0x80);
+
+    if (!(bank & 0x40)) {
+        if (a >= 0x2200 && a < 0x2400) { value = readRegister(a, true); return true; }
+        if (a >= 0x3000 && a < 0x3800) { value = iram[a & 0x7FF]; return true; }
+        if (a >= 0x6000 && a < 0x8000) {
+            const std::size_t off = (std::size_t)(bmaps & 0x1F) * 0x2000 + (a - 0x6000);
+            const std::size_t start = (sda >> 16) >= 0x40 ? (sda & 0x0FFFFF) : (std::size_t)(bmaps & 0x1F) * 0x2000 + ((sda & 0xFFFF) - 0x6000);
+            value = (converting && off >= start) ? charConvertByte(off - start) : bwByte(off);
+            return true;
+        }
+        if (a >= 0x8000) { value = romByte(romOffset(bank, a)); return true; }
+        return false;
     }
+    if (bank >= 0xC0) { value = romByte(romOffset(bank, a)); return true; }
+    if (bank >= 0x40 && bank < 0x50) {
+        const std::size_t off = ((std::size_t)(bank & 0x0F) << 16) | a;
+        const std::size_t start = sda & 0x0FFFFF;
+        value = (converting && (sda >> 16) >= 0x40 && off >= start) ? charConvertByte(off - start) : bwByte(off);
+        return true;
+    }
+    return false;
+}
 
+bool SA1::snesWrite(uint32_t address, uint8_t value) {
+    const uint8_t bank = (uint8_t)(address >> 16);
+    const uint16_t a = (uint16_t)address;
+    if (!(bank & 0x40)) {
+        if (a >= 0x2200 && a < 0x2400) { writeRegister(a, value, true); return true; }
+        if (a >= 0x3000 && a < 0x3800) { iramWrite(a, value, true); return true; }
+        if (a >= 0x6000 && a < 0x8000) { bwWrite((std::size_t)(bmaps & 0x1F) * 0x2000 + (a - 0x6000), value, true); return true; }
+        return a >= 0x8000;
+    }
+    if (bank >= 0x40 && bank < 0x50) {
+        bwWrite(((std::size_t)(bank & 0x0F) << 16) | a, value, true);
+        return true;
+    }
+    return bank >= 0xC0;
+}
+
+bool SA1::snesVector(uint32_t address, uint8_t& value) {
+    if ((address >> 16) != 0) return false;
+    const uint16_t a = (uint16_t)address;
+    if ((scnt & 0x10) && (a == 0xFFEA || a == 0xFFEB)) {
+        value = (a & 1) ? (uint8_t)(snv >> 8) : (uint8_t)snv;
+        return true;
+    }
+    if ((scnt & 0x40) && (a == 0xFFEE || a == 0xFFEF)) {
+        value = (a & 1) ? (uint8_t)(siv >> 8) : (uint8_t)siv;
+        return true;
+    }
+    return false;
+}
+
+bool SA1::snesIRQ() const {
+    return ((sfr_flags & 0x80) && (sie & 0x80)) || ((sfr_flags & 0x20) && (sie & 0x20));
+}
+
+// ---------------------------------------------------------------- SA-1 side
+
+uint8_t SA1::Bus::read(uint32_t address) { return sa1.sa1Read(address); }
+void SA1::Bus::write(uint32_t address, uint8_t value) { sa1.sa1Write(address, value); }
+
+uint8_t SA1::Bus::readVector(uint32_t address) {
+    const uint16_t a = (uint16_t)address;
+    switch (a) {
+    case 0xFFFC: return (uint8_t)sa1.crv;
+    case 0xFFFD: return (uint8_t)(sa1.crv >> 8);
+    case 0xFFEA: case 0xFFFA: return (uint8_t)sa1.cnv;
+    case 0xFFEB: case 0xFFFB: return (uint8_t)(sa1.cnv >> 8);
+    case 0xFFEE: case 0xFFFE: return (uint8_t)sa1.civ;
+    case 0xFFEF: case 0xFFFF: return (uint8_t)(sa1.civ >> 8);
+    default: return sa1.sa1Read(address);
+    }
+}
+
+int SA1::Bus::accessClocks(uint32_t address) const {
+    const uint8_t bank = (uint8_t)(address >> 16);
+    const uint16_t a = (uint16_t)address;
+    if ((bank >= 0x40 && bank < 0x70) || (!(bank & 0x40) && a >= 0x6000 && a < 0x8000)) return 4;   // BW-RAM
+    return 2;
+}
+
+uint8_t SA1::sa1Read(uint32_t address) {
+    const uint8_t bank = (uint8_t)(address >> 16);
+    const uint16_t a = (uint16_t)address;
+    if (!(bank & 0x40)) {
+        if (a < 0x0800) return iram[a];
+        if (a >= 0x2200 && a < 0x2400) return readRegister(a, false);
+        if (a >= 0x3000 && a < 0x3800) return iram[a & 0x7FF];
+        if (a >= 0x6000 && a < 0x8000) {
+            if (bmap & 0x80) return bitmapRead((std::size_t)(bmap & 0x7F) * 0x2000 + (a - 0x6000));
+            return bwByte((std::size_t)(bmap & 0x1F) * 0x2000 + (a - 0x6000));
+        }
+        if (a >= 0x8000) return romByte(romOffset(bank, a));
+        return 0;
+    }
+    if (bank >= 0xC0) return romByte(romOffset(bank, a));
+    if (bank < 0x50) return bwByte(((std::size_t)(bank & 0x0F) << 16) | a);
+    if (bank >= 0x60 && bank < 0x70) return bitmapRead(((std::size_t)(bank & 0x0F) << 16) | a);
     return 0;
 }
 
-// --- SA-1 CPU memory access ---
-
-uint8_t SA1::sa1Read(uint32_t addr) {
-    uint8_t bank = (addr >> 16) & 0xFF;
-    uint16_t offset = addr & 0xFFFF;
-
-    // I-RAM at $0000-$07FF in banks $00-$3F, $80-$BF
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset <= 0x07FF) {
-        return iram[offset];
-    }
-
-    // I-RAM at $3000-$37FF
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x3000 && offset <= 0x37FF) {
-        return iram[offset - 0x3000];
-    }
-
-    // SA-1 register reads ($2300-$23FF)
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x2300 && offset <= 0x23FF) {
-        return snesRead(offset); // reuse same register interface
-    }
-
-    // BW-RAM: $6000-$7FFF with bank select
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x6000 && offset < 0x8000) {
-        uint32_t bw_addr = ((uint32_t)(sa1_bwram_bank & 0x1F) << 13) | (offset - 0x6000);
-        if (bw_addr < bwram.size()) return bwram[bw_addr];
-        return 0;
-    }
-
-    // BW-RAM full: $40-$4F
-    if (bank >= 0x40 && bank <= 0x4F) {
-        uint32_t bw_addr = ((uint32_t)(bank - 0x40) << 16) | offset;
-        if (bw_addr < bwram.size()) return bwram[bw_addr];
-        return 0;
-    }
-
-    // BW-RAM bitmap view: $60-$6F (SA-1 CPU only)
-    if (bank >= 0x60 && bank <= 0x6F) {
-        uint32_t linear = ((uint32_t)(bank - 0x60) << 16) | offset;
-        if (bitmap_mode & 0x04) {
-            // 4bpp mode
-            uint32_t bw_addr = (linear >> 1) % bwram.size();
-            uint8_t shift = (linear & 1) * 4;
-            return (bwram[bw_addr] >> shift) & 0x0F;
-        } else {
-            // 2bpp mode
-            uint32_t bw_addr = (linear >> 2) % bwram.size();
-            uint8_t shift = (linear & 3) * 2;
-            return (bwram[bw_addr] >> shift) & 0x03;
-        }
-    }
-
-    // ROM access
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x8000) {
-        uint32_t phys = mapROMAddress(addr);
-        if (rom && phys < rom_size) return rom[phys];
-        return 0;
-    }
-    if (bank >= 0xC0) {
-        uint32_t phys = mapROMAddress(addr);
-        if (rom && phys < rom_size) return rom[phys];
-        return 0;
-    }
-
-    return 0;
-}
-
-void SA1::sa1Write(uint32_t addr, uint8_t data) {
-    uint8_t bank = (addr >> 16) & 0xFF;
-    uint16_t offset = addr & 0xFFFF;
-
-    // I-RAM at $0000-$07FF
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset <= 0x07FF) {
-        iram[offset] = data;
-        return;
-    }
-
-    // I-RAM at $3000-$37FF
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x3000 && offset <= 0x37FF) {
-        iram[offset - 0x3000] = data;
-        return;
-    }
-
-    // SA-1 registers ($2200-$22FF write)
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x2200 && offset <= 0x22FF) {
-        snesWrite(offset, data);
-        return;
-    }
-
-    // BW-RAM: $6000-$7FFF
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x6000 && offset < 0x8000) {
-        if (sa1_bwram_write_en) {
-            uint32_t bw_addr = ((uint32_t)(sa1_bwram_bank & 0x1F) << 13) | (offset - 0x6000);
-            if (bw_addr < bwram.size()) bwram[bw_addr] = data;
+void SA1::sa1Write(uint32_t address, uint8_t value) {
+    const uint8_t bank = (uint8_t)(address >> 16);
+    const uint16_t a = (uint16_t)address;
+    if (!(bank & 0x40)) {
+        if (a < 0x0800) { iramWrite(a, value, false); return; }
+        if (a >= 0x2200 && a < 0x2400) { writeRegister(a, value, false); return; }
+        if (a >= 0x3000 && a < 0x3800) { iramWrite(a, value, false); return; }
+        if (a >= 0x6000 && a < 0x8000) {
+            if (bmap & 0x80) bitmapWrite((std::size_t)(bmap & 0x7F) * 0x2000 + (a - 0x6000), value);
+            else bwWrite((std::size_t)(bmap & 0x1F) * 0x2000 + (a - 0x6000), value, false);
         }
         return;
     }
-
-    // BW-RAM full: $40-$4F
-    if (bank >= 0x40 && bank <= 0x4F) {
-        if (sa1_bwram_write_en) {
-            uint32_t bw_addr = ((uint32_t)(bank - 0x40) << 16) | offset;
-            if (bw_addr < bwram.size()) bwram[bw_addr] = data;
-        }
-        return;
-    }
-
-    // BW-RAM bitmap view: $60-$6F
-    if (bank >= 0x60 && bank <= 0x6F) {
-        if (!sa1_bwram_write_en) return;
-        uint32_t linear = ((uint32_t)(bank - 0x60) << 16) | offset;
-        if (bitmap_mode & 0x04) {
-            uint32_t bw_addr = (linear >> 1) % bwram.size();
-            uint8_t shift = (linear & 1) * 4;
-            bwram[bw_addr] = (bwram[bw_addr] & ~(0x0F << shift)) | ((data & 0x0F) << shift);
-        } else {
-            uint32_t bw_addr = (linear >> 2) % bwram.size();
-            uint8_t shift = (linear & 3) * 2;
-            bwram[bw_addr] = (bwram[bw_addr] & ~(0x03 << shift)) | ((data & 0x03) << shift);
-        }
-        return;
-    }
+    if (bank >= 0x40 && bank < 0x50) bwWrite(((std::size_t)(bank & 0x0F) << 16) | a, value, false);
+    else if (bank >= 0x60 && bank < 0x70) bitmapWrite(((std::size_t)(bank & 0x0F) << 16) | a, value);
 }
 
-uint8_t SA1::sa1ReadImm() {
-    uint32_t addr = ((uint32_t)sa1cpu.PB << 16) | sa1cpu.PC;
-    sa1cpu.PC++;
-    return sa1Read(addr);
-}
+// ---------------------------------------------------------------- registers
 
-uint16_t SA1::sa1Read16(uint32_t addr) {
-    uint8_t lo = sa1Read(addr);
-    uint8_t hi = sa1Read(addr + 1);
-    return (uint16_t)lo | ((uint16_t)hi << 8);
-}
-
-void SA1::sa1Write16(uint32_t addr, uint16_t data) {
-    sa1Write(addr, data & 0xFF);
-    sa1Write(addr + 1, (data >> 8) & 0xFF);
-}
-
-void SA1::sa1Push8(uint8_t data) {
-    sa1Write(sa1cpu.SP, data);
-    if (sa1cpu.E)
-        sa1cpu.SP = 0x0100 | ((sa1cpu.SP - 1) & 0xFF);
-    else
-        sa1cpu.SP--;
-}
-
-void SA1::sa1Push16(uint16_t data) {
-    sa1Push8((data >> 8) & 0xFF);
-    sa1Push8(data & 0xFF);
-}
-
-uint8_t SA1::sa1Pop8() {
-    if (sa1cpu.E)
-        sa1cpu.SP = 0x0100 | ((sa1cpu.SP + 1) & 0xFF);
-    else
-        sa1cpu.SP++;
-    return sa1Read(sa1cpu.SP);
-}
-
-uint16_t SA1::sa1Pop16() {
-    uint8_t lo = sa1Pop8();
-    uint8_t hi = sa1Pop8();
-    return (uint16_t)lo | ((uint16_t)hi << 8);
-}
-
-void SA1::sa1NMI() {
-    if (sa1cpu.halted) return;
-    sa1cpu.waiting = false;
-    sa1Push8(sa1cpu.PB);
-    sa1Push16(sa1cpu.PC);
-    sa1Push8(sa1cpu.P);
-    setFlag(FLAG_I, true);
-    setFlag(FLAG_D, false);
-    sa1cpu.PB = 0x00;
-    sa1cpu.PC = sa1_nmi_vector;
-}
-
-void SA1::sa1IRQ() {
-    if (sa1cpu.halted || getFlag(FLAG_I)) return;
-    sa1cpu.waiting = false;
-    sa1Push8(sa1cpu.PB);
-    sa1Push16(sa1cpu.PC);
-    sa1Push8(sa1cpu.P);
-    setFlag(FLAG_I, true);
-    setFlag(FLAG_D, false);
-    sa1cpu.PB = 0x00;
-    sa1cpu.PC = sa1_irq_vector;
-}
-
-// --- SA-1 CPU step (one instruction) ---
-// Full 65816 instruction execution for the SA-1's internal CPU
-
-void SA1::sa1Step() {
-    if (sa1cpu.halted) return;
-    if (sa1cpu.waiting) {
-        if (sa1cpu.nmi_pending) {
-            sa1cpu.nmi_pending = false;
-            sa1NMI();
-        } else if (sa1cpu.irq_pending && !getFlag(FLAG_I)) {
-            sa1cpu.irq_pending = false;
-            sa1IRQ();
-        }
-        return;
+uint8_t SA1::readRegister(uint16_t addr, bool from_snes) {
+    switch (addr) {
+    case 0x2300: return (uint8_t)(sfr_flags | (scnt & 0x5F));
+    case 0x2301: return (uint8_t)(cfr_flags | (ccnt & 0x0F));
+    case 0x2302: latched_h = (uint16_t)timer_h; latched_v = (uint16_t)timer_v; return (uint8_t)latched_h;
+    case 0x2303: return (uint8_t)(latched_h >> 8);
+    case 0x2304: return (uint8_t)latched_v;
+    case 0x2305: return (uint8_t)(latched_v >> 8);
+    case 0x2306: case 0x2307: case 0x2308: case 0x2309: case 0x230A:
+        return (uint8_t)((uint64_t)mr >> ((addr - 0x2306) * 8));
+    case 0x230B: return overflow ? 0x80 : 0x00;
+    case 0x230C: return (uint8_t)vlPeek();
+    case 0x230D: {
+        const uint8_t v = (uint8_t)(vlPeek() >> 8);
+        if (vbd & 0x80) vbit += (vbd & 0x0F) ? (vbd & 0x0F) : 16;
+        return v;
     }
-
-    // Check pending interrupts
-    if (sa1cpu.nmi_pending) {
-        sa1cpu.nmi_pending = false;
-        sa1NMI();
-        return;
-    }
-    if (sa1cpu.irq_pending && !getFlag(FLAG_I)) {
-        sa1cpu.irq_pending = false;
-        sa1IRQ();
-        return;
-    }
-
-    uint8_t opcode = sa1ReadImm();
-    bool m16 = !sa1cpu.E && !(sa1cpu.P & FLAG_M);
-    bool x16 = !sa1cpu.E && !(sa1cpu.P & FLAG_X);
-
-    // Helper lambdas for addressing modes
-    auto imm8 = [&]() -> uint8_t { return sa1ReadImm(); };
-    auto imm16 = [&]() -> uint16_t { uint8_t lo = sa1ReadImm(); return lo | ((uint16_t)sa1ReadImm() << 8); };
-    auto immM = [&]() -> uint16_t { return m16 ? imm16() : imm8(); };
-    auto immX = [&]() -> uint16_t { return x16 ? imm16() : imm8(); };
-
-    auto abs_ = [&]() -> uint32_t {
-        uint16_t lo = sa1ReadImm();
-        lo |= (uint16_t)sa1ReadImm() << 8;
-        return ((uint32_t)sa1cpu.DB << 16) | lo;
-    };
-    auto absX = [&]() -> uint32_t {
-        uint16_t base = sa1ReadImm();
-        base |= (uint16_t)sa1ReadImm() << 8;
-        return ((uint32_t)sa1cpu.DB << 16) | (uint16_t)(base + sa1cpu.X);
-    };
-    auto absY = [&]() -> uint32_t {
-        uint16_t base = sa1ReadImm();
-        base |= (uint16_t)sa1ReadImm() << 8;
-        return ((uint32_t)sa1cpu.DB << 16) | (uint16_t)(base + sa1cpu.Y);
-    };
-    auto absLong = [&]() -> uint32_t {
-        uint8_t lo = sa1ReadImm();
-        uint8_t mid = sa1ReadImm();
-        uint8_t hi = sa1ReadImm();
-        return ((uint32_t)hi << 16) | ((uint32_t)mid << 8) | lo;
-    };
-    auto absLongX = [&]() -> uint32_t {
-        uint32_t base = absLong();
-        return base + sa1cpu.X;
-    };
-    auto dp = [&]() -> uint32_t {
-        uint8_t off = sa1ReadImm();
-        return (sa1cpu.D + off) & 0xFFFF;
-    };
-    auto dpX = [&]() -> uint32_t {
-        uint8_t off = sa1ReadImm();
-        if (sa1cpu.E)
-            return (sa1cpu.D & 0xFF00) | ((sa1cpu.D + off + sa1cpu.X) & 0xFF);
-        return (sa1cpu.D + off + sa1cpu.X) & 0xFFFF;
-    };
-    auto dpY = [&]() -> uint32_t {
-        uint8_t off = sa1ReadImm();
-        if (sa1cpu.E)
-            return (sa1cpu.D & 0xFF00) | ((sa1cpu.D + off + sa1cpu.Y) & 0xFF);
-        return (sa1cpu.D + off + sa1cpu.Y) & 0xFFFF;
-    };
-    auto dpInd = [&]() -> uint32_t {
-        uint32_t ptr = dp();
-        uint16_t addr16 = sa1Read16(ptr);
-        return ((uint32_t)sa1cpu.DB << 16) | addr16;
-    };
-    auto dpIndLong = [&]() -> uint32_t {
-        uint32_t ptr = dp();
-        uint8_t lo = sa1Read(ptr);
-        uint8_t mid = sa1Read((ptr + 1) & 0xFFFF);
-        uint8_t hi = sa1Read((ptr + 2) & 0xFFFF);
-        return ((uint32_t)hi << 16) | ((uint32_t)mid << 8) | lo;
-    };
-    auto dpIndX = [&]() -> uint32_t {
-        uint8_t off = sa1ReadImm();
-        uint32_t ptr;
-        if (sa1cpu.E)
-            ptr = (sa1cpu.D & 0xFF00) | ((sa1cpu.D + off + sa1cpu.X) & 0xFF);
-        else
-            ptr = (sa1cpu.D + off + sa1cpu.X) & 0xFFFF;
-        uint16_t addr16 = sa1Read16(ptr);
-        return ((uint32_t)sa1cpu.DB << 16) | addr16;
-    };
-    auto dpIndY = [&]() -> uint32_t {
-        uint32_t ptr = dp();
-        uint16_t base = sa1Read16(ptr);
-        return ((uint32_t)sa1cpu.DB << 16) | (uint16_t)(base + sa1cpu.Y);
-    };
-    auto dpIndYLong = [&]() -> uint32_t {
-        uint32_t ptr = dp();
-        uint8_t lo = sa1Read(ptr);
-        uint8_t mid = sa1Read((ptr + 1) & 0xFFFF);
-        uint8_t hi = sa1Read((ptr + 2) & 0xFFFF);
-        return ((uint32_t)hi << 16) | ((uint16_t)((lo | ((uint16_t)mid << 8)) + sa1cpu.Y));
-    };
-    auto sr = [&]() -> uint32_t {
-        uint8_t off = sa1ReadImm();
-        return (sa1cpu.SP + off) & 0xFFFF;
-    };
-    auto srIndY = [&]() -> uint32_t {
-        uint8_t off = sa1ReadImm();
-        uint32_t ptr = (sa1cpu.SP + off) & 0xFFFF;
-        uint16_t base = sa1Read16(ptr);
-        return ((uint32_t)sa1cpu.DB << 16) | (uint16_t)(base + sa1cpu.Y);
-    };
-
-    // Read memory value (8 or 16 bit depending on M flag)
-    auto readM = [&](uint32_t addr) -> uint16_t {
-        return m16 ? sa1Read16(addr) : sa1Read(addr);
-    };
-    auto writeM = [&](uint32_t addr, uint16_t val) {
-        if (m16) sa1Write16(addr, val);
-        else sa1Write(addr, val & 0xFF);
-    };
-    auto readX = [&](uint32_t addr) -> uint16_t {
-        return x16 ? sa1Read16(addr) : sa1Read(addr);
-    };
-    auto writeX = [&](uint32_t addr, uint16_t val) {
-        if (x16) sa1Write16(addr, val);
-        else sa1Write(addr, val & 0xFF);
-    };
-
-    // NZ update helpers
-    auto nzM = [&](uint16_t val) { if (m16) updateNZ16(val); else updateNZ8(val & 0xFF); };
-    auto nzX = [&](uint16_t val) { if (x16) updateNZ16(val); else updateNZ8(val & 0xFF); };
-
-    // Branch helper
-    auto branch = [&](bool cond) {
-        int8_t rel = (int8_t)sa1ReadImm();
-        if (cond) sa1cpu.PC = (uint16_t)(sa1cpu.PC + rel);
-    };
-
-    // ADC/SBC helpers
-    auto doADC = [&](uint16_t operand) {
-        bool decimal = getFlag(FLAG_D);
-        if (m16) {
-            uint32_t result;
-            if (decimal) {
-                uint32_t al = (sa1cpu.A & 0x000F) + (operand & 0x000F) + (getFlag(FLAG_C) ? 1 : 0);
-                if (al > 0x0009) al += 0x0006;
-                uint32_t ah = ((sa1cpu.A >> 4) & 0x000F) + ((operand >> 4) & 0x000F) + (al > 0x000F ? 1 : 0);
-                al &= 0x000F;
-                if (ah > 0x0009) ah += 0x0006;
-                uint32_t ahh = ((sa1cpu.A >> 8) & 0x000F) + ((operand >> 8) & 0x000F) + (ah > 0x000F ? 1 : 0);
-                ah &= 0x000F;
-                if (ahh > 0x0009) ahh += 0x0006;
-                uint32_t ahhh = ((sa1cpu.A >> 12) & 0x000F) + ((operand >> 12) & 0x000F) + (ahh > 0x000F ? 1 : 0);
-                ahh &= 0x000F;
-                if (ahhh > 0x0009) ahhh += 0x0006;
-                setFlag(FLAG_C, ahhh > 0x000F);
-                result = (al) | (ah << 4) | (ahh << 8) | ((ahhh & 0x0F) << 12);
-            } else {
-                result = (uint32_t)sa1cpu.A + (uint32_t)operand + (getFlag(FLAG_C) ? 1 : 0);
-                setFlag(FLAG_C, result > 0xFFFF);
-                setFlag(FLAG_V, (~(sa1cpu.A ^ operand) & (sa1cpu.A ^ result) & 0x8000) != 0);
-            }
-            sa1cpu.A = (uint16_t)result;
-            updateNZ16(sa1cpu.A);
-        } else {
-            uint8_t a8 = sa1cpu.A & 0xFF;
-            uint8_t op8 = operand & 0xFF;
-            uint16_t result;
-            if (decimal) {
-                uint16_t al = (a8 & 0x0F) + (op8 & 0x0F) + (getFlag(FLAG_C) ? 1 : 0);
-                if (al > 9) al += 6;
-                uint16_t ah = (a8 >> 4) + (op8 >> 4) + (al > 0x0F ? 1 : 0);
-                al &= 0x0F;
-                if (ah > 9) ah += 6;
-                setFlag(FLAG_C, ah > 0x0F);
-                result = (al) | ((ah & 0x0F) << 4);
-            } else {
-                result = (uint16_t)a8 + (uint16_t)op8 + (getFlag(FLAG_C) ? 1 : 0);
-                setFlag(FLAG_C, result > 0xFF);
-                setFlag(FLAG_V, (~(a8 ^ op8) & (a8 ^ result) & 0x80) != 0);
-            }
-            sa1cpu.A = (sa1cpu.A & 0xFF00) | (result & 0xFF);
-            updateNZ8(result & 0xFF);
-        }
-    };
-
-    auto doSBC = [&](uint16_t operand) {
-        bool decimal = getFlag(FLAG_D);
-        if (m16) {
-            if (decimal) {
-                // BCD subtraction 16-bit (rare)
-                uint32_t result = (uint32_t)sa1cpu.A - (uint32_t)operand - (getFlag(FLAG_C) ? 0 : 1);
-                setFlag(FLAG_C, result <= 0xFFFF);
-                sa1cpu.A = (uint16_t)result;
-            } else {
-                uint32_t result = (uint32_t)sa1cpu.A - (uint32_t)operand - (getFlag(FLAG_C) ? 0 : 1);
-                setFlag(FLAG_V, ((sa1cpu.A ^ operand) & (sa1cpu.A ^ result) & 0x8000) != 0);
-                setFlag(FLAG_C, result <= 0xFFFF);
-                sa1cpu.A = (uint16_t)result;
-            }
-            updateNZ16(sa1cpu.A);
-        } else {
-            uint8_t a8 = sa1cpu.A & 0xFF;
-            uint8_t op8 = operand & 0xFF;
-            if (decimal) {
-                int16_t al = (a8 & 0x0F) - (op8 & 0x0F) - (getFlag(FLAG_C) ? 0 : 1);
-                if (al < 0) al = ((al - 6) & 0x0F) | 0xF0;
-                int16_t ah = (a8 >> 4) - (op8 >> 4) + (al < 0 ? -1 : 0);
-                if (ah < 0) ah = (ah - 6) & 0x0F;
-                setFlag(FLAG_C, (uint16_t)a8 >= (uint16_t)op8 + (getFlag(FLAG_C) ? 0 : 1));
-                sa1cpu.A = (sa1cpu.A & 0xFF00) | ((al & 0x0F) | ((ah & 0x0F) << 4));
-            } else {
-                uint16_t result = (uint16_t)a8 - (uint16_t)op8 - (getFlag(FLAG_C) ? 0 : 1);
-                setFlag(FLAG_V, ((a8 ^ op8) & (a8 ^ result) & 0x80) != 0);
-                setFlag(FLAG_C, result <= 0xFF);
-                sa1cpu.A = (sa1cpu.A & 0xFF00) | (result & 0xFF);
-            }
-            updateNZ8(sa1cpu.A & 0xFF);
-        }
-    };
-
-    auto doCMP = [&](uint16_t reg, uint16_t operand, bool wide) {
-        if (wide) {
-            uint32_t result = (uint32_t)reg - (uint32_t)operand;
-            setFlag(FLAG_C, reg >= operand);
-            updateNZ16((uint16_t)result);
-        } else {
-            uint16_t r8 = (reg & 0xFF);
-            uint16_t o8 = (operand & 0xFF);
-            uint16_t result = r8 - o8;
-            setFlag(FLAG_C, r8 >= o8);
-            updateNZ8(result & 0xFF);
-        }
-    };
-
-    switch (opcode) {
-    // --- LDA ---
-    case 0xA9: { uint16_t v = immM(); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xA5: { uint32_t a = dp(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xB5: { uint32_t a = dpX(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xAD: { uint32_t a = abs_(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xBD: { uint32_t a = absX(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xB9: { uint32_t a = absY(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xAF: { uint32_t a = absLong(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xBF: { uint32_t a = absLongX(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xA1: { uint32_t a = dpIndX(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xB1: { uint32_t a = dpIndY(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xB2: { uint32_t a = dpInd(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xA7: { uint32_t a = dpIndLong(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xB7: { uint32_t a = dpIndYLong(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xA3: { uint32_t a = sr(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-    case 0xB3: { uint32_t a = srIndY(); uint16_t v = readM(a); sa1cpu.A = m16 ? v : ((sa1cpu.A & 0xFF00) | (v & 0xFF)); nzM(sa1cpu.A); break; }
-
-    // --- LDX ---
-    case 0xA2: { uint16_t v = immX(); sa1cpu.X = x16 ? v : (v & 0xFF); nzX(sa1cpu.X); break; }
-    case 0xA6: { uint32_t a = dp(); sa1cpu.X = readX(a); nzX(sa1cpu.X); break; }
-    case 0xB6: { uint32_t a = dpY(); sa1cpu.X = readX(a); nzX(sa1cpu.X); break; }
-    case 0xAE: { uint32_t a = abs_(); sa1cpu.X = readX(a); nzX(sa1cpu.X); break; }
-    case 0xBE: { uint32_t a = absY(); sa1cpu.X = readX(a); nzX(sa1cpu.X); break; }
-
-    // --- LDY ---
-    case 0xA0: { uint16_t v = immX(); sa1cpu.Y = x16 ? v : (v & 0xFF); nzX(sa1cpu.Y); break; }
-    case 0xA4: { uint32_t a = dp(); sa1cpu.Y = readX(a); nzX(sa1cpu.Y); break; }
-    case 0xB4: { uint32_t a = dpX(); sa1cpu.Y = readX(a); nzX(sa1cpu.Y); break; }
-    case 0xAC: { uint32_t a = abs_(); sa1cpu.Y = readX(a); nzX(sa1cpu.Y); break; }
-    case 0xBC: { uint32_t a = absX(); sa1cpu.Y = readX(a); nzX(sa1cpu.Y); break; }
-
-    // --- STA ---
-    case 0x85: { uint32_t a = dp(); writeM(a, sa1cpu.A); break; }
-    case 0x95: { uint32_t a = dpX(); writeM(a, sa1cpu.A); break; }
-    case 0x8D: { uint32_t a = abs_(); writeM(a, sa1cpu.A); break; }
-    case 0x9D: { uint32_t a = absX(); writeM(a, sa1cpu.A); break; }
-    case 0x99: { uint32_t a = absY(); writeM(a, sa1cpu.A); break; }
-    case 0x8F: { uint32_t a = absLong(); writeM(a, sa1cpu.A); break; }
-    case 0x9F: { uint32_t a = absLongX(); writeM(a, sa1cpu.A); break; }
-    case 0x81: { uint32_t a = dpIndX(); writeM(a, sa1cpu.A); break; }
-    case 0x91: { uint32_t a = dpIndY(); writeM(a, sa1cpu.A); break; }
-    case 0x92: { uint32_t a = dpInd(); writeM(a, sa1cpu.A); break; }
-    case 0x87: { uint32_t a = dpIndLong(); writeM(a, sa1cpu.A); break; }
-    case 0x97: { uint32_t a = dpIndYLong(); writeM(a, sa1cpu.A); break; }
-    case 0x83: { uint32_t a = sr(); writeM(a, sa1cpu.A); break; }
-    case 0x93: { uint32_t a = srIndY(); writeM(a, sa1cpu.A); break; }
-
-    // --- STX ---
-    case 0x86: { uint32_t a = dp(); writeX(a, sa1cpu.X); break; }
-    case 0x96: { uint32_t a = dpY(); writeX(a, sa1cpu.X); break; }
-    case 0x8E: { uint32_t a = abs_(); writeX(a, sa1cpu.X); break; }
-
-    // --- STY ---
-    case 0x84: { uint32_t a = dp(); writeX(a, sa1cpu.Y); break; }
-    case 0x94: { uint32_t a = dpX(); writeX(a, sa1cpu.Y); break; }
-    case 0x8C: { uint32_t a = abs_(); writeX(a, sa1cpu.Y); break; }
-
-    // --- STZ ---
-    case 0x64: { uint32_t a = dp(); writeM(a, 0); break; }
-    case 0x74: { uint32_t a = dpX(); writeM(a, 0); break; }
-    case 0x9C: { uint32_t a = abs_(); writeM(a, 0); break; }
-    case 0x9E: { uint32_t a = absX(); writeM(a, 0); break; }
-
-    // --- ADC ---
-    case 0x69: doADC(immM()); break;
-    case 0x65: doADC(readM(dp())); break;
-    case 0x75: doADC(readM(dpX())); break;
-    case 0x6D: doADC(readM(abs_())); break;
-    case 0x7D: doADC(readM(absX())); break;
-    case 0x79: doADC(readM(absY())); break;
-    case 0x6F: doADC(readM(absLong())); break;
-    case 0x7F: doADC(readM(absLongX())); break;
-    case 0x61: doADC(readM(dpIndX())); break;
-    case 0x71: doADC(readM(dpIndY())); break;
-    case 0x72: doADC(readM(dpInd())); break;
-    case 0x67: doADC(readM(dpIndLong())); break;
-    case 0x77: doADC(readM(dpIndYLong())); break;
-    case 0x63: doADC(readM(sr())); break;
-    case 0x73: doADC(readM(srIndY())); break;
-
-    // --- SBC ---
-    case 0xE9: doSBC(immM()); break;
-    case 0xE5: doSBC(readM(dp())); break;
-    case 0xF5: doSBC(readM(dpX())); break;
-    case 0xED: doSBC(readM(abs_())); break;
-    case 0xFD: doSBC(readM(absX())); break;
-    case 0xF9: doSBC(readM(absY())); break;
-    case 0xEF: doSBC(readM(absLong())); break;
-    case 0xFF: doSBC(readM(absLongX())); break;
-    case 0xE1: doSBC(readM(dpIndX())); break;
-    case 0xF1: doSBC(readM(dpIndY())); break;
-    case 0xF2: doSBC(readM(dpInd())); break;
-    case 0xE7: doSBC(readM(dpIndLong())); break;
-    case 0xF7: doSBC(readM(dpIndYLong())); break;
-    case 0xE3: doSBC(readM(sr())); break;
-    case 0xF3: doSBC(readM(srIndY())); break;
-
-    // --- CMP ---
-    case 0xC9: doCMP(sa1cpu.A, immM(), m16); break;
-    case 0xC5: doCMP(sa1cpu.A, readM(dp()), m16); break;
-    case 0xD5: doCMP(sa1cpu.A, readM(dpX()), m16); break;
-    case 0xCD: doCMP(sa1cpu.A, readM(abs_()), m16); break;
-    case 0xDD: doCMP(sa1cpu.A, readM(absX()), m16); break;
-    case 0xD9: doCMP(sa1cpu.A, readM(absY()), m16); break;
-    case 0xCF: doCMP(sa1cpu.A, readM(absLong()), m16); break;
-    case 0xDF: doCMP(sa1cpu.A, readM(absLongX()), m16); break;
-    case 0xC1: doCMP(sa1cpu.A, readM(dpIndX()), m16); break;
-    case 0xD1: doCMP(sa1cpu.A, readM(dpIndY()), m16); break;
-    case 0xD2: doCMP(sa1cpu.A, readM(dpInd()), m16); break;
-    case 0xC7: doCMP(sa1cpu.A, readM(dpIndLong()), m16); break;
-    case 0xD7: doCMP(sa1cpu.A, readM(dpIndYLong()), m16); break;
-    case 0xC3: doCMP(sa1cpu.A, readM(sr()), m16); break;
-    case 0xD3: doCMP(sa1cpu.A, readM(srIndY()), m16); break;
-
-    // --- CPX ---
-    case 0xE0: doCMP(sa1cpu.X, immX(), x16); break;
-    case 0xE4: doCMP(sa1cpu.X, readX(dp()), x16); break;
-    case 0xEC: doCMP(sa1cpu.X, readX(abs_()), x16); break;
-
-    // --- CPY ---
-    case 0xC0: doCMP(sa1cpu.Y, immX(), x16); break;
-    case 0xC4: doCMP(sa1cpu.Y, readX(dp()), x16); break;
-    case 0xCC: doCMP(sa1cpu.Y, readX(abs_()), x16); break;
-
-    // --- AND ---
-    case 0x29: { uint16_t v = immM(); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x25: { uint32_t a = dp(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x35: { uint32_t a = dpX(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x2D: { uint32_t a = abs_(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x3D: { uint32_t a = absX(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x39: { uint32_t a = absY(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x2F: { uint32_t a = absLong(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x3F: { uint32_t a = absLongX(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x21: { uint32_t a = dpIndX(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x31: { uint32_t a = dpIndY(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x32: { uint32_t a = dpInd(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x27: { uint32_t a = dpIndLong(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x37: { uint32_t a = dpIndYLong(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x23: { uint32_t a = sr(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x33: { uint32_t a = srIndY(); uint16_t v = readM(a); if (m16) { sa1cpu.A &= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A & v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-
-    // --- ORA ---
-    case 0x09: { uint16_t v = immM(); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x05: { uint16_t v = readM(dp()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x15: { uint16_t v = readM(dpX()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x0D: { uint16_t v = readM(abs_()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x1D: { uint16_t v = readM(absX()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x19: { uint16_t v = readM(absY()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x0F: { uint16_t v = readM(absLong()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x1F: { uint16_t v = readM(absLongX()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x01: { uint16_t v = readM(dpIndX()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x11: { uint16_t v = readM(dpIndY()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x12: { uint16_t v = readM(dpInd()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x07: { uint16_t v = readM(dpIndLong()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x17: { uint16_t v = readM(dpIndYLong()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x03: { uint16_t v = readM(sr()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x13: { uint16_t v = readM(srIndY()); if (m16) { sa1cpu.A |= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A | v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-
-    // --- EOR ---
-    case 0x49: { uint16_t v = immM(); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x45: { uint16_t v = readM(dp()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x55: { uint16_t v = readM(dpX()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x4D: { uint16_t v = readM(abs_()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x5D: { uint16_t v = readM(absX()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x59: { uint16_t v = readM(absY()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x4F: { uint16_t v = readM(absLong()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x5F: { uint16_t v = readM(absLongX()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x41: { uint16_t v = readM(dpIndX()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x51: { uint16_t v = readM(dpIndY()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x52: { uint16_t v = readM(dpInd()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x47: { uint16_t v = readM(dpIndLong()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x57: { uint16_t v = readM(dpIndYLong()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x43: { uint16_t v = readM(sr()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-    case 0x53: { uint16_t v = readM(srIndY()); if (m16) { sa1cpu.A ^= v; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | ((sa1cpu.A ^ v) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break; }
-
-    // --- BIT ---
-    case 0x89: { uint16_t v = immM(); if (m16) { setFlag(FLAG_Z, (sa1cpu.A & v) == 0); } else { setFlag(FLAG_Z, ((sa1cpu.A & 0xFF) & (v & 0xFF)) == 0); } break; }
-    case 0x24: { uint32_t a = dp(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_N, (v & 0x8000) != 0); setFlag(FLAG_V, (v & 0x4000) != 0); setFlag(FLAG_Z, (sa1cpu.A & v) == 0); } else { setFlag(FLAG_N, (v & 0x80) != 0); setFlag(FLAG_V, (v & 0x40) != 0); setFlag(FLAG_Z, ((sa1cpu.A & 0xFF) & v) == 0); } break; }
-    case 0x34: { uint32_t a = dpX(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_N, (v & 0x8000) != 0); setFlag(FLAG_V, (v & 0x4000) != 0); setFlag(FLAG_Z, (sa1cpu.A & v) == 0); } else { setFlag(FLAG_N, (v & 0x80) != 0); setFlag(FLAG_V, (v & 0x40) != 0); setFlag(FLAG_Z, ((sa1cpu.A & 0xFF) & v) == 0); } break; }
-    case 0x2C: { uint32_t a = abs_(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_N, (v & 0x8000) != 0); setFlag(FLAG_V, (v & 0x4000) != 0); setFlag(FLAG_Z, (sa1cpu.A & v) == 0); } else { setFlag(FLAG_N, (v & 0x80) != 0); setFlag(FLAG_V, (v & 0x40) != 0); setFlag(FLAG_Z, ((sa1cpu.A & 0xFF) & v) == 0); } break; }
-    case 0x3C: { uint32_t a = absX(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_N, (v & 0x8000) != 0); setFlag(FLAG_V, (v & 0x4000) != 0); setFlag(FLAG_Z, (sa1cpu.A & v) == 0); } else { setFlag(FLAG_N, (v & 0x80) != 0); setFlag(FLAG_V, (v & 0x40) != 0); setFlag(FLAG_Z, ((sa1cpu.A & 0xFF) & v) == 0); } break; }
-
-    // --- TSB / TRB ---
-    case 0x04: { uint32_t a = dp(); uint16_t v = readM(a); setFlag(FLAG_Z, (sa1cpu.A & v) == 0); writeM(a, m16 ? (v | sa1cpu.A) : ((v | sa1cpu.A) & 0xFF)); break; }
-    case 0x0C: { uint32_t a = abs_(); uint16_t v = readM(a); setFlag(FLAG_Z, (sa1cpu.A & v) == 0); writeM(a, m16 ? (v | sa1cpu.A) : ((v | sa1cpu.A) & 0xFF)); break; }
-    case 0x14: { uint32_t a = dp(); uint16_t v = readM(a); setFlag(FLAG_Z, (sa1cpu.A & v) == 0); writeM(a, m16 ? (v & ~sa1cpu.A) : ((v & ~sa1cpu.A) & 0xFF)); break; }
-    case 0x1C: { uint32_t a = abs_(); uint16_t v = readM(a); setFlag(FLAG_Z, (sa1cpu.A & v) == 0); writeM(a, m16 ? (v & ~sa1cpu.A) : ((v & ~sa1cpu.A) & 0xFF)); break; }
-
-    // --- INC/DEC memory ---
-    case 0xE6: { uint32_t a = dp(); uint16_t v = readM(a); v++; writeM(a, v); nzM(v); break; }
-    case 0xF6: { uint32_t a = dpX(); uint16_t v = readM(a); v++; writeM(a, v); nzM(v); break; }
-    case 0xEE: { uint32_t a = abs_(); uint16_t v = readM(a); v++; writeM(a, v); nzM(v); break; }
-    case 0xFE: { uint32_t a = absX(); uint16_t v = readM(a); v++; writeM(a, v); nzM(v); break; }
-    case 0xC6: { uint32_t a = dp(); uint16_t v = readM(a); v--; writeM(a, v); nzM(v); break; }
-    case 0xD6: { uint32_t a = dpX(); uint16_t v = readM(a); v--; writeM(a, v); nzM(v); break; }
-    case 0xCE: { uint32_t a = abs_(); uint16_t v = readM(a); v--; writeM(a, v); nzM(v); break; }
-    case 0xDE: { uint32_t a = absX(); uint16_t v = readM(a); v--; writeM(a, v); nzM(v); break; }
-
-    // INC/DEC A, X, Y
-    case 0x1A: if (m16) { sa1cpu.A++; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | (((sa1cpu.A & 0xFF) + 1) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break;
-    case 0x3A: if (m16) { sa1cpu.A--; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | (((sa1cpu.A & 0xFF) - 1) & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break;
-    case 0xE8: sa1cpu.X = x16 ? (uint16_t)(sa1cpu.X + 1) : ((sa1cpu.X + 1) & 0xFF); nzX(sa1cpu.X); break;
-    case 0xC8: sa1cpu.Y = x16 ? (uint16_t)(sa1cpu.Y + 1) : ((sa1cpu.Y + 1) & 0xFF); nzX(sa1cpu.Y); break;
-    case 0xCA: sa1cpu.X = x16 ? (uint16_t)(sa1cpu.X - 1) : ((sa1cpu.X - 1) & 0xFF); nzX(sa1cpu.X); break;
-    case 0x88: sa1cpu.Y = x16 ? (uint16_t)(sa1cpu.Y - 1) : ((sa1cpu.Y - 1) & 0xFF); nzX(sa1cpu.Y); break;
-
-    // --- ASL/LSR/ROL/ROR accumulator ---
-    case 0x0A: if (m16) { setFlag(FLAG_C, (sa1cpu.A & 0x8000) != 0); sa1cpu.A <<= 1; updateNZ16(sa1cpu.A); } else { uint8_t v = sa1cpu.A & 0xFF; setFlag(FLAG_C, (v & 0x80) != 0); v <<= 1; sa1cpu.A = (sa1cpu.A & 0xFF00) | v; updateNZ8(v); } break;
-    case 0x4A: if (m16) { setFlag(FLAG_C, sa1cpu.A & 1); sa1cpu.A >>= 1; updateNZ16(sa1cpu.A); } else { uint8_t v = sa1cpu.A & 0xFF; setFlag(FLAG_C, v & 1); v >>= 1; sa1cpu.A = (sa1cpu.A & 0xFF00) | v; updateNZ8(v); } break;
-    case 0x2A: if (m16) { uint16_t c = getFlag(FLAG_C) ? 1 : 0; setFlag(FLAG_C, (sa1cpu.A & 0x8000) != 0); sa1cpu.A = (sa1cpu.A << 1) | c; updateNZ16(sa1cpu.A); } else { uint8_t v = sa1cpu.A & 0xFF; uint8_t c = getFlag(FLAG_C) ? 1 : 0; setFlag(FLAG_C, (v & 0x80) != 0); v = (v << 1) | c; sa1cpu.A = (sa1cpu.A & 0xFF00) | v; updateNZ8(v); } break;
-    case 0x6A: if (m16) { uint16_t c = getFlag(FLAG_C) ? 0x8000 : 0; setFlag(FLAG_C, sa1cpu.A & 1); sa1cpu.A = (sa1cpu.A >> 1) | c; updateNZ16(sa1cpu.A); } else { uint8_t v = sa1cpu.A & 0xFF; uint8_t c = getFlag(FLAG_C) ? 0x80 : 0; setFlag(FLAG_C, v & 1); v = (v >> 1) | c; sa1cpu.A = (sa1cpu.A & 0xFF00) | v; updateNZ8(v); } break;
-
-    // --- ASL/LSR/ROL/ROR memory ---
-    case 0x06: { uint32_t a = dp(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_C, (v & 0x8000) != 0); v <<= 1; updateNZ16(v); } else { setFlag(FLAG_C, (v & 0x80) != 0); v = (v << 1) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x16: { uint32_t a = dpX(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_C, (v & 0x8000) != 0); v <<= 1; updateNZ16(v); } else { setFlag(FLAG_C, (v & 0x80) != 0); v = (v << 1) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x0E: { uint32_t a = abs_(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_C, (v & 0x8000) != 0); v <<= 1; updateNZ16(v); } else { setFlag(FLAG_C, (v & 0x80) != 0); v = (v << 1) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x1E: { uint32_t a = absX(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_C, (v & 0x8000) != 0); v <<= 1; updateNZ16(v); } else { setFlag(FLAG_C, (v & 0x80) != 0); v = (v << 1) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x46: { uint32_t a = dp(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_C, v & 1); v >>= 1; updateNZ16(v); } else { setFlag(FLAG_C, v & 1); v >>= 1; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x56: { uint32_t a = dpX(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_C, v & 1); v >>= 1; updateNZ16(v); } else { setFlag(FLAG_C, v & 1); v >>= 1; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x4E: { uint32_t a = abs_(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_C, v & 1); v >>= 1; updateNZ16(v); } else { setFlag(FLAG_C, v & 1); v >>= 1; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x5E: { uint32_t a = absX(); uint16_t v = readM(a); if (m16) { setFlag(FLAG_C, v & 1); v >>= 1; updateNZ16(v); } else { setFlag(FLAG_C, v & 1); v >>= 1; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x26: { uint32_t a = dp(); uint16_t v = readM(a); uint16_t c = getFlag(FLAG_C) ? 1 : 0; if (m16) { setFlag(FLAG_C, (v & 0x8000) != 0); v = (v << 1) | c; updateNZ16(v); } else { setFlag(FLAG_C, (v & 0x80) != 0); v = ((v << 1) | c) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x36: { uint32_t a = dpX(); uint16_t v = readM(a); uint16_t c = getFlag(FLAG_C) ? 1 : 0; if (m16) { setFlag(FLAG_C, (v & 0x8000) != 0); v = (v << 1) | c; updateNZ16(v); } else { setFlag(FLAG_C, (v & 0x80) != 0); v = ((v << 1) | c) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x2E: { uint32_t a = abs_(); uint16_t v = readM(a); uint16_t c = getFlag(FLAG_C) ? 1 : 0; if (m16) { setFlag(FLAG_C, (v & 0x8000) != 0); v = (v << 1) | c; updateNZ16(v); } else { setFlag(FLAG_C, (v & 0x80) != 0); v = ((v << 1) | c) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x3E: { uint32_t a = absX(); uint16_t v = readM(a); uint16_t c = getFlag(FLAG_C) ? 1 : 0; if (m16) { setFlag(FLAG_C, (v & 0x8000) != 0); v = (v << 1) | c; updateNZ16(v); } else { setFlag(FLAG_C, (v & 0x80) != 0); v = ((v << 1) | c) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x66: { uint32_t a = dp(); uint16_t v = readM(a); if (m16) { uint16_t c = getFlag(FLAG_C) ? 0x8000 : 0; setFlag(FLAG_C, v & 1); v = (v >> 1) | c; updateNZ16(v); } else { uint8_t c = getFlag(FLAG_C) ? 0x80 : 0; setFlag(FLAG_C, v & 1); v = ((v >> 1) | c) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x76: { uint32_t a = dpX(); uint16_t v = readM(a); if (m16) { uint16_t c = getFlag(FLAG_C) ? 0x8000 : 0; setFlag(FLAG_C, v & 1); v = (v >> 1) | c; updateNZ16(v); } else { uint8_t c = getFlag(FLAG_C) ? 0x80 : 0; setFlag(FLAG_C, v & 1); v = ((v >> 1) | c) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x6E: { uint32_t a = abs_(); uint16_t v = readM(a); if (m16) { uint16_t c = getFlag(FLAG_C) ? 0x8000 : 0; setFlag(FLAG_C, v & 1); v = (v >> 1) | c; updateNZ16(v); } else { uint8_t c = getFlag(FLAG_C) ? 0x80 : 0; setFlag(FLAG_C, v & 1); v = ((v >> 1) | c) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-    case 0x7E: { uint32_t a = absX(); uint16_t v = readM(a); if (m16) { uint16_t c = getFlag(FLAG_C) ? 0x8000 : 0; setFlag(FLAG_C, v & 1); v = (v >> 1) | c; updateNZ16(v); } else { uint8_t c = getFlag(FLAG_C) ? 0x80 : 0; setFlag(FLAG_C, v & 1); v = ((v >> 1) | c) & 0xFF; updateNZ8(v & 0xFF); } writeM(a, v); break; }
-
-    // --- Branches ---
-    case 0x80: branch(true); break;
-    case 0x82: { int16_t rel = (int16_t)imm16(); sa1cpu.PC = (uint16_t)(sa1cpu.PC + rel); break; } // BRL
-    case 0xF0: branch(getFlag(FLAG_Z)); break;   // BEQ
-    case 0xD0: branch(!getFlag(FLAG_Z)); break;  // BNE
-    case 0x90: branch(!getFlag(FLAG_C)); break;  // BCC
-    case 0xB0: branch(getFlag(FLAG_C)); break;   // BCS
-    case 0x10: branch(!getFlag(FLAG_N)); break;  // BPL
-    case 0x30: branch(getFlag(FLAG_N)); break;   // BMI
-    case 0x50: branch(!getFlag(FLAG_V)); break;  // BVC
-    case 0x70: branch(getFlag(FLAG_V)); break;   // BVS
-
-    // --- JMP ---
-    case 0x4C: { uint16_t addr16 = imm16(); sa1cpu.PC = addr16; break; }
-    case 0x5C: { uint32_t a = absLong(); sa1cpu.PB = (a >> 16) & 0xFF; sa1cpu.PC = a & 0xFFFF; break; }
-    case 0x6C: { uint16_t ptr = imm16(); sa1cpu.PC = sa1Read16(ptr); break; }
-    case 0x7C: { uint16_t ptr = imm16(); uint32_t a = ((uint32_t)sa1cpu.PB << 16) | (uint16_t)(ptr + sa1cpu.X); sa1cpu.PC = sa1Read16(a); break; }
-    case 0xDC: { uint16_t ptr = imm16(); uint8_t lo = sa1Read(ptr); uint8_t mid = sa1Read((uint16_t)(ptr + 1)); uint8_t hi = sa1Read((uint16_t)(ptr + 2)); sa1cpu.PC = (uint16_t)lo | ((uint16_t)mid << 8); sa1cpu.PB = hi; break; }
-
-    // --- JSR/JSL ---
-    case 0x20: { uint16_t addr16 = imm16(); sa1Push16((uint16_t)(sa1cpu.PC - 1)); sa1cpu.PC = addr16; break; }
-    case 0x22: { uint32_t a = absLong(); sa1Push8(sa1cpu.PB); sa1Push16((uint16_t)(sa1cpu.PC - 1)); sa1cpu.PB = (a >> 16) & 0xFF; sa1cpu.PC = a & 0xFFFF; break; }
-    case 0xFC: { uint16_t ptr = imm16(); sa1Push16((uint16_t)(sa1cpu.PC - 1)); uint32_t a = ((uint32_t)sa1cpu.PB << 16) | (uint16_t)(ptr + sa1cpu.X); sa1cpu.PC = sa1Read16(a); break; }
-
-    // --- RTS/RTL/RTI ---
-    case 0x60: sa1cpu.PC = (uint16_t)(sa1Pop16() + 1); break;
-    case 0x6B: sa1cpu.PC = (uint16_t)(sa1Pop16() + 1); sa1cpu.PB = sa1Pop8(); break;
-    case 0x40: {
-        sa1cpu.P = sa1Pop8();
-        sa1cpu.PC = sa1Pop16();
-        if (!sa1cpu.E) sa1cpu.PB = sa1Pop8();
-        if (sa1cpu.E) { sa1cpu.P |= FLAG_M | FLAG_X; sa1cpu.X &= 0xFF; sa1cpu.Y &= 0xFF; }
-        if (sa1cpu.P & FLAG_X) { sa1cpu.X &= 0xFF; sa1cpu.Y &= 0xFF; }
-        break;
-    }
-
-    // --- Push/Pull ---
-    case 0x48: if (m16) sa1Push16(sa1cpu.A); else sa1Push8(sa1cpu.A & 0xFF); break;
-    case 0x68: if (m16) { sa1cpu.A = sa1Pop16(); updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | sa1Pop8(); updateNZ8(sa1cpu.A & 0xFF); } break;
-    case 0xDA: if (x16) sa1Push16(sa1cpu.X); else sa1Push8(sa1cpu.X & 0xFF); break;
-    case 0xFA: if (x16) { sa1cpu.X = sa1Pop16(); updateNZ16(sa1cpu.X); } else { sa1cpu.X = sa1Pop8(); updateNZ8(sa1cpu.X); } break;
-    case 0x5A: if (x16) sa1Push16(sa1cpu.Y); else sa1Push8(sa1cpu.Y & 0xFF); break;
-    case 0x7A: if (x16) { sa1cpu.Y = sa1Pop16(); updateNZ16(sa1cpu.Y); } else { sa1cpu.Y = sa1Pop8(); updateNZ8(sa1cpu.Y); } break;
-    case 0x4B: sa1Push8(sa1cpu.PB); break;       // PHK
-    case 0x08: sa1Push8(sa1cpu.P); break;         // PHP
-    case 0x28: {                                   // PLP
-        sa1cpu.P = sa1Pop8();
-        if (sa1cpu.E) { sa1cpu.P |= FLAG_M | FLAG_X; }
-        if (sa1cpu.P & FLAG_X) { sa1cpu.X &= 0xFF; sa1cpu.Y &= 0xFF; }
-        break;
-    }
-    case 0x8B: sa1Push8(sa1cpu.DB); break;        // PHB
-    case 0xAB: sa1cpu.DB = sa1Pop8(); updateNZ8(sa1cpu.DB); break; // PLB
-    case 0x0B: sa1Push16(sa1cpu.D); break;        // PHD
-    case 0x2B: sa1cpu.D = sa1Pop16(); updateNZ16(sa1cpu.D); break; // PLD
-    case 0xF4: { uint16_t v = imm16(); sa1Push16(v); break; }     // PEA
-    case 0xD4: { uint32_t a = dp(); uint16_t v = sa1Read16(a); sa1Push16(v); break; } // PEI
-    case 0x62: { int16_t rel = (int16_t)imm16(); sa1Push16((uint16_t)(sa1cpu.PC + rel)); break; } // PER
-
-    // --- Transfers ---
-    case 0xAA: sa1cpu.X = x16 ? sa1cpu.A : (sa1cpu.A & 0xFF); nzX(sa1cpu.X); break;
-    case 0xA8: sa1cpu.Y = x16 ? sa1cpu.A : (sa1cpu.A & 0xFF); nzX(sa1cpu.Y); break;
-    case 0x8A: if (m16) { sa1cpu.A = sa1cpu.X; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | (sa1cpu.X & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break;
-    case 0x98: if (m16) { sa1cpu.A = sa1cpu.Y; updateNZ16(sa1cpu.A); } else { sa1cpu.A = (sa1cpu.A & 0xFF00) | (sa1cpu.Y & 0xFF); updateNZ8(sa1cpu.A & 0xFF); } break;
-    case 0x9A: sa1cpu.SP = sa1cpu.E ? (0x0100 | (sa1cpu.X & 0xFF)) : sa1cpu.X; break;
-    case 0xBA: sa1cpu.X = x16 ? sa1cpu.SP : (sa1cpu.SP & 0xFF); nzX(sa1cpu.X); break;
-    case 0x9B: sa1cpu.Y = x16 ? sa1cpu.X : (sa1cpu.X & 0xFF); nzX(sa1cpu.Y); break;
-    case 0xBB: sa1cpu.X = x16 ? sa1cpu.Y : (sa1cpu.Y & 0xFF); nzX(sa1cpu.X); break;
-    case 0x5B: sa1cpu.D = sa1cpu.A; updateNZ16(sa1cpu.D); break;
-    case 0x7B: sa1cpu.A = sa1cpu.D; updateNZ16(sa1cpu.A); break;
-    case 0x1B: sa1cpu.SP = sa1cpu.A; if (sa1cpu.E) sa1cpu.SP = 0x0100 | (sa1cpu.SP & 0xFF); break;
-    case 0x3B: sa1cpu.A = sa1cpu.SP; updateNZ16(sa1cpu.A); break;
-    case 0xEB: { uint8_t lo = sa1cpu.A & 0xFF; uint8_t hi = (sa1cpu.A >> 8) & 0xFF; sa1cpu.A = ((uint16_t)lo << 8) | hi; updateNZ8(sa1cpu.A & 0xFF); break; } // XBA
-
-    // --- Flag operations ---
-    case 0x18: setFlag(FLAG_C, false); break;
-    case 0x38: setFlag(FLAG_C, true); break;
-    case 0x58: setFlag(FLAG_I, false); break;
-    case 0x78: setFlag(FLAG_I, true); break;
-    case 0xB8: setFlag(FLAG_V, false); break;
-    case 0xF8: setFlag(FLAG_D, true); break;
-    case 0xD8: setFlag(FLAG_D, false); break;
-
-    case 0xC2: { // REP
-        uint8_t mask = sa1ReadImm();
-        sa1cpu.P &= ~mask;
-        if (sa1cpu.E) sa1cpu.P |= FLAG_M | FLAG_X;
-        if (sa1cpu.P & FLAG_X) { sa1cpu.X &= 0xFF; sa1cpu.Y &= 0xFF; }
-        break;
-    }
-    case 0xE2: { // SEP
-        uint8_t mask = sa1ReadImm();
-        sa1cpu.P |= mask;
-        if (sa1cpu.P & FLAG_X) { sa1cpu.X &= 0xFF; sa1cpu.Y &= 0xFF; }
-        break;
-    }
-    case 0xFB: { // XCE
-        bool old_c = getFlag(FLAG_C);
-        setFlag(FLAG_C, sa1cpu.E);
-        sa1cpu.E = old_c;
-        if (sa1cpu.E) { sa1cpu.P |= FLAG_M | FLAG_X; sa1cpu.X &= 0xFF; sa1cpu.Y &= 0xFF; sa1cpu.SP = 0x0100 | (sa1cpu.SP & 0xFF); }
-        break;
-    }
-
-    // --- NOP/BRK/STP/WAI ---
-    case 0xEA: break;
-    case 0x00: { // BRK
-        sa1cpu.PC++;
-        sa1Push8(sa1cpu.PB);
-        sa1Push16(sa1cpu.PC);
-        sa1Push8(sa1cpu.P);
-        setFlag(FLAG_I, true);
-        setFlag(FLAG_D, false);
-        sa1cpu.PB = 0x00;
-        sa1cpu.PC = sa1Read16(sa1cpu.E ? 0x00FFFE : 0x00FFE6);
-        break;
-    }
-    case 0xDB: sa1cpu.halted = true; break; // STP
-    case 0xCB: sa1cpu.waiting = true; break; // WAI
-    case 0x02: sa1cpu.PC++; break; // COP - skip signature byte
-
-    // --- MVN/MVP ---
-    case 0x54: { // MVN
-        uint8_t dst_bank = sa1ReadImm();
-        uint8_t src_bank = sa1ReadImm();
-        sa1cpu.DB = dst_bank;
-        uint32_t src = ((uint32_t)src_bank << 16) | sa1cpu.X;
-        uint32_t dst = ((uint32_t)dst_bank << 16) | sa1cpu.Y;
-        sa1Write(dst, sa1Read(src));
-        sa1cpu.X = x16 ? (uint16_t)(sa1cpu.X + 1) : ((sa1cpu.X + 1) & 0xFF);
-        sa1cpu.Y = x16 ? (uint16_t)(sa1cpu.Y + 1) : ((sa1cpu.Y + 1) & 0xFF);
-        sa1cpu.A--;
-        if (sa1cpu.A != 0xFFFF) sa1cpu.PC -= 3;
-        break;
-    }
-    case 0x44: { // MVP
-        uint8_t dst_bank = sa1ReadImm();
-        uint8_t src_bank = sa1ReadImm();
-        sa1cpu.DB = dst_bank;
-        uint32_t src = ((uint32_t)src_bank << 16) | sa1cpu.X;
-        uint32_t dst = ((uint32_t)dst_bank << 16) | sa1cpu.Y;
-        sa1Write(dst, sa1Read(src));
-        sa1cpu.X = x16 ? (uint16_t)(sa1cpu.X - 1) : ((sa1cpu.X - 1) & 0xFF);
-        sa1cpu.Y = x16 ? (uint16_t)(sa1cpu.Y - 1) : ((sa1cpu.Y - 1) & 0xFF);
-        sa1cpu.A--;
-        if (sa1cpu.A != 0xFFFF) sa1cpu.PC -= 3;
-        break;
-    }
-
+    case 0x230E: return 0x23;
     default:
-        break;
-    }
-}
-
-// --- Tick: run SA-1 CPU cycles proportional to SNES CPU cycles ---
-
-void SA1::tick(int snes_cpu_cycles) {
-    if (sa1cpu.halted) return;
-
-    // SA-1 runs at ~3x SNES CPU speed
-    cycle_accumulator += snes_cpu_cycles * 3;
-
-    int steps = cycle_accumulator;
-    cycle_accumulator = 0;
-
-    for (int i = 0; i < steps && !sa1cpu.halted; i++) {
-        sa1Step();
-    }
-}
-
-// --- SNES CPU register interface ($2200-$23FF) ---
-
-uint8_t SA1::snesRead(uint16_t address) {
-    switch (address) {
-    case 0x2300: // SFR - SA-1 status flags (read by SNES)
-        return snes_irq_flags;
-    case 0x2301: // CFR - SA-1 CPU flag register
-        return sa1_irq_flags |
-               (sa1_irq_from_snes ? 0x80 : 0) |
-               (sa1_nmi_from_snes ? 0x10 : 0);
-    case 0x2302: return (uint8_t)(h_count & 0xFF);
-    case 0x2303: return (uint8_t)((h_count >> 8) & 0x01);
-    case 0x2304: return (uint8_t)(v_count & 0xFF);
-    case 0x2305: return (uint8_t)((v_count >> 8) & 0x01);
-    case 0x2306: return (uint8_t)(math_result & 0xFF);
-    case 0x2307: return (uint8_t)((math_result >> 8) & 0xFF);
-    case 0x2308: return (uint8_t)((math_result >> 16) & 0xFF);
-    case 0x2309: return (uint8_t)((math_result >> 24) & 0xFF);
-    case 0x230A: return (uint8_t)((math_result >> 32) & 0xFF);
-    case 0x230B: return math_overflow ? 0x80 : 0x00;
-    case 0x230C: return (uint8_t)(vlbit_buffer & 0xFF);
-    case 0x230D: return (uint8_t)((vlbit_buffer >> 8) & 0xFF);
-    case 0x230E: return 0x01; // version
-    default:
+        (void)from_snes;
         return 0;
     }
 }
 
-void SA1::snesWrite(uint16_t address, uint8_t data) {
-    switch (address) {
-    case 0x2200: { // CCNT - SA-1 CPU control
-        sa1_control = data;
-        snes_to_sa1_msg = data & 0x0F;
-
-        // Bit 5: SA-1 halt/resume
-        if (data & 0x20) {
-            // Request SA-1 resume
-            if (sa1cpu.halted) {
-                sa1cpu.halted = false;
-                sa1cpu.E = true;
-                sa1cpu.P = 0x34;
-                sa1cpu.SP = 0x01FF;
-                sa1cpu.PB = 0x00;
-                sa1cpu.DB = 0x00;
-                sa1cpu.D = 0x0000;
-                sa1cpu.PC = sa1_reset_vector;
-            }
-        }
-        if (data & 0x80) {
-            // Reset SA-1
-            sa1cpu.halted = false;
-            sa1cpu.E = true;
-            sa1cpu.P = 0x34;
-            sa1cpu.SP = 0x01FF;
-            sa1cpu.PB = 0x00;
-            sa1cpu.DB = 0x00;
-            sa1cpu.D = 0x0000;
-            sa1cpu.PC = sa1_reset_vector;
-        }
-        if (!(data & 0x20) && !(data & 0x80)) {
-            // Halt SA-1
-            sa1cpu.halted = true;
-        }
-
-        // Bit 4: SA-1 NMI
-        if (data & 0x10) {
-            sa1_nmi_from_snes = true;
-            if (sa1_irq_enable & 0x10) {
-                sa1cpu.nmi_pending = true;
-            }
-        }
-
-        // Bit 6: SA-1 IRQ
-        if (data & 0x40) {
-            sa1_irq_from_snes = true;
-            if (sa1_irq_enable & 0x80) {
-                sa1cpu.irq_pending = true;
-            }
-        }
+void SA1::writeRegister(uint16_t addr, uint8_t v, bool from_snes) {
+    (void)from_snes;
+    switch (addr) {
+    case 0x2200: {
+        const uint8_t old = ccnt;
+        ccnt = v;
+        if (v & 0x80) cfr_flags |= 0x80;
+        if (v & 0x10) cfr_flags |= 0x10;
+        if ((old & 0x20) && !(v & 0x20)) startCPU();
         break;
     }
-    case 0x2201: // SIE - SNES IRQ enable
-        snes_irq_enable = data;
+    case 0x2201: sie = v; break;
+    case 0x2202:
+        if (v & 0x80) sfr_flags &= (uint8_t)~0x80;
+        if (v & 0x20) sfr_flags &= (uint8_t)~0x20;
         break;
-    case 0x2202: // SIC - SNES IRQ clear
-        if (data & 0x80) { snes_irq_flags &= ~0x80; snes_irq_pending = false; }
-        if (data & 0x20) { snes_irq_flags &= ~0x20; }
-        if (data & 0x10) { snes_irq_flags &= ~0x10; }
+    case 0x2203: crv = (uint16_t)((crv & 0xFF00) | v); break;
+    case 0x2204: crv = (uint16_t)((crv & 0x00FF) | (v << 8)); break;
+    case 0x2205: cnv = (uint16_t)((cnv & 0xFF00) | v); break;
+    case 0x2206: cnv = (uint16_t)((cnv & 0x00FF) | (v << 8)); break;
+    case 0x2207: civ = (uint16_t)((civ & 0xFF00) | v); break;
+    case 0x2208: civ = (uint16_t)((civ & 0x00FF) | (v << 8)); break;
+    case 0x2209:
+        scnt = v;
+        if (v & 0x80) sfr_flags |= 0x80;
         break;
-    case 0x2203: sa1_reset_vector = (sa1_reset_vector & 0xFF00) | data; break;
-    case 0x2204: sa1_reset_vector = (sa1_reset_vector & 0x00FF) | ((uint16_t)data << 8); break;
-    case 0x2205: sa1_nmi_vector = (sa1_nmi_vector & 0xFF00) | data; break;
-    case 0x2206: sa1_nmi_vector = (sa1_nmi_vector & 0x00FF) | ((uint16_t)data << 8); break;
-    case 0x2207: sa1_irq_vector = (sa1_irq_vector & 0xFF00) | data; break;
-    case 0x2208: sa1_irq_vector = (sa1_irq_vector & 0x00FF) | ((uint16_t)data << 8); break;
-
-    case 0x2209: // SCNT - SA-1 CPU control (written by SA-1 CPU)
-        sa1_cpu_control = data;
-        override_snes_nmi = (data & 0x10) != 0;
-        override_snes_irq = (data & 0x40) != 0;
-        // Bit 7: IRQ to SNES CPU
-        if (data & 0x80) {
-            snes_irq_flags |= 0x80;
-            if (snes_irq_enable & 0x80) {
-                snes_irq_pending = true;
-            }
-        }
+    case 0x220A: cie = v; break;
+    case 0x220B: cfr_flags &= (uint8_t)~(v & 0xF0); break;
+    case 0x220C: snv = (uint16_t)((snv & 0xFF00) | v); break;
+    case 0x220D: snv = (uint16_t)((snv & 0x00FF) | (v << 8)); break;
+    case 0x220E: siv = (uint16_t)((siv & 0xFF00) | v); break;
+    case 0x220F: siv = (uint16_t)((siv & 0x00FF) | (v << 8)); break;
+    case 0x2210: tmc = v; break;
+    case 0x2211: timer_h = timer_v = 0; timer_clock = 0; break;
+    case 0x2212: hcnt = (uint16_t)((hcnt & 0x100) | v); break;
+    case 0x2213: hcnt = (uint16_t)((hcnt & 0x0FF) | ((v & 1) << 8)); break;
+    case 0x2214: vcnt = (uint16_t)((vcnt & 0x100) | v); break;
+    case 0x2215: vcnt = (uint16_t)((vcnt & 0x0FF) | ((v & 1) << 8)); break;
+    case 0x2220: case 0x2221: case 0x2222: case 0x2223: mmc[addr - 0x2220] = v; break;
+    case 0x2224: bmaps = v; break;
+    case 0x2225: bmap = v; break;
+    case 0x2226: sbwe = v; break;
+    case 0x2227: cbwe = v; break;
+    case 0x2228: bwpa = v; break;
+    case 0x2229: siwp = v; break;
+    case 0x222A: ciwp = v; break;
+    case 0x2230: dcnt = v; break;
+    case 0x2231:
+        cdma = v;
+        if (v & 0x80) { dcnt &= (uint8_t)~0x80; brf_row = brf_tile = 0; }   // end of character conversion
         break;
-    case 0x220A: // CIE - SA-1 IRQ enable
-        sa1_irq_enable = data;
-        break;
-    case 0x220B: // CIC - SA-1 IRQ clear
-        if (data & 0x80) { sa1_irq_from_snes = false; sa1cpu.irq_pending = false; }
-        if (data & 0x10) { sa1_nmi_from_snes = false; sa1cpu.nmi_pending = false; }
-        break;
-    case 0x220C: snes_nmi_vector = (snes_nmi_vector & 0xFF00) | data; break;
-    case 0x220D: snes_nmi_vector = (snes_nmi_vector & 0x00FF) | ((uint16_t)data << 8); break;
-    case 0x220E: snes_irq_vector = (snes_irq_vector & 0xFF00) | data; break;
-    case 0x220F: snes_irq_vector = (snes_irq_vector & 0x00FF) | ((uint16_t)data << 8); break;
-
-    case 0x2210: // Timer control (not used by most games)
-        break;
-
-    case 0x2220: rom_bank_c = data & 0x07; break;
-    case 0x2221: rom_bank_d = data & 0x07; break;
-    case 0x2222: rom_bank_e = data & 0x07; break;
-    case 0x2223: rom_bank_f = data & 0x07; break;
-
-    case 0x2224: snes_bwram_bank = data & 0x1F; break;
-    case 0x2225: sa1_bwram_bank = data & 0x7F; break;
-    case 0x2226: bwram_write_enable = data & 0x80 ? 1 : 0; break;
-    case 0x2228: sa1_bwram_write_en = data & 0x80 ? 1 : 0; break;
-
-    case 0x2229: // SNES I-RAM write protect (ignored for now)
-        break;
-    case 0x222A: // SA-1 I-RAM write protect (ignored for now)
-        break;
-
-    case 0x2230: // DCNT - DMA control
-        dma_control = data;
-        break;
-    case 0x2231: // CDMA - character DMA / source device
-        dma_src_device = data;
-        break;
-    case 0x2232: dma_src_addr = (dma_src_addr & 0xFFFF00) | data; break;
-    case 0x2233: dma_src_addr = (dma_src_addr & 0xFF00FF) | ((uint32_t)data << 8); break;
-    case 0x2234: dma_src_addr = (dma_src_addr & 0x00FFFF) | ((uint32_t)data << 16); break;
-    case 0x2235: dma_dst_addr = (dma_dst_addr & 0xFFFF00) | data; break;
+    case 0x2232: sda = (sda & 0xFFFF00) | v; break;
+    case 0x2233: sda = (sda & 0xFF00FF) | ((uint32_t)v << 8); break;
+    case 0x2234: sda = (sda & 0x00FFFF) | ((uint32_t)v << 16); break;
+    case 0x2235: dda = (dda & 0xFFFF00) | v; break;
     case 0x2236:
-        dma_dst_addr = (dma_dst_addr & 0xFF00FF) | ((uint32_t)data << 8);
-        // Writing high byte of dest triggers normal DMA
-        if ((dma_control & 0x80) == 0 && (dma_control & 0x20)) {
-            runDMA();
+        dda = (dda & 0xFF00FF) | ((uint32_t)v << 8);
+        if (dcnt & 0x80) {
+            if (dcnt & 0x20) {
+                if (!(dcnt & 0x10)) sfr_flags |= 0x20;   // type 1: tell the SNES to start its DMA
+                brf_row = brf_tile = 0;
+            } else if (!(dcnt & 0x04)) {
+                runDMA();
+            }
         }
         break;
     case 0x2237:
-        dma_dst_addr = (dma_dst_addr & 0x00FFFF) | ((uint32_t)data << 16);
-        if ((dma_control & 0x80) == 0 && !(dma_control & 0x20)) {
-            runDMA();
-        }
+        dda = (dda & 0x00FFFF) | ((uint32_t)v << 16);
+        if ((dcnt & 0xA4) == 0x84) runDMA();
         break;
-    case 0x2238: dma_length = (dma_length & 0xFF00) | data; break;
-    case 0x2239: dma_length = (dma_length & 0x00FF) | ((uint16_t)data << 8); break;
-
-    case 0x223F: // BBFLAG - BW-RAM bitmap format
-        bitmap_mode = data;
+    case 0x2238: dtc = (uint16_t)((dtc & 0xFF00) | v); break;
+    case 0x2239: dtc = (uint16_t)((dtc & 0x00FF) | (v << 8)); break;
+    case 0x223F: bbf = v; break;
+    case 0x2250:
+        if ((v & 0x02) && !(mcnt & 0x02)) { mr = 0; overflow = false; }
+        mcnt = v;
         break;
-
-    // Arithmetic registers
-    case 0x2250: math_control = data & 0x03; if (math_control == 2) math_result = 0; break;
-    case 0x2251: math_a = (math_a & 0xFF00) | data; break;
-    case 0x2252: math_a = (math_a & 0x00FF) | ((uint16_t)data << 8); break;
-    case 0x2253: math_b = (math_b & 0xFF00) | data; break;
-    case 0x2254:
-        math_b = (math_b & 0x00FF) | ((uint16_t)data << 8);
-        runArithmetic();
+    case 0x2251: ma = (uint16_t)((ma & 0xFF00) | v); break;
+    case 0x2252: ma = (uint16_t)((ma & 0x00FF) | (v << 8)); break;
+    case 0x2253: mb = (uint16_t)((mb & 0xFF00) | v); break;
+    case 0x2254: mb = (uint16_t)((mb & 0x00FF) | (v << 8)); runMath(); break;
+    case 0x2258:
+        vbd = v;
+        if (!(v & 0x80)) vbit += (v & 0x0F) ? (v & 0x0F) : 16;
         break;
-
-    // Variable-length bitstream
-    case 0x2258: // VBD
-        vbd = data;
-        if (data & 0x80) {
-            // Auto mode - shift on read (not commonly used)
-        } else {
-            vlBitstreamShift();
-        }
-        break;
-    case 0x2259: vda = (vda & 0xFFFF00) | data; break;
-    case 0x225A: vda = (vda & 0xFF00FF) | ((uint32_t)data << 8); break;
-    case 0x225B:
-        vda = (vda & 0x00FFFF) | ((uint32_t)data << 16);
-        vlBitstreamStart();
-        break;
-
+    case 0x2259: vda = (vda & 0xFFFF00) | v; break;
+    case 0x225A: vda = (vda & 0xFF00FF) | ((uint32_t)v << 8); break;
+    case 0x225B: vda = (vda & 0x00FFFF) | ((uint32_t)v << 16); vbit = 0; break;
     default:
-        break;
-    }
-}
-
-// --- Cartridge-level read/write (for SNES CPU accessing SA-1 regions) ---
-
-uint8_t SA1::cartRead(uint32_t address) {
-    uint8_t bank = (address >> 16) & 0xFF;
-    uint16_t offset = address & 0xFFFF;
-
-    // I-RAM $3000-$37FF
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x3000 && offset <= 0x37FF) {
-        return iram[offset - 0x3000];
-    }
-
-    // SA-1 registers
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x2200 && offset <= 0x23FF) {
-        return snesRead(offset);
-    }
-
-    // BW-RAM $6000-$7FFF
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x6000 && offset < 0x8000) {
-        uint32_t bw_addr = ((uint32_t)(snes_bwram_bank & 0x1F) << 13) | (offset - 0x6000);
-        if (bw_addr < bwram.size()) return bwram[bw_addr];
-        return 0;
-    }
-
-    // BW-RAM $40-$4F
-    if (bank >= 0x40 && bank <= 0x4F) {
-        uint32_t bw_addr = ((uint32_t)(bank - 0x40) << 16) | offset;
-        if (bw_addr < bwram.size()) return bwram[bw_addr];
-        return 0;
-    }
-
-    // ROM via SA-1 mapping
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x8000) {
-        uint32_t phys = mapROMAddress(address);
-        if (rom && phys < rom_size) return rom[phys];
-        return 0;
-    }
-    if (bank >= 0xC0) {
-        uint32_t phys = mapROMAddress(address);
-        if (rom && phys < rom_size) return rom[phys];
-        return 0;
-    }
-
-    return 0;
-}
-
-void SA1::cartWrite(uint32_t address, uint8_t data) {
-    uint8_t bank = (address >> 16) & 0xFF;
-    uint16_t offset = address & 0xFFFF;
-
-    // I-RAM $3000-$37FF
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x3000 && offset <= 0x37FF) {
-        iram[offset - 0x3000] = data;
-        return;
-    }
-
-    // SA-1 registers
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x2200 && offset <= 0x23FF) {
-        snesWrite(offset, data);
-        return;
-    }
-
-    // BW-RAM $6000-$7FFF
-    if (((bank <= 0x3F) || (bank >= 0x80 && bank <= 0xBF)) && offset >= 0x6000 && offset < 0x8000) {
-        if (bwram_write_enable) {
-            uint32_t bw_addr = ((uint32_t)(snes_bwram_bank & 0x1F) << 13) | (offset - 0x6000);
-            if (bw_addr < bwram.size()) bwram[bw_addr] = data;
-        }
-        return;
-    }
-
-    // BW-RAM $40-$4F
-    if (bank >= 0x40 && bank <= 0x4F) {
-        if (bwram_write_enable) {
-            uint32_t bw_addr = ((uint32_t)(bank - 0x40) << 16) | offset;
-            if (bw_addr < bwram.size()) bwram[bw_addr] = data;
-        }
-        return;
-    }
-}
-
-bool SA1::consumeSNESIRQ() {
-    if (!snes_irq_pending) return false;
-    snes_irq_pending = false;
-    return true;
-}
-
-uint8_t SA1::readIRAM(uint16_t offset) const {
-    if (offset < iram.size()) return iram[offset];
-    return 0;
-}
-
-void SA1::writeIRAM(uint16_t offset, uint8_t data) {
-    if (offset < iram.size()) iram[offset] = data;
-}
-
-uint8_t SA1::readBWRAM(uint32_t offset) const {
-    if (offset < bwram.size()) return bwram[offset];
-    return 0;
-}
-
-void SA1::writeBWRAM(uint32_t offset, uint8_t data) {
-    if (offset < bwram.size()) bwram[offset] = data;
-}
-
-// --- Arithmetic unit ---
-
-void SA1::runArithmetic() {
-    int16_t sa = (int16_t)math_a;
-    int16_t sb = (int16_t)math_b;
-
-    switch (math_control & 0x03) {
-    case 0: // Multiply
-        math_result = (int64_t)sa * (int64_t)sb;
-        math_overflow = false;
-        break;
-    case 1: { // Divide
-        uint16_t divisor = math_b;
-        if (divisor == 0) {
-            math_result = 0;
-            math_overflow = true;
-        } else {
-            int16_t quotient = sa / (int16_t)divisor;
-            uint16_t remainder = (uint16_t)(sa % (int16_t)divisor);
-            math_result = ((int64_t)(uint16_t)quotient) | ((int64_t)remainder << 16);
-            math_overflow = false;
+        if (addr >= 0x2240 && addr < 0x2250) {
+            brf[addr - 0x2240] = v;
+            if ((addr & 7) == 7) charConvertRow();
         }
         break;
     }
-    case 2: // Multiply-accumulate
-        math_result += (int64_t)sa * (int64_t)sb;
-        // Clamp to 40-bit signed
-        if (math_result > 0x7FFFFFFFFFLL)
-            math_result = 0x7FFFFFFFFFLL;
-        if (math_result < -0x8000000000LL)
-            math_result = -0x8000000000LL;
-        math_overflow = false;
-        break;
-    default:
-        break;
-    }
 }
 
-// --- DMA ---
+// ---------------------------------------------------------------- units
+
+void SA1::startCPU() {
+    cpu.reset();
+    prev_nmi = false;
+}
+
+void SA1::updateCPUInterrupts() {
+    const bool irq = ((cfr_flags & 0x80) && (cie & 0x80)) || ((cfr_flags & 0x40) && (cie & 0x40)) ||
+                     ((cfr_flags & 0x20) && (cie & 0x20));
+    cpu.setIRQLine(irq);
+    const bool nmi = (cfr_flags & 0x10) && (cie & 0x10);
+    if (nmi && !prev_nmi) cpu.nmi();
+    prev_nmi = nmi;
+}
 
 void SA1::runDMA() {
-    if (dma_length == 0) return;
-
-    bool src_is_rom = (dma_control & 0x03) == 0;
-    bool dst_is_iram = (dma_control & 0x04) == 0;
-
-    for (uint16_t i = 0; i < dma_length; i++) {
-        uint32_t src = dma_src_addr + i;
-        uint32_t dst = dma_dst_addr + i;
-
-        uint8_t byte;
-        if (src_is_rom) {
-            uint32_t phys = mapROMAddress(src);
-            byte = (rom && phys < rom_size) ? rom[phys] : 0;
-        } else {
-            // BW-RAM or I-RAM source
-            if ((src & 0xFF0000) >= 0x400000 && (src & 0xFF0000) <= 0x4F0000) {
-                uint32_t bw = ((uint32_t)((src >> 16) - 0x40) << 16) | (src & 0xFFFF);
-                byte = (bw < bwram.size()) ? bwram[bw] : 0;
-            } else {
-                uint16_t off = src & 0xFFFF;
-                if (off < 0x0800) byte = iram[off];
-                else if (off >= 0x3000 && off <= 0x37FF) byte = iram[off - 0x3000];
-                else byte = 0;
-            }
+    const int source = dcnt & 3;
+    for (uint32_t i = 0; i < dtc; ++i) {
+        uint8_t v = 0;
+        const uint32_t s = sda + i;
+        switch (source) {
+        case 0: v = romByte(romOffset((uint8_t)(s >> 16), (uint16_t)s)); break;
+        case 1: v = bwByte(s & 0x0FFFFF); break;
+        default: v = iram[s & 0x7FF]; break;
         }
-
-        if (dst_is_iram) {
-            uint16_t off = dst & 0x07FF;
-            iram[off] = byte;
-        } else {
-            // BW-RAM destination
-            if ((dst & 0xFF0000) >= 0x400000 && (dst & 0xFF0000) <= 0x4F0000) {
-                uint32_t bw = ((uint32_t)((dst >> 16) - 0x40) << 16) | (dst & 0xFFFF);
-                if (bw < bwram.size()) bwram[bw] = byte;
-            } else {
-                uint32_t bw = ((uint32_t)(sa1_bwram_bank & 0x1F) << 13) | ((dst & 0xFFFF) - 0x6000);
-                if (bw < bwram.size()) bwram[bw] = byte;
-            }
-        }
+        if (dcnt & 0x04) bwWrite((dda + i) & 0x0FFFFF, v, false);
+        else iram[(dda + i) & 0x7FF] = v;
     }
-    dma_length = 0;
+    cfr_flags |= 0x20;
 }
 
-// --- Variable-length bitstream ---
+void SA1::runMath() {
+    if (mcnt & 0x02) {                                      // multiply-accumulate (40-bit)
+        mr += (int64_t)(int16_t)ma * (int16_t)mb;
+        const int64_t limit = (int64_t)1 << 39;
+        if (mr >= limit || mr < -limit) {
+            overflow = true;
+            mr &= (((int64_t)1 << 40) - 1);
+            if (mr >= limit) mr -= (int64_t)1 << 40;
+        }
+    } else if (mcnt & 0x01) {                               // signed / unsigned divide
+        if (mb == 0) {
+            mr = 0;
+        } else {
+            int32_t q = (int16_t)ma / (int32_t)mb;
+            int32_t r = (int16_t)ma % (int32_t)mb;
+            if (r < 0) { r += mb; --q; }
+            mr = (int64_t)(((uint32_t)(uint16_t)r << 16) | (uint16_t)q);
+        }
+    } else {                                                // signed multiply
+        mr = (int64_t)(int16_t)ma * (int16_t)mb;
+    }
+}
 
-void SA1::vlBitstreamStart() {
-    uint32_t rom_addr = mapROMAddress(vda);
-    if (!rom || rom_addr + 1 >= rom_size) {
-        vlbit_buffer = 0;
-        vlbit_remaining = 16;
+uint8_t SA1::charConvertByte(std::size_t index) const {
+    const int bpp = (cdma & 3) == 0 ? 8 : ((cdma & 3) == 1 ? 4 : 2);
+    const std::size_t per_line = (std::size_t)1 << ((cdma >> 2) & 7);
+    const std::size_t char_bytes = (std::size_t)bpp * 8;
+    const std::size_t ch = index / char_bytes, b = index % char_bytes;
+    const std::size_t tx = ch % per_line, ty = ch / per_line;
+    const int plane = (int)((b >> 4) * 2 + (b & 1));
+    const std::size_t row = (b >> 1) & 7;
+    const std::size_t line_bytes = per_line * (std::size_t)bpp;
+    std::size_t base = (sda >> 16) >= 0x40 ? (sda & 0x0FFFFF) : (std::size_t)(bmaps & 0x1F) * 0x2000 + ((sda & 0xFFFF) - 0x6000);
+    base += (ty * 8 + row) * line_bytes + tx * (std::size_t)bpp;
+
+    uint8_t out = 0;
+    for (int px = 0; px < 8; ++px) {
+        uint8_t value;
+        if (bpp == 8) value = bwByte(base + px);
+        else if (bpp == 4) value = (bwByte(base + (px >> 1)) >> ((px & 1) * 4)) & 15;
+        else value = (bwByte(base + (px >> 2)) >> ((px & 3) * 2)) & 3;
+        out |= (uint8_t)(((value >> plane) & 1) << (7 - px));
+    }
+    return out;
+}
+
+void SA1::charConvertRow() {
+    const int bpp = (cdma & 3) == 0 ? 8 : ((cdma & 3) == 1 ? 4 : 2);
+    const int half = brf_row & 1;                           // rows alternate between the two halves
+    const uint32_t char_bytes = (uint32_t)bpp * 8;
+    const uint32_t base = dda + (uint32_t)brf_tile * char_bytes + (uint32_t)(brf_row & 7) * 2;
+    for (int p = 0; p < bpp; ++p) {
+        uint8_t bits = 0;
+        for (int px = 0; px < 8; ++px) bits |= (uint8_t)(((brf[half * 8 + px] >> p) & 1) << (7 - px));
+        iram[(base + (p >> 1) * 16 + (p & 1)) & 0x7FF] = bits;
+    }
+    if (++brf_row == 8) {
+        brf_row = 0;
+        ++brf_tile;
+    }
+}
+
+uint16_t SA1::vlPeek() const {
+    const uint32_t byte = vda + (vbit >> 3);
+    uint32_t bits = 0;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t a = byte + (uint32_t)i;
+        const uint8_t bank = (uint8_t)(a >> 16);
+        bits |= (uint32_t)romByte(romOffset(bank, (uint16_t)a)) << (8 * i);
+    }
+    return (uint16_t)(bits >> (vbit & 7));
+}
+
+void SA1::tickTimer(int clocks) {
+    if (!(tmc & 0x03)) return;
+    timer_clock += clocks;
+    while (timer_clock >= 4) {
+        timer_clock -= 4;
+        if (++timer_h >= 341) {
+            timer_h = 0;
+            if (++timer_v >= 262) timer_v = 0;
+        }
+        const bool h_ok = !(tmc & 0x01) || timer_h == hcnt;
+        const bool v_ok = !(tmc & 0x02) || timer_v == vcnt;
+        if (h_ok && v_ok && ((tmc & 0x01) || timer_h == 0)) cfr_flags |= 0x40;
+    }
+}
+
+void SA1::run(int64_t master_clocks) {
+    tickTimer((int)master_clocks);
+    if (!running()) {
+        budget = 0;
         return;
     }
-    uint16_t first_word = rom[rom_addr] | ((uint16_t)rom[rom_addr + 1] << 8);
-    vlbit_buffer = first_word;
-    vlbit_remaining = 16;
-    vda += 2;
-}
-
-void SA1::vlBitstreamShift() {
-    uint8_t shift = vbd & 0x0F;
-    if (shift == 0) shift = 16;
-
-    vlbit_buffer >>= shift;
-    vlbit_remaining -= shift;
-
-    if (vlbit_remaining < 16) {
-        uint32_t rom_addr = mapROMAddress(vda);
-        if (rom && rom_addr + 1 < rom_size) {
-            uint16_t next = rom[rom_addr] | ((uint16_t)rom[rom_addr + 1] << 8);
-            vlbit_buffer |= ((uint32_t)next << vlbit_remaining);
-            vlbit_remaining += 16;
-        }
-        vda += 2;
+    budget += master_clocks;
+    while (budget > 0 && running()) {
+        updateCPUInterrupts();
+        budget -= cpu.step();
     }
 }

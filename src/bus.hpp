@@ -1,156 +1,140 @@
-#ifndef BUS_HPP
-#define BUS_HPP
+// The S-CPU's surroundings: address decoding, work RAM, the H/V counters,
+// NMI/IRQ generation, DMA/HDMA, the multiply/divide unit and the joypad
+// ports. Time is kept in master clocks (21.477 MHz NTSC).
 
-#include <cstdint>
+#pragma once
+
+#include "cpu.hpp"
+
 #include <array>
+#include <cstdint>
 #include <vector>
-#include "cartridge.hpp"
-#include "ppu.hpp"
 
-class CPU;
+class PPU;
 class APU;
+class Cartridge;
 
-struct DMAChannel {
-    uint8_t  control = 0;
-    uint8_t  dest_reg = 0;
-    uint32_t src_address = 0;
-    uint16_t size = 0;
-    uint8_t  indirect_bank = 0;
-    uint16_t table_address = 0;
-    uint8_t  line_counter = 0;
-    bool     hdma_repeat = false;
-    bool     hdma_do_transfer = false;
-    bool     hdma_terminated = false;
-};
-
-class Bus {
+class Bus : public CPUBus {
 public:
-    static constexpr std::size_t kAPUPortWriteHistory = 256;
-
-    struct APUPortWriteDebug {
-        std::uint64_t sequence = 0;
-        uint32_t cpu_pc = 0;
-        uint16_t a = 0;
-        uint16_t x = 0;
-        uint16_t y = 0;
-        uint16_t sp = 0;
-        uint16_t d = 0;
-        uint8_t db = 0;
-        uint8_t p = 0;
-        uint8_t opcode = 0;
-        uint8_t dp0 = 0;
-        uint8_t dp1 = 0;
-        uint8_t dp2 = 0;
-        uint8_t port = 0;
-        uint8_t data = 0;
+    struct DMAChannel {
+        uint8_t control = 0xFF;      // $43x0
+        uint8_t bbus = 0xFF;         // $43x1
+        uint16_t a_addr = 0xFFFF;    // $43x2-3
+        uint8_t a_bank = 0xFF;       // $43x4
+        uint16_t count = 0x0000;     // $43x5-6 (also HDMA indirect address)
+        uint8_t indirect_bank = 0xFF;// $43x7
+        uint16_t table = 0xFFFF;     // $43x8-9
+        uint8_t line = 0xFF;         // $43xA
+        uint8_t spare = 0xFF;        // $43xB / $43xF
+        bool do_transfer = false;
+        bool finished = true;
     };
 
-    Bus(CPU* c, PPU* p, APU* a);
+    Bus(PPU& ppu, APU& apu);
 
-    uint8_t read(uint32_t address);
-    void write(uint32_t address, uint8_t data);
-    void insertCartridge(Cartridge* cart);
-    void beginFrame();
-    void startVBlank();
-    void endVBlank();
-    void beginScanline(int scanline);
-    void beginHBlank(int scanline);
-    void stepHDMA();
-    void tick(int cpu_cycles);
+    void attach(Cartridge* cart) { cartridge = cart; }
+    void reset();                   // power on: registers and work RAM
+    void softReset();               // reset button: registers only
 
-    bool isNMIEnabled() const { return nmi_enabled; }
-    bool consumeNMI();
-    bool consumeIRQ();
-    void setJoypadState(uint16_t pad1, uint16_t pad2);
-    uint16_t getJoy1AutoRead() const { return joy1_auto_read; }
-    uint16_t getJoy2AutoRead() const { return joy2_auto_read; }
-    uint16_t getJoy1Shift() const { return joy1_shift; }
-    uint16_t getJoy2Shift() const { return joy2_shift; }
-    bool getJoypadStrobe() const { return joypad_strobe; }
-    uint8_t getLastJoy4016Write() const { return last_joy4016_write; }
-    std::uint64_t getJoy4016Reads() const { return joy4016_reads; }
-    std::uint64_t getJoy4017Reads() const { return joy4017_reads; }
-    std::uint64_t getJoy4218Reads() const { return joy4218_reads; }
-    std::uint64_t getJoy4219Reads() const { return joy4219_reads; }
-    std::uint64_t getJoy421AReads() const { return joy421A_reads; }
-    std::uint64_t getJoy421BReads() const { return joy421B_reads; }
-    std::uint64_t getJoy4016Writes() const { return joy4016_writes; }
-    const std::array<APUPortWriteDebug, kAPUPortWriteHistory>& getAPUPortWriteHistory() const {
-        return apu_port_write_history;
-    }
-    std::size_t getAPUPortWriteHistoryPos() const { return apu_port_write_history_pos; }
-    bool hasAPUPortWriteHistoryWrapped() const { return apu_port_write_history_filled; }
-    void resetDebugHistory();
-    const uint8_t* getWRAMData() const { return wram.empty() ? nullptr : wram.data(); }
-    std::size_t getWRAMSize() const { return wram.size(); }
-    uint32_t getWRAMAddress() const { return wram_address; }
-    uint8_t getOpenBus() const { return open_bus; }
-    const DMAChannel* getDMAChannels() const { return dma; }
-    uint8_t getHDMAEnable() const { return hdma_enable; }
+    // What work RAM holds at power on. Real consoles come up with a mostly
+    // repeating bit pattern; a few games read it before writing it.
+    enum class PowerOnRAM { Pattern, Zero, Random };
+    void setPowerOnRAM(PowerOnRAM fill) { power_on_ram = fill; }
+    void setPAL(bool pal);
+    bool isPAL() const { return lines_per_frame == 312; }
 
-    void saveSRAM();
+    // CPUBus
+    uint8_t read(uint32_t address) override;
+    void write(uint32_t address, uint8_t value) override;
+    uint8_t readVector(uint32_t address) override;
+    int accessClocks(uint32_t address) const override;
+
+    // timing
+    // Moves time forward. Stops early when a frame finishes and returns the
+    // clocks that were not used yet.
+    int advance(int clocks);
+    void addStall(int clocks) { stall += clocks; }
+    int takeStall() { const int s = stall; stall = 0; return s; }
+    bool hasStall() const { return stall > 0; }
+    bool irqLine() const;
+    bool takeNMI() { const bool n = nmi_edge; nmi_edge = false; return n; }
+    bool frameDone() const { return frame_ready; }
+    void clearFrameDone() { frame_ready = false; }
+    int hClock() const { return h; }
+    int vLine() const { return v; }
+    uint64_t frameCount() const { return frames; }
+
+    // input: bit 15 = B ... bit 4 = R, the order the pads shift out
+    void setPads(uint16_t pad1, uint16_t pad2) { pads[0] = pad1; pads[1] = pad2; }
+
+    // inspection
+    const uint8_t* wramData() const { return wram.data(); }
+    const DMAChannel& dma(int n) const { return channels[n & 7]; }
+    uint8_t hdmaEnabled() const { return hdma_enable; }
+    uint8_t nmitimen() const { return irq_control; }
+    uint8_t openBus() const { return mdr; }
+    bool fastROM() const { return fast_rom; }
+    // peek without side effects (for the debugger views)
+    uint8_t peek(uint32_t address);
 
 private:
-    CPU* cpu;
-    PPU* ppu;
-    APU* apu;
+    PPU& ppu;
+    APU& apu;
     Cartridge* cartridge = nullptr;
+
     std::vector<uint8_t> wram;
+    uint32_t wram_addr = 0;
+    PowerOnRAM power_on_ram = PowerOnRAM::Pattern;
+    void resetRegisters();
+    uint8_t mdr = 0;
 
-    DMAChannel dma[8];
-    void executeDMA(uint8_t channels);
-    void initializeHDMAChannel(int channel);
-    void reloadHDMALineCounter(int channel);
-    void transferHDMAChannel(int channel);
-    void latchJoypads();
-    static uint16_t encodeJoypadState(uint16_t state);
-    uint8_t readJoypadSerial(int port);
+    // timing
+    int h = 0, v = 0;
+    int lines_per_frame = 262;
+    int visible_lines = 224;
+    int stall = 0;
+    uint64_t frames = 0;
+    bool frame_ready = false;
+    bool in_vblank = false;
 
-    bool nmi_enabled;
+    // interrupts
+    uint8_t irq_control = 0;       // $4200
+    uint16_t htime = 0x1FF, vtime = 0x1FF;
+    bool nmi_flag = false;         // $4210 bit 7
+    bool irq_flag = false;         // $4211 bit 7
+    bool nmi_edge = false;
+
+    // math unit
+    uint8_t mul_a = 0xFF;
+    uint16_t dividend = 0xFFFF;
+    uint16_t quotient = 0, product = 0;
+
+    // I/O
+    uint8_t wrio = 0xFF;
+    bool fast_rom = false;
     uint8_t hdma_enable = 0;
-    uint8_t nmitimen = 0;
-    uint16_t htime = 0x01FF;
-    uint16_t vtime = 0x01FF;
-    bool vblank_nmi_flag = false;
-    bool nmi_request_pending = false;
-    bool irq_flag = false;
-    bool irq_request_pending = false;
-    bool auto_joypad_busy = false;
-    bool irq_fired_this_scanline = false;
-    int auto_joypad_cycles_remaining = 0;
+    std::array<DMAChannel, 8> channels{};
 
-    void     handleAPUWrite(uint8_t port, uint8_t data);
+    // pads
+    std::array<uint16_t, 2> pads{};
+    std::array<uint16_t, 2> shift{};
+    std::array<uint16_t, 2> auto_read{};
+    bool strobe = false;
+    int autojoy_busy_until = -1;   // h-clock count within the frame, or -1
 
-    uint16_t joy1_state = 0;
-    uint16_t joy2_state = 0;
-    uint16_t joy1_auto_read = 0;
-    uint16_t joy2_auto_read = 0;
-    uint16_t joy1_auto_read_latch = 0;
-    uint16_t joy2_auto_read_latch = 0;
-    uint16_t joy1_shift = 0;
-    uint16_t joy2_shift = 0;
-    bool joypad_strobe = false;
-    uint8_t last_joy4016_write = 0;
-    std::uint64_t joy4016_reads = 0;
-    std::uint64_t joy4017_reads = 0;
-    std::uint64_t joy4218_reads = 0;
-    std::uint64_t joy4219_reads = 0;
-    std::uint64_t joy421A_reads = 0;
-    std::uint64_t joy421B_reads = 0;
-    std::uint64_t joy4016_writes = 0;
-    std::array<APUPortWriteDebug, kAPUPortWriteHistory> apu_port_write_history{};
-    std::size_t apu_port_write_history_pos = 0;
-    bool apu_port_write_history_filled = false;
-    std::uint64_t apu_port_write_sequence = 0;
+    uint8_t readIO(uint16_t a);
+    void writeIO(uint16_t a, uint8_t value);
+    uint8_t readB(uint8_t reg);
+    void writeB(uint8_t reg, uint8_t value);
+    uint8_t readA(uint32_t address);
+    void writeA(uint32_t address, uint8_t value);
+    uint8_t readCart(uint32_t address);
 
-    uint8_t  wrmpya = 0;
-    uint16_t wrdivl = 0;
-    uint8_t  wrdivb = 0;
-    uint16_t rddiv  = 0;
-    uint16_t rdmpy  = 0;
-
-    uint32_t wram_address = 0;
-    uint8_t  open_bus = 0;
+    void runDMA(uint8_t mask);
+    void hdmaInit();
+    void hdmaLine();
+    void startVBlank();
+    void startFrame();
+    int irqPoint() const;
+    void handleEvent(int point);
 };
-
-#endif

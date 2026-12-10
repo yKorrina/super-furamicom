@@ -1,183 +1,155 @@
-#ifndef PPU_HPP
-#define PPU_HPP
+// Picture processing: VRAM/OAM/CGRAM, the $2100-$213F registers and a
+// scanline renderer covering modes 0-7, offset-per-tile, mosaic, windows,
+// color math, hi-res and pseudo hi-res.
+//
+// Output is a 512x240 ARGB frame. Low-res lines are written with every
+// pixel doubled so the frame always has the same shape.
 
-#include <cstdint>
-#include <vector>
+#pragma once
+
 #include <array>
+#include <cstdint>
 
 class PPU {
 public:
+    static constexpr int kWidth = 512;
+    static constexpr int kHeight = 240;
+
     PPU();
+    void reset();
 
-    uint8_t readRegister (uint16_t address);
-    void    writeRegister(uint16_t address, uint8_t data);
-    void    renderFrame  ();
-    void    beginFrame   ();
-    void    renderScanline(int scanline);
-    void    endFrame     ();
-    void    renderDebugFrame(uint8_t main_mask, uint8_t sub_mask, bool disable_color_math);
+    uint8_t read(uint8_t reg, uint8_t open_bus);
+    void write(uint8_t reg, uint8_t value);
 
-    void setVBlank(bool v) { vblank_flag = v; }
-    bool getVBlank() const { return vblank_flag; }
-    void setHBlank(bool v) { hblank_flag = v; }
-    bool getHBlank() const { return hblank_flag; }
+    // called by the bus as the frame progresses
+    void frameStart();
+    void vblankStart();
+    void renderLine(int v);                       // v = 1..239
+    void latchCounters(uint16_t h, uint16_t v);
+    void setPAL(bool pal) { pal_mode = pal; }
 
-    const uint32_t* getFramebuffer() const { return framebuffer.data(); }
-    uint32_t* getFramebufferMutable() { return framebuffer.data(); }
+    bool overscan() const { return setini & 0x04; }
+    int visibleLines() const { return overscan() ? 239 : 224; }
+    bool lineIsHiRes(int row) const { return row >= 0 && row < kHeight && hires_rows[row]; }
+    bool frameUsedHiRes() const { return frame_hires; }
+    const uint32_t* frame() const { return framebuffer.data(); }
 
-    uint8_t  getINIDISP()      const { return inidisp; }
-    uint8_t  getBGMode()       const { return bgmode; }
-    uint16_t getM7A()          const { return m7a; }
-    uint16_t getM7B()          const { return m7b; }
-    uint16_t getM7C()          const { return m7c; }
-    uint16_t getM7D()          const { return m7d; }
-    uint16_t getM7X()          const { return m7x; }
-    uint16_t getM7Y()          const { return m7y; }
-    uint16_t getM7HOFS()       const { return m7hofs; }
-    uint16_t getM7VOFS()       const { return m7vofs; }
-    uint8_t  getM7SEL()        const { return m7sel; }
-    uint8_t  getTMMain()       const { return tm_main; }
-    uint8_t  getTMSub()        const { return tm_sub; }
-    uint8_t  getLiveMainLayerMask() const { return live_main_layer_mask; }
-    uint8_t  getLiveSubLayerMask() const { return live_sub_layer_mask; }
-    uint8_t  getEffectiveTMMain() const { return tm_main & live_main_layer_mask; }
-    uint8_t  getEffectiveTMSub() const { return tm_sub & live_sub_layer_mask; }
-    uint8_t  getTMW()          const { return tmw_main; }
-    uint8_t  getTSW()          const { return tsw_sub; }
-    uint8_t  getVMAIN()        const { return vmain; }
-    uint8_t  getCGWSEL()       const { return cgwsel; }
-    uint8_t  getCGADSUB()      const { return cgadsub; }
-    uint16_t getFixedColor()   const { return fixed_color; }
-    uint8_t  getSETINI()       const { return setini; }
-    uint8_t  getW12SEL()       const { return w12sel; }
-    uint8_t  getW34SEL()       const { return w34sel; }
-    uint8_t  getWOBJSEL()      const { return wobjsel; }
-    uint8_t  getWBGLOG()       const { return wbglog; }
-    uint8_t  getWOBJLOG()      const { return wobjlog; }
-    uint8_t  getWH0()          const { return wh0; }
-    uint8_t  getWH1()          const { return wh1; }
-    uint8_t  getWH2()          const { return wh2; }
-    uint8_t  getWH3()          const { return wh3; }
-    uint16_t getVRAMAddress()  const { return vram_address; }
-    uint8_t  getCGRAMAddress() const { return cgram_address; }
-    uint16_t getOAMAddress()   const { return oam_address; }
+    // user options
+    void setLayerMask(uint8_t main_mask, uint8_t sub_mask) { user_main = main_mask; user_sub = sub_mask; }
+    uint8_t layerMaskMain() const { return user_main; }
+    uint8_t layerMaskSub() const { return user_sub; }
+    void setSpriteLimit(bool on) { sprite_limit = on; }
+    void setColorMath(bool on) { color_math_on = on; }
 
-    const uint8_t* getVRAMData()  const { return vram.data(); }
-    const uint8_t* getCGRAMData() const { return cgram.data(); }
-    const uint8_t* getOAMData()   const { return oam.data(); }
-    size_t getVRAMSize()  const { return vram.size(); }
-    size_t getCGRAMSize() const { return cgram.size(); }
-    size_t getOAMSize()   const { return oam.size(); }
+    // inspection
+    const uint8_t* vramBytes() const { return reinterpret_cast<const uint8_t*>(vram.data()); }
+    const uint16_t* vramWords() const { return vram.data(); }
+    const uint16_t* cgramWords() const { return cgram.data(); }
+    const uint8_t* oamBytes() const { return oam.data(); }
+    uint8_t bgMode() const { return bgmode & 7; }
+    uint8_t inidisp() const { return display; }
+    uint8_t mainLayers() const { return tm; }
+    uint8_t subLayers() const { return ts; }
+    uint8_t mathControl() const { return cgadsub; }
+    uint8_t windowControl() const { return cgwsel; }
+    uint16_t bgHScroll(int n) const { return bg[n & 3].hofs; }
+    uint16_t bgVScroll(int n) const { return bg[n & 3].vofs; }
+    uint16_t bgMapBase(int n) const { return bg[n & 3].map_base; }
+    uint16_t bgCharBase(int n) const { return bg[n & 3].char_base; }
+    uint16_t vramAddress() const { return vram_addr; }
+    int16_t m7(int n) const { return m7reg[n % 6]; }
+    uint8_t m7Select() const { return m7sel; }
+    uint8_t objSelect() const { return obsel; }
+    uint16_t fixedColor() const { return fixed; }
+    bool timeOver() const { return stat_time_over; }
+    bool rangeOver() const { return stat_range_over; }
 
-    uint8_t  getBGSC(int n)   const { return (n >= 0 && n < 4) ? bg_sc[n] : 0; }
-    uint8_t  getBGNBA(int n)  const { return (n >= 0 && n < 2) ? bg_nba[n] : 0; }
-    uint16_t getBGHOFS(int n) const { return (n >= 0 && n < 4) ? bg_hofs[n] : 0; }
-    uint16_t getBGVOFS(int n) const { return (n >= 0 && n < 4) ? bg_vofs[n] : 0; }
-
-    size_t countNonZeroVRAM()    const;
-    size_t countNonZeroCGRAM()   const;
-    size_t countNonZeroOAM()     const;
-    size_t countNonBlackPixels() const;
-    const std::array<uint32_t, 7>& getFrameMainSourceCounts() const { return frame_main_source_counts; }
-    const std::array<uint32_t, 7>& getFrameSubSourceCounts() const { return frame_sub_source_counts; }
-    uint32_t getFrameColorMathPixels() const { return frame_color_math_pixels; }
-    uint32_t getFrameBlackWindowPixels() const { return frame_black_window_pixels; }
-    void setLiveLayerMasks(uint8_t main_mask, uint8_t sub_mask) {
-        live_main_layer_mask = main_mask & 0x1F;
-        live_sub_layer_mask = sub_mask & 0x1F;
-    }
-    void resetLiveLayerMasks() {
-        live_main_layer_mask = 0x1F;
-        live_sub_layer_mask = 0x1F;
-    }
+    static uint32_t toARGB(uint16_t bgr);
 
 private:
-    std::vector<uint8_t> vram;
-    std::vector<uint8_t> cgram;
-    std::vector<uint8_t> oam;
+    struct Background {
+        uint16_t map_base = 0;      // word address
+        uint8_t map_size = 0;       // SC bits
+        uint16_t char_base = 0;     // word address
+        uint16_t hofs = 0, vofs = 0;
+    };
 
-    uint16_t vram_address;
-    uint8_t  vmain;
-    uint8_t  cgram_address;
-    bool     cgram_latch;
-    uint8_t  cgram_buffer;
+    // a single line of one layer: color, z-order key and source info
+    struct Layer {
+        std::array<uint16_t, 512> color{};
+        std::array<uint8_t, 512> prio{};      // 0 = transparent, else priority + 1
+        std::array<uint8_t, 512> math_ok{};   // OBJ: only palettes 4-7 take part in color math
+    };
 
-    uint16_t oam_address;
-    uint16_t oam_write_address;
-    bool     oam_latch;
-    uint8_t  oam_buffer;
+    std::array<uint16_t, 0x8000> vram{};
+    std::array<uint16_t, 256> cgram{};
+    std::array<uint8_t, 544> oam{};
+    std::array<uint32_t, kWidth * kHeight> framebuffer{};
+    std::array<bool, kHeight> hires_rows{};
+    bool frame_hires = false;
 
-    uint8_t  bgmode;
-    uint8_t  bg_sc[4];
-    uint8_t  bg_nba[2];
-    uint16_t bg_hofs[4];
-    uint16_t bg_vofs[4];
-    uint8_t  bg_scroll_latch;
-    uint8_t  bg_hofs_latch;
-    uint8_t  tm_main;
-    uint8_t  tm_sub;
-    uint8_t  tmw_main;
-    uint8_t  tsw_sub;
-    uint8_t  cgwsel;
-    uint8_t  cgadsub;
-    uint16_t fixed_color;
-    uint8_t  setini;
-    uint8_t  w12sel;
-    uint8_t  w34sel;
-    uint8_t  wobjsel;
-    uint8_t  wbglog;
-    uint8_t  wobjlog;
-    uint8_t  wh0;
-    uint8_t  wh1;
-    uint8_t  wh2;
-    uint8_t  wh3;
+    // registers
+    uint8_t display = 0x80;
+    uint8_t obsel = 0;
+    uint16_t oam_base = 0;          // word address from $2102/3
+    uint16_t oam_addr = 0;          // byte address
+    bool oam_rotate = false;
+    uint8_t oam_latch = 0;
+    uint8_t bgmode = 0, mosaic = 0;
+    std::array<Background, 4> bg{};
+    uint8_t scroll_prev = 0, hscroll_prev = 0;
+    uint8_t vmain = 0;
+    uint16_t vram_addr = 0;
+    uint16_t vram_prefetch = 0;
+    uint8_t m7sel = 0;
+    std::array<int16_t, 6> m7reg{};       // A B C D X Y
+    int16_t m7hofs = 0, m7vofs = 0;
+    uint8_t m7_latch = 0;
+    uint8_t cgram_addr = 0;
+    bool cgram_high = false;
+    uint8_t cgram_latch = 0;
+    uint8_t w12sel = 0, w34sel = 0, wobjsel = 0;
+    uint8_t wh[4] = {};
+    uint8_t wbglog = 0, wobjlog = 0;
+    uint8_t tm = 0, ts = 0, tmw = 0, tsw = 0;
+    uint8_t cgwsel = 0, cgadsub = 0;
+    uint16_t fixed = 0;
+    uint8_t setini = 0;
+    int32_t mpy = 0;
+    uint8_t ppu1_bus = 0, ppu2_bus = 0;
 
-    uint8_t  obsel;
-    uint8_t  inidisp;
+    // counters
+    uint16_t latched_h = 0, latched_v = 0;
+    bool counter_latched = false;
+    bool hcount_high = false, vcount_high = false;
+    bool in_vblank = false;
+    bool pal_mode = false;
+    bool field = false;
+    bool stat_time_over = false, stat_range_over = false;
+    int mosaic_origin = 1;
 
-    uint16_t vram_prefetch;
+    // options
+    uint8_t user_main = 0x1F, user_sub = 0x1F;
+    bool sprite_limit = true;
+    bool color_math_on = true;
 
-    uint16_t m7a, m7b, m7c, m7d;
-    uint16_t m7x, m7y;
-    uint16_t m7hofs, m7vofs;
-    uint8_t  m7sel;
-    uint8_t  m7byte;
-    uint32_t mpy_result;
+    // line scratch
+    std::array<Layer, 5> line{};
+    std::array<std::array<uint8_t, 256>, 6> window_mask{};
 
-    uint16_t ophct, opvct;
-    bool     ophct_latch, opvct_latch;
-    uint16_t current_hcounter;
-    uint16_t current_vcounter;
+    // helpers
+    bool vramWritable() const { return (display & 0x80) || in_vblank; }
+    uint16_t vramMapped() const;
+    void vramIncrement(bool high);
+    void writeOAM(uint8_t value);
+    uint8_t readOAM();
 
-    bool vblank_flag = false;
-    bool hblank_flag = false;
-    uint8_t live_main_layer_mask = 0x1F;
-    uint8_t live_sub_layer_mask = 0x1F;
-    bool debug_override_masks = false;
-    bool debug_disable_color_math = false;
-    uint8_t debug_tm_main = 0;
-    uint8_t debug_tm_sub = 0;
-    std::array<uint32_t, 7> frame_main_source_counts{};
-    std::array<uint32_t, 7> frame_sub_source_counts{};
-    uint32_t frame_color_math_pixels = 0;
-    uint32_t frame_black_window_pixels = 0;
-
-    std::array<uint32_t, 256 * 224> framebuffer;
-
-    uint16_t translateVRAMAddress(uint16_t addr);
-    bool layerWindowMasked(int layer_index, bool main_screen, int x) const;
-    bool colorWindowActive(int x) const;
-    bool colorWindowRegionEnabled(uint8_t region_mode, bool window_active) const;
-    bool evaluateWindowMask(uint8_t select, uint8_t logic, int x) const;
-    bool cpuCanAccessVRAM() const;
-    bool cpuCanAccessOAM() const;
-    bool cpuCanAccessCGRAM() const;
-    void renderMode7(int scanline, bool main_screen, uint16_t* target, uint8_t* source);
-    void renderBG(int scanline, int bg_num, int bpp, bool high_priority, bool main_screen, uint16_t* target, uint8_t* source);
-    void renderSprites(int scanline, int priority, bool main_screen, uint16_t* target, uint8_t* source);
-    uint16_t colorFromCGRAM(uint16_t palette_offset) const;
-    uint16_t directColorFromMode7(uint8_t color_byte) const;
-    uint16_t directColorFromBG(uint8_t color_byte, uint8_t palette_bits) const;
+    void buildWindows();
+    void drawBackground(int n, int bpp, int v, bool hires);
+    void drawMode7(int v);
+    void drawSprites(int v);
+    uint16_t mapEntry(int n, int tx, int ty) const;
+    int zOrder(int layer, int prio) const;
+    void compose(int v, bool hires, bool pseudo);
+    uint16_t blend(uint16_t main, uint16_t sub, bool subtract, bool half) const;
 };
-
-#endif
