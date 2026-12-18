@@ -4,11 +4,14 @@
 
 #pragma once
 
+#include "controller.hpp"
 #include "cpu.hpp"
 
 #include <array>
 #include <cstdint>
 #include <vector>
+
+class State;
 
 class PPU;
 class APU;
@@ -32,8 +35,9 @@ public:
 
     Bus(PPU& ppu, APU& apu);
 
-    void attach(Cartridge* cart) { cartridge = cart; }
+    void attach(Cartridge* cart);
     void reset();                   // power on: registers and work RAM
+    void serialize(State& s);
     void softReset();               // reset button: registers only
 
     // What work RAM holds at power on. Real consoles come up with a mostly
@@ -48,14 +52,9 @@ public:
     void write(uint32_t address, uint8_t value) override;
     uint8_t readVector(uint32_t address) override;
     int accessClocks(uint32_t address) const override;
+    void cycle(int clocks) override { advance(clocks); }
 
-    // timing
-    // Moves time forward. Stops early when a frame finishes and returns the
-    // clocks that were not used yet.
-    int advance(int clocks);
-    void addStall(int clocks) { stall += clocks; }
-    int takeStall() { const int s = stall; stall = 0; return s; }
-    bool hasStall() const { return stall > 0; }
+    void advance(int clocks);
     bool irqLine() const;
     bool takeNMI() { const bool n = nmi_edge; nmi_edge = false; return n; }
     bool frameDone() const { return frame_ready; }
@@ -65,9 +64,15 @@ public:
     uint64_t frameCount() const { return frames; }
 
     // input: bit 15 = B ... bit 4 = R, the order the pads shift out
-    void setPads(uint16_t pad1, uint16_t pad2) { pads[0] = pad1; pads[1] = pad2; }
+    void setPads(uint16_t pad1, uint16_t pad2) {
+        ports[0].setInput(PortInput::pad(pad1));
+        ports[1].setInput(PortInput::pad(pad2));
+    }
+    void setInput(int port, const PortInput& in) { ports[port & 1].setInput(in); }
+    ControllerPort& port(int n) { return ports[n & 1]; }
+    // the controller ports' state, kept after everything else in a save state
+    void serializePorts(State& s);
 
-    // inspection
     const uint8_t* wramData() const { return wram.data(); }
     const DMAChannel& dma(int n) const { return channels[n & 7]; }
     uint8_t hdmaEnabled() const { return hdma_enable; }
@@ -81,6 +86,7 @@ private:
     PPU& ppu;
     APU& apu;
     Cartridge* cartridge = nullptr;
+    Cartridge* clocked_cart = nullptr;     // only set when a chip needs time
 
     std::vector<uint8_t> wram;
     uint32_t wram_addr = 0;
@@ -93,6 +99,7 @@ private:
     int lines_per_frame = 262;
     int visible_lines = 224;
     int stall = 0;
+    int event_at = 0;              // next h with something to do (0 = work it out again)
     uint64_t frames = 0;
     bool frame_ready = false;
     bool in_vblank = false;
@@ -114,12 +121,14 @@ private:
     bool fast_rom = false;
     uint8_t hdma_enable = 0;
     std::array<DMAChannel, 8> channels{};
+    uint8_t dma_pending = 0;
 
-    // pads
-    std::array<uint16_t, 2> pads{};
-    std::array<uint16_t, 2> shift{};
-    std::array<uint16_t, 2> auto_read{};
+    // controller ports
+    std::array<ControllerPort, 2> ports;
+    std::array<uint16_t, 4> auto_read{};   // JOY1, JOY2, JOY3, JOY4
     bool strobe = false;
+    void autoRead();
+    void scopeCheck();
     int autojoy_busy_until = -1;   // h-clock count within the frame, or -1
 
     uint8_t readIO(uint16_t a);
@@ -136,5 +145,6 @@ private:
     void startVBlank();
     void startFrame();
     int irqPoint() const;
+    int nextEvent() const;
     void handleEvent(int point);
 };

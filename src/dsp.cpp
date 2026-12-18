@@ -1,4 +1,5 @@
 #include "dsp.hpp"
+#include "state.hpp"
 
 #include <algorithm>
 
@@ -280,7 +281,6 @@ void DSP::sample(int16_t& out_left, int16_t& out_right) {
         }
     }
 
-    // ---- echo unit ----
     if (echo_offset == 0) echo_length = (uint16_t)((regs[EDL] & 0x0F) * 0x800);
     const uint16_t echo_addr = (uint16_t)((regs[ESA] << 8) + echo_offset);
     fir_pos = (fir_pos + 1) & 7;
@@ -327,4 +327,8 @@ DSP::VoiceInfo DSP::voiceInfo(int v) const {
     info.output = s.out;
     info.block_address = s.block;
     return info;
+}
+
+void DSP::serialize(State& s) {
+    s.all(regs, voice, rate_counter, noise, poll_phase, kon_latch, fir_left, fir_right, fir_pos, echo_offset, echo_length);
 }

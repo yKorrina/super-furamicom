@@ -1,6 +1,7 @@
 #include "visualizer.hpp"
 
 #include "dsp1.hpp"
+#include "necdsp.hpp"
 #include "sa1.hpp"
 #include "superfx.hpp"
 #include "system.hpp"
@@ -106,8 +107,6 @@ void Visualizer::draw(System& sys) {
     present();
 }
 
-// ---------------------------------------------------------------- CPU
-
 void Visualizer::drawCPU(System& sys, Rect a) {
     const CPU& cpu = sys.cpu;
     const int left_w = 250;
@@ -128,7 +127,6 @@ void Visualizer::drawCPU(System& sys, Rect a) {
         fmt("NMITIMEN %02X  FastROM %s", sys.bus.nmitimen(), sys.bus.fastROM() ? "on" : "off"),
     });
 
-    // recent instructions
     const auto& pcs = cpu.getPCHistory();
     const std::size_t count = cpu.hasHistoryWrapped() ? CPU::kDebugHistory : cpu.getHistoryPos();
     const Rect recent{a.x, a.y + 210, left_w, a.h - 210};
@@ -175,8 +173,6 @@ void Visualizer::drawCPU(System& sys, Rect a) {
         }
 }
 
-// ---------------------------------------------------------------- video
-
 void Visualizer::drawVideo(System& sys, Rect a) {
     const PPU& ppu = sys.ppu;
     const ui::Theme& t = *ctx.theme;
@@ -189,7 +185,6 @@ void Visualizer::drawVideo(System& sys, Rect a) {
     blackBox(pic);
     canvas.blit(ppu.frame(), PPU::kWidth, lines, PPU::kWidth, pic);
 
-    // palette
     const Rect pal_box{pic_box.x + pic_box.w + 10, a.y, a.w - pic_box.w - 10, pic_box.h};
     ctx.groupBox(pal_box, "Palette (click a row for the tile view)");
     const int sw = std::max(4, std::min((pal_box.w - 20) / 16, (pal_box.h - 32) / 16));
@@ -200,7 +195,6 @@ void Visualizer::drawVideo(System& sys, Rect a) {
     if (ctx.hovered(pal) && ctx.in.pressed) tile_palette = (ctx.in.my - pal.y) / sw;
     canvas.frame({pal.x - 1, pal.y + tile_palette * sw - 1, sw * 16 + 1, sw + 1}, 0xFFFFFFFFu);
 
-    // registers
     const Rect reg_box{a.x, pic_box.y + pic_box.h + 10, 300, a.h - pic_box.h - 10};
     ctx.groupBox(reg_box, "Registers");
     std::vector<std::string> regs = {
@@ -244,8 +238,6 @@ void Visualizer::drawVideo(System& sys, Rect a) {
     (void)t;
 }
 
-// ---------------------------------------------------------------- audio
-
 void Visualizer::drawAudio(System& sys, Rect a) {
     const APU& apu = sys.apu;
     const int top_h = std::max(120, a.h / 3);
@@ -265,7 +257,6 @@ void Visualizer::drawAudio(System& sys, Rect a) {
         py = y;
     }
 
-    // spectrogram
     const Rect spec_box{a.x + a.w / 2 + 5, a.y, a.w - a.w / 2 - 5, top_h};
     ctx.groupBox(spec_box, "Spectrum over time");
     const Rect spec{spec_box.x + 10, spec_box.y + 22, spec_box.w - 20, spec_box.h - 32};
@@ -300,7 +291,6 @@ void Visualizer::drawAudio(System& sys, Rect a) {
             canvas.pixel(spec.x + x, spec.y + y, spectrogram[(std::size_t)y * spec_cols + col]);
         }
 
-    // voices
     const Rect voice_box{a.x, a.y + top_h + 10, a.w - 280, a.h - top_h - 10};
     ctx.groupBox(voice_box, "Voices");
     const int row_h = std::max(18, std::min(30, (voice_box.h - 30) / 8));
@@ -323,7 +313,6 @@ void Visualizer::drawAudio(System& sys, Rect a) {
         canvas.fill({out.x, out.y, level, out.h}, 0xFF66FF99u);
     }
 
-    // sound CPU
     const Rect smp_box{voice_box.x + voice_box.w + 10, voice_box.y, 270, voice_box.h};
     ctx.groupBox(smp_box, "Sound CPU");
     const auto& r = apu.smp().getRegisters();
@@ -346,8 +335,6 @@ void Visualizer::drawAudio(System& sys, Rect a) {
         fmt("peak %d", apu.peakLevel()),
     });
 }
-
-// ---------------------------------------------------------------- memory
 
 void Visualizer::drawMemory(System& sys, Rect a) {
     static const std::vector<std::string> regions = {"Work RAM (128 KB)", "Sound RAM (64 KB)", "Video RAM (64 KB)", "Sprite RAM (544 B)",
@@ -401,8 +388,6 @@ void Visualizer::drawMemory(System& sys, Rect a) {
     ctx.scrollbar(ui::id("vis.mem.sb"), {hex_box.x + hex_box.w - 24, hex_box.y + 20, 16, hex_box.h - 28}, mem_page, 1, pages);
     if (ctx.hovered(hex_box) && ctx.in.wheel) mem_page = std::clamp(mem_page - ctx.in.wheel, 0, std::max(0, pages - 1));
 }
-
-// ---------------------------------------------------------------- chips
 
 void Visualizer::drawChips(System& sys, Rect a) {
     Cartridge& cart = *sys.cart;
@@ -474,6 +459,15 @@ void Visualizer::drawChips(System& sys, Rect a) {
             fmt("S %04X D %04X DB %02X P %02X", c.getSP(), c.getD(), c.getDB(), c.getP()),
             fmt("instructions %llu", (unsigned long long)c.getInstructionCount()),
         });
+    } else if (const NecDSP* n = cart.necDSP()) {
+        ctx.groupBox(detail, Cartridge::chipName(info.chip));
+        textLines({detail.x + 10, detail.y + 20, detail.w - 20, detail.h - 26}, {
+            fmt("%s, chip program", n->model() == NecDSP::Model::uPD7725 ? "uPD77C25" : "uPD96050"),
+            fmt("PC %04X  RP %04X  DP %04X", n->programCounter(), n->romPointer(), n->dataPointer()),
+            fmt("A %04X  B %04X", n->accA(), n->accB()),
+            fmt("K %04X  L %04X", n->multiplyK(), n->multiplyL()),
+            fmt("SR %04X  DR %04X", n->statusRegister(), n->dataRegister()),
+        });
     } else if (const DSP1* d = cart.dsp1()) {
         ctx.groupBox(detail, "DSP-1");
         textLines({detail.x + 10, detail.y + 20, detail.w - 20, detail.h - 26}, {
@@ -481,6 +475,10 @@ void Visualizer::drawChips(System& sys, Rect a) {
             fmt("commands run %u", d->commandsRun()),
             fmt("status %02X", d->readStatus()),
         });
+    } else if (info.chip != Cartridge::Chip::None) {
+        ctx.groupBox(detail, Cartridge::chipName(info.chip));
+        const std::string note = cart.notice();
+        ctx.label({detail.x + 10, detail.y + 22, detail.w - 20, 20}, note.empty() ? "No live view for this chip." : note);
     } else {
         ctx.groupBox(detail, "Coprocessor");
         ctx.label({detail.x + 10, detail.y + 22, detail.w - 20, 20}, "This game has no extra chip.");

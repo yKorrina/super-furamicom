@@ -16,7 +16,6 @@ void Manipulator::draw(System& sys, Settings& settings) {
     const int w = canvas.width();
     const int col_w = (w - 30) / 2;
 
-    // ---- sound voices
     const Rect voices{10, 8, col_w, 230};
     ctx.groupBox(voices, "Sound voices");
     uint8_t mask = sys.apu.getVoiceMask();
@@ -39,7 +38,6 @@ void Manipulator::draw(System& sys, Settings& settings) {
     if (ctx.button(ui::id("man.invert"), {voices.x + 164, by, 70, 22}, "Invert")) mask = (uint8_t)~mask;
     sys.apu.setVoiceMask(mask);
 
-    // ---- layers
     const Rect layers{20 + col_w, 8, col_w, 230};
     ctx.groupBox(layers, "Picture layers");
     static const char* names[5] = {"BG1", "BG2", "BG3", "BG4", "Sprites"};
@@ -58,7 +56,6 @@ void Manipulator::draw(System& sys, Settings& settings) {
     }
     sys.ppu.setLayerMask(main_mask, sub_mask);
 
-    // ---- effects
     const Rect fx{10, 248, w - 20, 120};
     ctx.groupBox(fx, "Effects");
     bool changed = false;

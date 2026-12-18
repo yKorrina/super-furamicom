@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+class State;
+
 class MSU1 : public AudioSource {
 public:
     explicit MSU1(const std::string& rom_path_without_extension);
@@ -18,6 +20,7 @@ public:
     static bool presentFor(const std::string& rom_path_without_extension);
 
     void reset();
+    void serialize(State& s);
     uint8_t read(uint16_t address);
     void write(uint16_t address, uint8_t value);
 
@@ -37,6 +40,7 @@ private:
 
     std::ifstream audio;
     uint16_t track_number = 0;
+    int open_track = -1;
     uint16_t track_latch = 0;
     bool audio_ok = false;
     bool audio_playing = false;

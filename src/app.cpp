@@ -8,7 +8,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 
 #ifdef _WIN32
@@ -21,6 +23,8 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shlobj.h>
+#include <shellapi.h>
+#include <d3d11.h>
 #include <SDL2/SDL_syswm.h>
 #endif
 
@@ -31,24 +35,35 @@ namespace {
 
 enum MenuId {
     MOpenRom = 1, MAddFolder, MRefresh, MCloseGame, MExit,
-    MPlay, MPause, MReset, MPower, MRegionAuto, MRegionNTSC, MRegionPAL, MSpriteLimit,
-    MFx100, MFx200, MFx300, MFx400,
-    MIntegerScale, MAspect87, MAspect43, MAspectSquare, MSmooth, MFullscreen, MShowFps, MMenuInGame,
-    MSettings, MVisualizer, MManipulator, MScreenshot, MControls, MAbout,
-    MTheme = 500,
+    MPlay, MPause, MReset, MPower, MSaveState, MLoadState, MNextSlot, MRewind,
+    MIntegerScale, MAspect87, MAspect43, MAspectSquare, MFullscreen, MShowFps,
+    MSettings, MSetup, MVisualizer, MManipulator, MScreenshot, MControls, MAbout, MNetplay, MNetStop,
+    MFilter = 420,
     MRecent = 1000,
 };
 
+Device automaticDevice(int port, const Cartridge& cart);
+
 std::atomic<int> g_volume{80};
+constexpr int kMenuHeight = 24;
+
+double seconds() {
+    return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency();
+}
+
+// SDL_Delay alone can oversleep by a millisecond or more, so the last stretch
+// is spent yielding
+void sleepFor(double wait) {
+    const double end = seconds() + wait;
+    for (;;) {
+        const double left = end - seconds();
+        if (left <= 0.0) return;
+        if (left > 0.002) SDL_Delay((Uint32)((left - 0.0015) * 1000.0));
+        else SDL_Delay(0);
+    }
+}
 
 #include "icon_data.inc"
-
-std::string sizeText(std::size_t bytes) {
-    char buf[32];
-    if (bytes >= 1024 * 1024) std::snprintf(buf, sizeof buf, "%.1f MB", bytes / (1024.0 * 1024.0));
-    else std::snprintf(buf, sizeof buf, "%u KB", (unsigned)(bytes / 1024));
-    return buf;
-}
 
 std::string baseDir() {
     std::string base;
@@ -61,11 +76,10 @@ std::string baseDir() {
 
 } // namespace
 
-// ---------------------------------------------------------------- setup
-
 int App::run(const Options& options) {
     if (!init(options)) return 1;
-    if (!options.rom.empty()) startGame(options.rom);
+    if (!options.rom.empty() && startGame(options.rom) && !options.state_path.empty()) loadStateFile(options.state_path);
+    if (first_run && !in_game) startSetup();
     if (options.visualizer) settings.visualizer = true;
     if (options.manipulator) settings.manipulator = true;
     if (in_game) {
@@ -73,11 +87,10 @@ int App::run(const Options& options) {
         if (settings.manipulator) man.open("Manipulator", 640, 400, window);
     }
 
-    perf_last = SDL_GetPerformanceCounter();
     fps_since = SDL_GetTicks();
 #ifdef SF_DEV_HOOKS
     if (const char* vt = std::getenv("SF_VISTAB")) vis.selectTab(std::atoi(vt));
-    // development aid: SF_SNAPSHOT=file.bmp SF_FRAMES=n [SF_DIALOG=settings|about|pause|controls] [SF_MENU=n]
+    // development aid: SF_SNAPSHOT=file.bmp SF_FRAMES=n [SF_DIALOG=settings|about|pause|controls|netplay] [SF_MENU=n]
     const char* snap = std::getenv("SF_SNAPSHOT");
     int snap_frames = std::getenv("SF_FRAMES") ? std::atoi(std::getenv("SF_FRAMES")) : 30;
     if (const char* d = std::getenv("SF_DIALOG")) {
@@ -86,20 +99,75 @@ int App::run(const Options& options) {
         if (which == "controls") onMenu(MControls);
         if (which == "about") dialog = Dialog::About;
         if (which == "pause") dialog = Dialog::Pause;
+        if (which == "netplay") dialog = Dialog::Netplay;
+        if (which == "setup") {
+            startSetup();
+            if (const char* pg = std::getenv("SF_SETUP_PAGE")) setup_page = std::atoi(pg);
+            setup_custom = setup_page >= 2;
+        }
+        if (const char* adv = std::getenv("SF_ADVANCED")) edit.show_advanced = settings.show_advanced = std::atoi(adv) != 0;
         if (const char* tab = std::getenv("SF_TAB")) settings_tab = std::atoi(tab);
     }
 #endif
+    bool was_active = false;
     while (running) {
-        pumpEvents();
+        const bool active = canRun();
+        pumpEvents(!active);
+        if (display_changed) {
+            display_changed = false;
+            pacer.setDisplay(displayRefresh(), settings.vsync);
+        }
 #ifdef SF_DEV_HOOKS
         if (const char* m = std::getenv("SF_MENU")) {
             ctx.in.mx = std::atoi(m);
             ctx.in.my = 10;
             if (snap_frames == 2) { ctx.in.pressed = true; ctx.in.down = true; }
         }
+        // SF_CLICKS="x,y;x,y;..." clicks one point every fourth frame
+        if (const char* cl = std::getenv("SF_CLICKS")) {
+            static std::vector<std::pair<int, int>> points;
+            static int tick = 0;
+            if (points.empty())
+                for (const char* q = cl; *q;) {
+                    int x = 0, y = 0, used = 0;
+                    if (std::sscanf(q, "%d,%d%n", &x, &y, &used) != 2) break;
+                    points.push_back({x, y});
+                    q += used;
+                    if (*q == ';') ++q;
+                }
+            const int k = tick++ - 4;
+            if (k >= 0 && k / 4 < (int)points.size()) {
+                ctx.in.mx = points[k / 4].first;
+                ctx.in.my = points[k / 4].second;
+                if (k % 4 == 0) ctx.in.pressed = ctx.in.down = true;
+                if (k % 4 == 1) { ctx.in.released = true; ctx.in.down = false; }
+            }
+        }
 #endif
-        emulate();
-        render();
+        if (active != was_active) audio_out.restart();
+        if (active && !was_active) pacer.restart(seconds());
+        was_active = active;
+
+        double work_start = 0.0;
+        if (active) {
+            // start the frame as late as is safe, then read the freshest input
+            const double wait = pacer.waitTime(seconds());
+            if (wait > 0.0) {
+                sleepFor(wait);
+                pumpEvents(false);
+            }
+            work_start = seconds();
+            emulate(pacer.framesDue(work_start));
+        }
+        if (mouse_captured && dialog != Dialog::None) captureMouse(false);
+        draw();
+        updateCursor();
+        if (active) pacer.workDone(seconds() - work_start);
+        present();
+        if (active) {
+            pacer.presented(seconds());
+            watchSpeed();
+        }
 #ifdef SF_DEV_HOOKS
         if (snap && --snap_frames == 1) dev_snapshot = snap;
 #endif
@@ -120,12 +188,70 @@ int App::run(const Options& options) {
     return 0;
 }
 
+bool App::canRun() const {
+    if (!in_game) return false;
+    if (net.active()) return true;
+    return !user_paused && dialog == Dialog::None && !ctx.popupOpen() &&
+           (focused || !settings.pause_unfocused || vis.isOpen() || man.isOpen());
+}
+
+double App::displayRefresh() const {
+    SDL_DisplayMode mode{};
+    const int display = std::max(0, SDL_GetWindowDisplayIndex(window));
+    if (SDL_GetCurrentDisplayMode(display, &mode) != 0 || mode.refresh_rate <= 0) return 0.0;
+    // 59, 119 and so on are the 1000/1001 rates
+    if (mode.refresh_rate % 10 == 9) return (mode.refresh_rate + 1) * 1000.0 / 1001.0;
+    return mode.refresh_rate;
+}
+
+// Keep at most one frame queued in the graphics driver. By default Windows
+// lets three pile up, and each one is another frame of lag.
+void App::shortenSwapQueue() {
+    SDL_RendererInfo info{};
+    if (SDL_GetRendererInfo(renderer, &info) != 0 || !info.name) return;
+    const std::string name = info.name;
+#ifdef _WIN32
+    if (name == "direct3d11") {
+        if (ID3D11Device* device = SDL_RenderGetD3D11Device(renderer)) {
+            static const GUID kDXGIDevice1 = {0x77db970f, 0x6276, 0x48ba, {0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c}};
+            IDXGIDevice1* dxgi = nullptr;
+            if (SUCCEEDED(device->QueryInterface(kDXGIDevice1, reinterpret_cast<void**>(&dxgi))) && dxgi) {
+                dxgi->SetMaximumFrameLatency(1);
+                dxgi->Release();
+            }
+            device->Release();
+        }
+    }
+#endif
+    // with OpenGL, waiting for the GPU after each swap does the same job
+    gl_finish = nullptr;
+    if (name.rfind("opengl", 0) == 0) gl_finish = reinterpret_cast<void (*)()>(SDL_GL_GetProcAddress("glFinish"));
+}
+
+void App::watchSpeed() {
+    // run-ahead doubles the work per frame; drop it if this PC can't keep up
+    if (run_ahead_now == 0) return;
+    const double budget = 1.0 / sys.frameRate();
+    if (pacer.workPeak() > budget * 0.8) {
+        if (++slow_frames > 180) {
+            --run_ahead_now;
+            slow_frames = 0;
+            notify(run_ahead_now ? "Run-ahead lowered to 1 frame to keep full speed" : "Run-ahead turned off to keep full speed");
+        }
+    } else {
+        slow_frames = 0;
+    }
+}
+
 bool App::init(const Options& options) {
     settings_file = settingsPath();
-    if (!settings.load(settings_file) && settings.importOld(baseDir()))
-        settings.save(settings_file);
+    if (!settings.load(settings_file)) {
+        if (settings.importOld(baseDir())) settings.save(settings_file);
+        else first_run = true;
+    }
     if (options.fullscreen) settings.fullscreen = true;
     trace_path = options.trace_path;
+    Cartridge::setFirmwareFolders({baseDir(), baseDir() + "firmware/"});
     if (settings.rom_folders.empty()) {
         const std::string base = baseDir();
         settings.rom_folders.push_back(base.empty() ? "." : base);
@@ -133,6 +259,7 @@ bool App::init(const Options& options) {
     }
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+    SDL_SetHint("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return false;
@@ -140,23 +267,29 @@ bool App::init(const Options& options) {
 #ifdef _WIN32
     OleInitialize(nullptr);
 #endif
-    window = SDL_CreateWindow("Super Furamicom", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, settings.window_w, settings.window_h,
-                              SDL_WINDOW_RESIZABLE);
+    scale = pickScale();
+    window = SDL_CreateWindow("Super Furamicom", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, (int)(settings.window_w * scale),
+                              (int)(settings.window_h * scale), SDL_WINDOW_RESIZABLE);
     if (!window) {
         std::fprintf(stderr, "can't open a window: %s\n", SDL_GetError());
         return false;
     }
-    SDL_SetWindowMinimumSize(window, 640, 480);
+    SDL_SetWindowMinimumSize(window, (int)(640 * scale), (int)(480 * scale));
     if (SDL_Surface* icon = SDL_CreateRGBSurfaceWithFormatFrom((void*)kIcon32, 32, 32, 32, 32 * 4, SDL_PIXELFORMAT_ARGB8888)) {
         SDL_SetWindowIcon(window, icon);
         SDL_FreeSurface(icon);
     }
+#ifdef _WIN32
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "direct3d11");
+#endif
     renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | (settings.vsync ? SDL_RENDERER_PRESENTVSYNC : 0));
     if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     if (!renderer) {
         std::fprintf(stderr, "can't create a renderer: %s\n", SDL_GetError());
         return false;
     }
+    shortenSwapQueue();
+    SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);
     SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
     applySettings();
     openPads();
@@ -166,7 +299,12 @@ bool App::init(const Options& options) {
 
 void App::shutdown() {
     if (in_game) stopGame();
-    if (window && !settings.fullscreen) SDL_GetWindowSize(window, &settings.window_w, &settings.window_h);
+    if (window && !settings.fullscreen) {
+        int w = 0, h = 0;
+        SDL_GetWindowSize(window, &w, &h);
+        settings.window_w = (int)(w / scale);
+        settings.window_h = (int)(h / scale);
+    }
     settings.save(settings_file);
     vis.close();
     man.close();
@@ -174,6 +312,7 @@ void App::shutdown() {
     for (auto* p : pads) SDL_GameControllerClose(p);
     pads.clear();
     if (game_tex) SDL_DestroyTexture(game_tex);
+    if (sharp_tex) SDL_DestroyTexture(sharp_tex);
     if (ui_tex) SDL_DestroyTexture(ui_tex);
     if (renderer) SDL_DestroyRenderer(renderer);
     if (window) SDL_DestroyWindow(window);
@@ -183,47 +322,76 @@ void App::shutdown() {
     SDL_Quit();
 }
 
+float App::pickScale() const {
+    if (settings.ui_scale > 0) return settings.ui_scale / 100.0f;
+    float dpi = 96.0f;
+    const int display = window ? SDL_GetWindowDisplayIndex(window) : 0;
+    float ddpi = 0, hdpi = 0, vdpi = 0;
+    if (SDL_GetDisplayDPI(std::max(0, display), &ddpi, &hdpi, &vdpi) == 0 && hdpi > 0) dpi = hdpi;
+    return std::clamp(std::round(dpi / 96.0f * 4.0f) / 4.0f, 1.0f, 3.0f);
+}
+
 void App::applySettings() {
     ctx.theme = &ui::themeAt(ui::findTheme(settings.theme));
+    scale = pickScale();
+    canvas.setScale(scale);
+    vis.setScale(scale);
+    man.setScale(scale);
     SDL_SetWindowFullscreen(window, settings.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
 #if SDL_VERSION_ATLEAST(2, 0, 18)
     SDL_RenderSetVSync(renderer, settings.vsync ? 1 : 0);
 #endif
     g_volume = settings.volume;
-    sys.setRegion((System::RegionChoice)settings.region);
-    sys.bus.setPowerOnRAM((Bus::PowerOnRAM)settings.power_on_ram);
-    sys.ppu.setSpriteLimit(settings.sprite_limit);
-    sys.apu.setEchoEnabled(settings.echo);
+    rewind.setCapacity((std::size_t)settings.rewind_seconds * 30);
+    run_ahead_now = settings.run_ahead;
+    slow_frames = 0;
+    pacer.setFrameDelay(settings.frame_delay);
+    display_changed = true;
     sys.apu.setInterpolation(settings.interpolation);
-    if (sys.cart && sys.cart->superfx()) sys.cart->superfx()->setSpeedPercent(settings.superfx_speed);
+    if (!net.active()) {
+        if (in_game) ahead.settle(sys);
+        sys.setRegion((System::RegionChoice)settings.region);
+        sys.bus.setPowerOnRAM((Bus::PowerOnRAM)settings.power_on_ram);
+        sys.ppu.setSpriteLimit(settings.sprite_limit);
+        sys.apu.setEchoEnabled(settings.echo);
+        if (sys.cart && sys.cart->superfx()) sys.cart->superfx()->setSpeedPercent(settings.superfx_speed);
+    }
     if (settings.audio && !audio_dev) openAudio();
     if (!settings.audio && audio_dev) closeAudio();
+    if (audio_dev && settings.audio_ms != audio_ms_now) {
+        SDL_LockAudioDevice(audio_dev);
+        audio_out.configure(audio_rate, settings.audio_ms * APU::kSampleRate / 1000);
+        SDL_UnlockAudioDevice(audio_dev);
+        audio_ms_now = settings.audio_ms;
+    }
+    choosePorts();
     ensureTextures();
 }
 
 void App::audioCallback(void* user, Uint8* stream, int len) {
     auto* self = static_cast<App*>(user);
-    int16_t* out = reinterpret_cast<int16_t*>(stream);
-    const std::size_t frames = (std::size_t)len / 4;
-    self->sys.apu.takeSamples(out, frames);
-    const int vol = g_volume.load();
-    if (vol != 100)
-        for (std::size_t i = 0; i < frames * 2; ++i) out[i] = (int16_t)(out[i] * vol / 100);
+    self->audio_out.render(self->sys.apu, reinterpret_cast<int16_t*>(stream), (std::size_t)len / 4, g_volume.load());
 }
 
 void App::openAudio() {
     SDL_AudioSpec want{}, got{};
-    want.freq = APU::kSampleRate;
+    want.freq = 48000;
     want.format = AUDIO_S16SYS;
     want.channels = 2;
-    want.samples = 512;
+    want.samples = 256;
+#ifdef SF_DEV_HOOKS
+    if (const char* n = std::getenv("SF_AUDIO_SAMPLES")) want.samples = (Uint16)std::atoi(n);
+#endif
     want.callback = &App::audioCallback;
     want.userdata = this;
-    audio_dev = SDL_OpenAudioDevice(nullptr, 0, &want, &got, 0);
+    audio_dev = SDL_OpenAudioDevice(nullptr, 0, &want, &got, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
     if (!audio_dev) {
         notify(std::string("No sound: ") + SDL_GetError());
         return;
     }
+    audio_rate = got.freq;
+    audio_out.configure(audio_rate, settings.audio_ms * APU::kSampleRate / 1000);
+    audio_ms_now = settings.audio_ms;
     SDL_PauseAudioDevice(audio_dev, 0);
 }
 
@@ -240,24 +408,88 @@ void App::openPads() {
 }
 
 void App::ensureTextures() {
-    if (!game_tex || game_tex_smooth != settings.smooth) {
-        if (game_tex) SDL_DestroyTexture(game_tex);
-        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, settings.smooth ? "1" : "0");
+    if (!game_tex) {
         game_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, PPU::kWidth, PPU::kHeight);
-        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
-        game_tex_smooth = settings.smooth;
         new_frame = true;
     }
+    SDL_SetTextureScaleMode(game_tex, settings.filter == 2 ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+    sharp_dirty = true;
 }
 
-// ---------------------------------------------------------------- library / games
+// Sharp scaling: blow the picture up by whole numbers with plain pixels, then
+// let the last, fractional step blend. Every pixel comes out the same size
+// and scrolling doesn't shimmer, without the blur of smooth scaling.
+void App::drawPicture(const SDL_Rect& src, const SDL_Rect& dst) {
+    const int fx = dst.w / src.w, fy = dst.h / src.h;
+    const bool whole = dst.w % src.w == 0 && dst.h % src.h == 0;
+    if (settings.filter != 0 || whole || fx < 1 || fy < 1) {
+        SDL_RenderCopy(renderer, game_tex, &src, &dst);
+        return;
+    }
+    const int w = src.w * fx, h = src.h * fy;
+    if (!sharp_tex || sharp_w != w || sharp_h != h) {
+        if (sharp_tex) SDL_DestroyTexture(sharp_tex);
+        sharp_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, w, h);
+        if (!sharp_tex) {
+            SDL_RenderCopy(renderer, game_tex, &src, &dst);
+            return;
+        }
+        SDL_SetTextureScaleMode(sharp_tex, SDL_ScaleModeLinear);
+        sharp_w = w;
+        sharp_h = h;
+        sharp_dirty = true;
+    }
+    if (sharp_dirty) {
+        SDL_SetRenderTarget(renderer, sharp_tex);
+        SDL_RenderCopy(renderer, game_tex, &src, nullptr);
+        SDL_SetRenderTarget(renderer, nullptr);
+        sharp_dirty = false;
+    }
+    SDL_RenderCopy(renderer, sharp_tex, nullptr, &dst);
+}
 
 void App::refreshLibrary() {
-    std::string keep = (selected >= 0 && selected < (int)games.size()) ? games[selected].path : std::string();
+    const GameEntry* current = selectedGame();
+    const std::string keep = current ? current->path : std::string();
+    library_stamp = libraryStamp(settings.rom_folders);
     games = scanLibrary(settings.rom_folders);
+    updateShown();
     selected = 0;
-    for (int i = 0; i < (int)games.size(); ++i)
-        if (games[i].path == keep) selected = i;
+    for (int i = 0; i < (int)shown.size(); ++i)
+        if (games[shown[i]].path == keep) selected = i;
+}
+
+void App::addRomFolder(const std::string& path) {
+    std::error_code ec;
+    for (const auto& f : settings.rom_folders)
+        if (f == path || fs::equivalent(f, path, ec)) {
+            refreshLibrary();
+            return;
+        }
+    settings.rom_folders.push_back(path);
+    settings.save(settings_file);
+    const std::size_t before = games.size();
+    refreshLibrary();
+    const std::size_t added = games.size() - std::min(before, games.size());
+    notify(added == 1 ? "1 game added" : std::to_string(added) + " games added");
+}
+
+void App::updateShown() {
+    shown.clear();
+    std::string needle = filter;
+    std::transform(needle.begin(), needle.end(), needle.begin(), ::tolower);
+    for (int i = 0; i < (int)games.size(); ++i) {
+        std::string hay = games[i].title + " " + games[i].file;
+        std::transform(hay.begin(), hay.end(), hay.begin(), ::tolower);
+        if (needle.empty() || hay.find(needle) != std::string::npos) shown.push_back(i);
+    }
+    selected = std::clamp(selected, 0, std::max(0, (int)shown.size() - 1));
+}
+
+const GameEntry* App::selectedGame() const {
+    if (selected < 0 || selected >= (int)shown.size()) return nullptr;
+    const int i = shown[selected];
+    return i >= 0 && i < (int)games.size() ? &games[i] : nullptr;
 }
 
 bool App::startGame(const std::string& path) {
@@ -273,16 +505,29 @@ bool App::startGame(const std::string& path) {
     settings.addRecent(path);
     applySettings();
     sys.apu.clearAudio();
-    frame_debt = 0;
+    rewind.clear();
+    ahead.forget();
+    rewind.setCapacity((std::size_t)settings.rewind_seconds * 30);
+    pacer.setGameRate(sys.frameRate());
+    auto_port[0] = automaticDevice(0, *sys.cart);
+    auto_port[1] = automaticDevice(1, *sys.cart);
+    // Yoshi's Safari asks for the Super Scope's turbo switch to be on
+    scope_turbo = sys.cart->info().title.find("YOSHI'S SAFARI") != std::string::npos;
+    choosePorts();
+    crash_reported = false;
+    crash_check = lost_count = 0;
     last_save_check = SDL_GetTicks();
     const std::string title = sys.cart->info().title.empty() ? fs::path(path).stem().string() : sys.cart->info().title;
     SDL_SetWindowTitle(window, ("Super Furamicom - " + title).c_str());
-    if (!sys.cart->info().checksum_ok) notify("Note: the ROM checksum doesn't match its header");
+    if (!sys.cart->notice().empty()) showMessage("Missing part", sys.cart->notice());
+    else if (!sys.cart->info().checksum_ok) notify("Note: the ROM checksum doesn't match its header");
     return true;
 }
 
 void App::stopGame() {
     if (!in_game) return;
+    captureMouse(false);
+    net.stop();
     sys.flushSave();
     in_game = false;
     sys.apu.clearAudio();
@@ -298,6 +543,76 @@ void App::showMessage(const std::string& title, const std::string& text) {
 void App::notify(const std::string& text) {
     toast = text;
     toast_until = SDL_GetTicks() + 2500;
+}
+
+void App::saveSlot() {
+    if (!in_game) return;
+    // while running ahead, the console shows a frame that hasn't really happened yet
+    const std::vector<uint8_t> data = ahead.active() ? ahead.realState() : sys.saveState();
+    const std::string path = sys.statePath(settings.state_slot);
+    SDL_RWops* f = SDL_RWFromFile(path.c_str(), "wb");
+    const bool ok = f && SDL_RWwrite(f, data.data(), 1, data.size()) == data.size();
+    if (f) SDL_RWclose(f);
+    notify(ok ? "Saved state " + std::to_string(settings.state_slot) : "Couldn't write " + path);
+}
+
+void App::loadSlot() {
+    if (!in_game) return;
+    const std::string path = sys.statePath(settings.state_slot);
+    if (!fs::exists(path)) {
+        notify("State " + std::to_string(settings.state_slot) + " is empty");
+        return;
+    }
+    if (loadStateFile(path)) notify("Loaded state " + std::to_string(settings.state_slot));
+}
+
+bool App::loadStateFile(const std::string& path) {
+    if (!in_game) return false;
+    std::vector<uint8_t> data;
+    if (SDL_RWops* f = SDL_RWFromFile(path.c_str(), "rb")) {
+        const Sint64 size = SDL_RWsize(f);
+        if (size > 0) {
+            data.resize((std::size_t)size);
+            if (SDL_RWread(f, data.data(), 1, data.size()) != data.size()) data.clear();
+        }
+        SDL_RWclose(f);
+    }
+    std::string error;
+    if (data.empty()) error = "Couldn't read " + fs::path(path).filename().string();
+    if (error.empty() && sys.loadState(data, error)) {
+        ahead.forget();
+        sys.apu.clearAudio();
+        notify("Loaded " + fs::path(path).filename().string());
+        return true;
+    }
+    notify(error);
+    return false;
+}
+
+// When a game crashes into empty memory, keep a state from a little before it
+// so the problem can be looked at (and the player can rewind past it).
+void App::checkForCrash() {
+    if (crash_reported || !in_game || ++crash_check < 30) return;
+    crash_check = 0;
+    lost_count = sys.cpuLost() ? lost_count + 1 : 0;
+    if (lost_count < 2) return;
+    crash_reported = true;
+    std::vector<uint8_t> before;
+    std::string saved;
+    if (rewind.peek(300, before)) {
+        const std::string path = sys.basePath() + "-before-crash.st";
+        if (SDL_RWops* f = SDL_RWFromFile(path.c_str(), "wb")) {
+            if (SDL_RWwrite(f, before.data(), 1, before.size()) == before.size()) saved = fs::path(path).filename().string();
+            SDL_RWclose(f);
+        }
+    }
+    char where[32];
+    std::snprintf(where, sizeof where, "$%06X", (unsigned)sys.cpu.getProgramCounter());
+    std::string text = std::string("The game's CPU ran off into empty memory at ") + where + ". That's most likely an emulation bug.";
+    if (!saved.empty())
+        text += " A save state from about 10 seconds earlier was written to " + saved +
+                ". Hold the rewind key to go back, or drop that file on this window to load it.";
+    showMessage("The game crashed", text);
 }
 
 void App::takeScreenshot() {
@@ -327,13 +642,136 @@ void App::takeScreenshot() {
     SDL_FreeSurface(s);
 }
 
-// ---------------------------------------------------------------- input
+namespace {
 
-uint16_t App::padState(int port) {
+bool romHas(const std::vector<uint8_t>& rom, const char* text) {
+    const std::size_t n = std::strlen(text);
+    return std::search(rom.begin(), rom.end(), text, text + n) != rom.end();
+}
+
+// What a game needs plugged in when the port is left on Automatic. Only games
+// that can't be played with a pad get anything else: many mouse games turn
+// the pad off once they see a mouse.
+Device automaticDevice(int port, const Cartridge& cart) {
+    std::string title = cart.info().title;
+    for (char& ch : title) ch = (char)std::toupper((unsigned char)ch);
+    const auto named = [&](const char* t) { return title.find(t) != std::string::npos; };
+    if (port == 0) {
+        if ((named("MARIO") && named("PAINT")) || named("MARIO&WARIO") || named("MARIO AND WARIO")) return Device::Mouse;
+        return Device::Pad;
+    }
+    if (named("BATTLE CLASH") || named("SPACE BAZOOKA") || named("SUPER SCOPE") || named("SUPERSCOPE") || named("YOSHI'S SAFARI") ||
+        named("X ZONE") || named("X-ZONE") || named("BAZOOKA BLITZKRIEG") || named("METAL COMBAT") ||
+        romHas(cart.romData(), "START OF SCOPE BIOS"))
+        return Device::SuperScope;
+    if (romHas(cart.romData(), "START OF MULTI5 BIOS")) return Device::Multitap;
+    return Device::Pad;
+}
+
+} // namespace
+
+void App::choosePorts() {
+    if (!in_game || !sys.cart) return;
+    static const Device kPort1[] = {Device::Pad, Device::Pad, Device::Mouse};
+    static const Device kPort2[] = {Device::Pad, Device::Pad, Device::Mouse, Device::SuperScope, Device::Multitap};
+    for (int i = 0; i < 2; ++i) {
+        const int choice = i == 0 ? settings.port1 : settings.port2;
+        Device d = choice == 0 ? auto_port[i] : (i == 0 ? kPort1[choice] : kPort2[choice]);
+        if (net.active()) d = Device::Pad;           // netplay sends pads only
+        if (sys.bus.port(i).device() != d) {
+            ahead.settle(sys);
+            sys.bus.port(i).setDevice(d);
+        }
+        port_device[i] = d;
+    }
+    if (port_device[0] != Device::Mouse && port_device[1] != Device::Mouse) captureMouse(false);
+}
+
+bool App::overPicture(int x, int y) const {
+    return x >= picture.x && y >= picture.y && x < picture.x + picture.w && y < picture.y + picture.h;
+}
+
+void App::captureMouse(bool on) {
+    if (on == mouse_captured) return;
+    mouse_captured = on;
+    mouse_dx = mouse_dy = 0.0f;
+    SDL_SetRelativeMouseMode(on ? SDL_TRUE : SDL_FALSE);
+    if (on) notify("Esc frees the mouse");
+}
+
+// The Super Scope aims where the pointer is, so it gets a crosshair there.
+void App::updateCursor() {
+    int x = 0, y = 0;
+    SDL_GetMouseState(&x, &y);
+    const bool want = in_game && dialog == Dialog::None && port_device[1] == Device::SuperScope && overPicture(x, y);
+    if (want == crosshair_shown) return;
+    crosshair_shown = want;
+    if (want && !crosshair) crosshair = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR);
+    SDL_SetCursor(want && crosshair ? crosshair : SDL_GetDefaultCursor());
+}
+
+Inputs App::gatherInput() {
+    Inputs in{};
+    int mx = 0, my = 0;
+    const uint32_t mb = SDL_GetMouseState(&mx, &my);
+    const bool playing = dialog == Dialog::None && focused;
+    for (int i = 0; i < 2; ++i) {
+        PortInput& p = in[i];
+        switch (port_device[i]) {
+        case Device::Multitap:
+            // port 2's adaptor holds players 2-5; in port 1 it would hold 1-4
+            for (int k = 0; k < 4; ++k) p.pads[k] = padState(i == 1 ? k + 1 : k);
+            break;
+        case Device::Mouse: {
+            if (!mouse_captured || !playing) break;
+            // one count per picture pixel at the slowest setting
+            const float zoom = picture.w > 0 ? picture.w / 256.0f : 1.0f;
+            const int dx = (int)(mouse_dx / zoom), dy = (int)(mouse_dy / zoom);
+            mouse_dx -= dx * zoom;
+            mouse_dy -= dy * zoom;
+            p.dx = (int16_t)std::clamp(dx, -1000, 1000);
+            p.dy = (int16_t)std::clamp(dy, -1000, 1000);
+            if (mb & SDL_BUTTON_LMASK) p.buttons |= PortInput::MouseLeft;
+            if (mb & SDL_BUTTON_RMASK) p.buttons |= PortInput::MouseRight;
+            break;
+        }
+        case Device::SuperScope: {
+            const uint16_t pad = padState(0);
+            const bool select = pad & PadSelect;
+            if (select && !select_was) {
+                scope_turbo = !scope_turbo;
+                notify(scope_turbo ? "Super Scope: turbo" : "Super Scope: normal");
+            }
+            select_was = select;
+            if (scope_turbo) p.buttons |= PortInput::ScopeTurbo;
+            if (!playing) break;
+            if (overPicture(mx, my) && picture.w > 0 && picture.h > 0) {
+                p.x = (int16_t)((mx - picture.x) * 256 / picture.w);
+                p.y = (int16_t)((my - picture.y) * sys.ppu.visibleLines() / picture.h);
+            }
+            if (mb & SDL_BUTTON_LMASK) p.buttons |= PortInput::ScopeFire;
+            if (mb & SDL_BUTTON_RMASK) p.buttons |= PortInput::ScopeCursor;
+            if ((mb & SDL_BUTTON_MMASK) || (pad & PadStart)) p.buttons |= PortInput::ScopePause;
+            break;
+        }
+        case Device::None:
+            break;
+        default:
+            p.pads[0] = padState(i);
+            break;
+        }
+    }
+    if (!mouse_captured) mouse_dx = mouse_dy = 0.0f;
+    return in;
+}
+
+// player 1 is the keyboard plus the first game controller, the others one
+// controller each
+uint16_t App::padState(int player) {
     uint16_t pad = 0;
-    if (port == 0) pad = padFromKeyboard(SDL_GetKeyboardState(nullptr), settings);
-    if (settings.gamepads && port < (int)pads.size()) {
-        SDL_GameController* c = pads[port];
+    if (player == 0) pad = padFromKeyboard(SDL_GetKeyboardState(nullptr), settings);
+    if (settings.gamepads && player < (int)pads.size()) {
+        SDL_GameController* c = pads[player];
         struct Map { SDL_GameControllerButton b; uint16_t m; };
         // face buttons follow position, not label: south = B, east = A, west = Y, north = X
         static const Map map[] = {
@@ -362,10 +800,10 @@ uint16_t App::padState(int port) {
     return pad;
 }
 
-void App::pumpEvents() {
-    const int scale = std::max(1, settings.ui_scale);
+void App::pumpEvents(bool wait) {
     SDL_Event e;
-    while (SDL_PollEvent(&e)) {
+    bool have = wait ? SDL_WaitEventTimeout(&e, 20) == 1 : SDL_PollEvent(&e) == 1;
+    for (; have; have = SDL_PollEvent(&e) == 1) {
         // events for the tool windows
         uint32_t wid = 0;
         switch (e.type) {
@@ -392,18 +830,42 @@ void App::pumpEvents() {
         case SDL_QUIT:
             running = false;
             break;
+        case SDL_RENDER_TARGETS_RESET:
+        case SDL_RENDER_DEVICE_RESET:
+            sharp_dirty = true;
+            new_frame = true;
+            break;
         case SDL_WINDOWEVENT:
-            if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) focused = true;
-            if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) focused = false;
+            if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                focused = true;
+                // pick up ROMs copied into the folders while the window was away
+                if (!in_game && libraryStamp(settings.rom_folders) != library_stamp) refreshLibrary();
+            }
+            if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                focused = false;
+                captureMouse(false);
+            }
             if (e.window.event == SDL_WINDOWEVENT_CLOSE) running = false;
+            if (e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED && settings.ui_scale == 0) applySettings();
+            if (e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED || e.window.event == SDL_WINDOWEVENT_RESTORED ||
+                e.window.event == SDL_WINDOWEVENT_SHOWN || e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
+                display_changed = true;
             break;
         case SDL_DROPFILE: {
             const std::string path = e.drop.file;
             SDL_free(e.drop.file);
+            const std::string ext = fs::path(path).extension().string();
             if (fs::is_directory(path)) {
-                settings.rom_folders.push_back(path);
-                refreshLibrary();
-                notify("Added folder " + path);
+                if (dialog == Dialog::Setup && setup_page == 1) {
+                    setup_have = path;
+                    setup_choice = 0;
+                    setup_focus = 0;
+                } else {
+                    addRomFolder(path);
+                }
+            } else if (in_game && ext.size() == 4 && (ext.compare(0, 3, ".st") == 0 || ext.compare(0, 3, ".ST") == 0) &&
+                       std::isdigit((unsigned char)ext[3])) {
+                loadStateFile(path);
             } else {
                 startGame(path);
             }
@@ -414,6 +876,27 @@ void App::pumpEvents() {
             for (auto* p : pads) SDL_GameControllerClose(p);
             pads.clear();
             openPads();
+            break;
+        case SDL_MOUSEMOTION:
+            if (mouse_captured) {
+                mouse_dx += (float)e.motion.xrel;
+                mouse_dy += (float)e.motion.yrel;
+            } else {
+                ctx.in.feed(e, scale);
+            }
+            break;
+        case SDL_MOUSEBUTTONDOWN:
+            if (mouse_captured) break;
+            // a click on the picture hands the mouse to the game's SNES mouse
+            if (in_game && dialog == Dialog::None && !ctx.popupOpen() && e.button.button == SDL_BUTTON_LEFT &&
+                (port_device[0] == Device::Mouse || port_device[1] == Device::Mouse) && overPicture(e.button.x, e.button.y)) {
+                captureMouse(true);
+                break;
+            }
+            ctx.in.feed(e, scale);
+            break;
+        case SDL_MOUSEBUTTONUP:
+            if (!mouse_captured) ctx.in.feed(e, scale);
             break;
         case SDL_KEYDOWN:
             handleKey(e.key);
@@ -460,69 +943,105 @@ void App::handleKey(const SDL_KeyboardEvent& k) {
         return;
     }
     if (!in_game) return;
+    if (sc == SDL_SCANCODE_ESCAPE && mouse_captured) {
+        captureMouse(false);
+        return;
+    }
     if (sc == SDL_SCANCODE_ESCAPE && dialog == Dialog::None && !ctx.popupOpen()) {
         dialog = Dialog::Pause;
         return;
     }
     if (dialog != Dialog::None) return;
+    if (net.active() && (sc == settings.hotkeys[HotPause] || sc == settings.hotkeys[HotReset])) return;
     if (sc == settings.hotkeys[HotPause]) {
         user_paused = !user_paused;
         notify(user_paused ? "Paused" : "Running");
     } else if (sc == settings.hotkeys[HotReset]) {
+        ahead.settle(sys);
         sys.softReset();
         notify("Reset");
     } else if (sc == settings.hotkeys[HotScreenshot]) {
         takeScreenshot();
+    } else if (sc == settings.hotkeys[HotSaveState]) {
+        saveSlot();
+    } else if (sc == settings.hotkeys[HotLoadState]) {
+        if (!net.active()) loadSlot();
+    } else if (sc == settings.hotkeys[HotNextSlot]) {
+        settings.state_slot = settings.state_slot % 9 + 1;
+        notify("State slot " + std::to_string(settings.state_slot));
     }
 }
 
-// ---------------------------------------------------------------- emulation pacing
+void App::runFrame(const Inputs& in) {
+    const int frames_ahead = (trace_path.empty() && !net.active()) ? run_ahead_now : 0;
+    ahead.frame(sys, frames_ahead, in);
+    if (settings.rewind && !net.active() && ++rewind_tick >= 2) {
+        rewind_tick = 0;
+        if (ahead.active()) {
+            rewind.push(ahead.realState());
+        } else {
+            sys.saveState(rewind_state);
+            rewind.push(rewind_state);
+        }
+    }
+    ++fps_frames;
+    new_frame = true;
+    checkForCrash();
+}
 
-void App::emulate() {
-    const bool can_run = in_game && !user_paused && dialog == Dialog::None && !ctx.popupOpen() &&
-                         (focused || !settings.pause_unfocused || vis.isOpen() || man.isOpen());
-    const uint64_t now = SDL_GetPerformanceCounter();
-    const double elapsed = (double)(now - perf_last) / (double)SDL_GetPerformanceFrequency();
-    perf_last = now;
-    if (!can_run) {
-        frame_debt = 0;
-        SDL_Delay(5);
-        return;
+void App::emulate(int frames) {
+    choosePorts();
+    const uint8_t* keys = SDL_GetKeyboardState(nullptr);
+    const auto held = [&](Hotkey h) { return settings.hotkeys[h] != SDL_SCANCODE_UNKNOWN && keys[settings.hotkeys[h]]; };
+    const bool fast = held(HotFastForward) && !net.active();
+    rewinding = settings.rewind && held(HotRewind) && !net.active();
+    // sound stops during fast forward and rewind; don't count that as running dry
+    if ((fast || rewinding) != sound_held) {
+        sound_held = fast || rewinding;
+        audio_out.restart();
     }
 
-    const auto runOne = [&] {
-        sys.bus.setPads(padState(0), padState(1));
-        sys.runFrame();
-        ++fps_frames;
+    if (frames > 0 && (rewinding || fast || net.active())) ahead.settle(sys);
+    if (frames > 0 && rewinding) {
+        for (int i = 0; i < frames; ++i) {
+            std::string error;
+            if (!rewind.pop(rewind_state) || !sys.loadState(rewind_state, error)) break;
+            sys.bus.setPads(0, 0);
+            sys.runFrame();
+            sys.loadState(rewind_state, error);
+            new_frame = true;
+        }
+        sys.apu.clearAudio();
+    } else if (frames > 0 && fast) {
+        const int n = settings.fast_forward * frames;
+        for (int i = 0; i < n; ++i) {
+            sys.ppu.setRendering(i == n - 1);
+            const Inputs in = gatherInput();
+            sys.bus.setInput(0, in[0]);
+            sys.bus.setInput(1, in[1]);
+            sys.runFrame();
+            ++fps_frames;
+        }
+        sys.ppu.setRendering(true);
         new_frame = true;
-    };
-
-    const uint8_t* keys = SDL_GetKeyboardState(nullptr);
-    const bool fast = settings.hotkeys[HotFastForward] != SDL_SCANCODE_UNKNOWN && keys[settings.hotkeys[HotFastForward]];
-    if (fast) {
-        for (int i = 0; i < settings.fast_forward; ++i) runOne();
         sys.apu.clearAudio();
-        frame_debt = 0;
-    } else if (audio_dev) {
-        // keep the sound buffer at the chosen latency; that sets the pace
-        const std::size_t target = (std::size_t)settings.latency_ms * APU::kSampleRate / 1000;
-        int ran = 0;
-        while (sys.apu.bufferedFrames() < target && ran < 3) {
-            runOne();
-            ++ran;
-        }
-        if (!ran && !settings.vsync) SDL_Delay(1);
     } else {
-        frame_debt += elapsed * sys.frameRate();
-        if (frame_debt > 3) frame_debt = 3;
-        int ran = 0;
-        while (frame_debt >= 1.0 && ran < 3) {
-            runOne();
-            frame_debt -= 1.0;
-            ++ran;
+        for (int i = 0; i < frames; ++i) {
+            if (net.active()) {
+                uint16_t p1 = 0, p2 = 0;
+                if (!net.pump(sys, padState(0), p1, p2)) {
+                    if (net.phase() == Netplay::Phase::Failed) {
+                        showMessage("Netplay stopped", net.status());
+                        net.stop();
+                    }
+                    break;
+                }
+                runFrame(padsOnly(p1, p2));
+                net.frameDone(sys);
+            } else {
+                runFrame(gatherInput());
+            }
         }
-        sys.apu.clearAudio();
-        if (!ran) SDL_Delay(1);
     }
 
     const uint32_t ticks = SDL_GetTicks();
@@ -532,8 +1051,6 @@ void App::emulate() {
         fps_since = ticks;
     }
 }
-
-// ---------------------------------------------------------------- drawing
 
 Rect App::gameRect(int out_w, int out_h, int menu_h) const {
     const int lines = sys.ppu.visibleLines();
@@ -560,48 +1077,78 @@ Rect App::gameRect(int out_w, int out_h, int menu_h) const {
     return {(out_w - w) / 2, menu_h + (area_h - h) / 2, w, h};
 }
 
-void App::render() {
+void App::draw() {
     int out_w = 0, out_h = 0;
     SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
-    const int scale = std::max(1, settings.ui_scale);
-    const int cw = std::max(320, out_w / scale), ch = std::max(240, out_h / scale);
-    if (cw != canvas.width() || ch != canvas.height()) canvas.resize(cw, ch);
+    const int cw = std::max(1, out_w), ch = std::max(1, out_h);
+    if (cw != canvas.pixelWidth() || ch != canvas.pixelHeight()) {
+        canvas.resize(cw, ch);
+        ui_rows_top = 0;
+        ui_rows_bottom = ch;
+    }
 
+    // while playing, the interface is mostly empty: only rows that were drawn
+    // on are cleared, uploaded and blended over the picture
     ctx.block_outside_dialog = dialog != Dialog::None;
     ctx.beginFrame();
     if (in_game) {
-        canvas.clear(0x00000000u);
+        canvas.clearRows(ui_rows_top, ui_rows_bottom);
+        canvas.resetDirty();
         drawGameOverlay();
     } else {
+        canvas.resetDirty();
         drawLibrary();
     }
     drawDialog();
     ctx.endFrame();
     ctx.in.beginFrame();
 
+    int top = in_game ? canvas.dirtyTop() : 0, bottom = in_game ? canvas.dirtyBottom() : ch;
     if (!ui_tex || ui_tex_w != cw || ui_tex_h != ch) {
         if (ui_tex) SDL_DestroyTexture(ui_tex);
         ui_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, cw, ch);
         SDL_SetTextureBlendMode(ui_tex, SDL_BLENDMODE_BLEND);
         ui_tex_w = cw;
         ui_tex_h = ch;
+        ui_rows_top = 0;
+        ui_rows_bottom = ch;
     }
-    SDL_UpdateTexture(ui_tex, nullptr, canvas.data(), cw * 4);
+    // upload what changed: the rows drawn now plus the rows cleared since last time
+    const int up_top = std::min(top, ui_rows_top), up_bottom = std::max(bottom, ui_rows_bottom);
+    if (up_bottom > up_top) {
+        const SDL_Rect rows{0, up_top, cw, up_bottom - up_top};
+        SDL_UpdateTexture(ui_tex, &rows, canvas.data() + (std::size_t)up_top * cw, cw * 4);
+    }
+    ui_rows_top = top;
+    ui_rows_bottom = bottom;
 
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
     if (in_game) {
         if (new_frame) {
-            SDL_UpdateTexture(game_tex, nullptr, sys.ppu.frame(), PPU::kWidth * 4);
+            if (settings.video_out > 0) {
+                const int lines = sys.ppu.visibleLines();
+                encoder.encode(sys.ppu.rawFrame(), lines, sys.ppu.interlace(), (analog::Output)settings.video_out, signal);
+                tv_picture.assign((std::size_t)PPU::kWidth * PPU::kHeight, 0xFF000000u);
+                decoder.decode(signal, lines, tv_picture.data(), PPU::kWidth);
+                SDL_UpdateTexture(game_tex, nullptr, tv_picture.data(), PPU::kWidth * 4);
+            } else {
+                SDL_UpdateTexture(game_tex, nullptr, sys.ppu.frame(), PPU::kWidth * 4);
+            }
             new_frame = false;
+            sharp_dirty = true;
         }
         const bool menu = settings.menu_in_game && !settings.fullscreen;
-        const Rect g = gameRect(out_w, out_h, menu ? 20 * scale : 0);
+        const Rect g = gameRect(out_w, out_h, menu ? (int)std::lround(kMenuHeight * scale) : 0);
         const SDL_Rect src{0, 0, PPU::kWidth, sys.ppu.visibleLines()};
         const SDL_Rect dst{g.x, g.y, g.w, g.h};
-        SDL_RenderCopy(renderer, game_tex, &src, &dst);
+        picture = dst;
+        drawPicture(src, dst);
     }
-    SDL_RenderCopy(renderer, ui_tex, nullptr, nullptr);
+    if (bottom > top) {
+        const SDL_Rect rows{0, top, cw, bottom - top};
+        SDL_RenderCopy(renderer, ui_tex, &rows, &rows);
+    }
 #ifdef SF_DEV_HOOKS
     if (!dev_snapshot.empty()) {
         SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, out_w, out_h, 32, SDL_PIXELFORMAT_ARGB8888);
@@ -612,10 +1159,16 @@ void App::render() {
         man.dumpCanvas((dev_snapshot + ".man.bmp").c_str());
         dev_snapshot.clear();
         running = false;
-        std::fprintf(stderr, "snapshot: %llu frames emulated, %u ms\n", (unsigned long long)sys.bus.frameCount(), SDL_GetTicks());
+        std::fprintf(stderr, "snapshot: %llu frames emulated, %u ms, %.1f fps, %s, delay %.1f ms, work %.2f ms, ahead %d, audio rate %.4f, underruns %d\n",
+                     (unsigned long long)sys.bus.frameCount(), SDL_GetTicks(), fps, pacer.videoSync() ? "video sync" : "timer",
+                     pacer.frameDelay() * 1000, pacer.workPeak() * 1000, run_ahead_now, audio_out.rate(), audio_out.underruns());
     }
 #endif
+}
+
+void App::present() {
     SDL_RenderPresent(renderer);
+    if (gl_finish) gl_finish();
 }
 
 std::vector<ui::Menu> App::menus() const {
@@ -632,45 +1185,44 @@ std::vector<ui::Menu> App::menus() const {
     file.items.push_back({"Exit", "", MExit});
     m.push_back(file);
 
-    ui::Menu emu{"Emulation", {}};
-    emu.items.push_back({"Play Selected Game", "Enter", MPlay, false, !in_game && !games.empty()});
-    emu.items.push_back({"Pause", SDL_GetScancodeName(settings.hotkeys[HotPause]), MPause, user_paused, in_game});
-    emu.items.push_back({"Reset", SDL_GetScancodeName(settings.hotkeys[HotReset]), MReset, false, in_game});
-    emu.items.push_back({"Power Cycle", "", MPower, false, in_game});
-    emu.items.push_back({"", "", 0});
-    emu.items.push_back({"Region: Automatic", "", MRegionAuto, settings.region == 0});
-    emu.items.push_back({"Region: NTSC (60 Hz)", "", MRegionNTSC, settings.region == 1});
-    emu.items.push_back({"Region: PAL (50 Hz)", "", MRegionPAL, settings.region == 2});
-    emu.items.push_back({"", "", 0});
-    emu.items.push_back({"Sprite Limit", "", MSpriteLimit, settings.sprite_limit});
-    emu.items.push_back({"SuperFX Speed 100%", "", MFx100, settings.superfx_speed == 100});
-    emu.items.push_back({"SuperFX Speed 200%", "", MFx200, settings.superfx_speed == 200});
-    emu.items.push_back({"SuperFX Speed 300%", "", MFx300, settings.superfx_speed == 300});
-    emu.items.push_back({"SuperFX Speed 400%", "", MFx400, settings.superfx_speed == 400});
-    m.push_back(emu);
+    ui::Menu game{"Game", {}};
+    const bool solo = in_game && !net.active();
+    if (!in_game) game.items.push_back({"Play", "Enter", MPlay, false, !games.empty()});
+    game.items.push_back({"Pause", SDL_GetScancodeName(settings.hotkeys[HotPause]), MPause, user_paused, solo});
+    game.items.push_back({"Reset", SDL_GetScancodeName(settings.hotkeys[HotReset]), MReset, false, solo});
+    game.items.push_back({"Power Cycle", "", MPower, false, solo});
+    game.items.push_back({"", "", 0});
+    game.items.push_back({"Save State", SDL_GetScancodeName(settings.hotkeys[HotSaveState]), MSaveState, false, in_game});
+    game.items.push_back({"Load State", SDL_GetScancodeName(settings.hotkeys[HotLoadState]), MLoadState, false, solo});
+    game.items.push_back({"State Slot " + std::to_string(settings.state_slot), SDL_GetScancodeName(settings.hotkeys[HotNextSlot]), MNextSlot});
+    game.items.push_back({"", "", 0});
+    game.items.push_back({"Rewind", SDL_GetScancodeName(settings.hotkeys[HotRewind]), MRewind, settings.rewind});
+    m.push_back(game);
 
     ui::Menu view{"View", {}};
-    view.items.push_back({"Pixel Aspect 8:7", "", MAspect87, settings.aspect == 0});
-    view.items.push_back({"Stretch to 4:3", "", MAspect43, settings.aspect == 1});
+    view.items.push_back({"TV (8:7)", "", MAspect87, settings.aspect == 0});
+    view.items.push_back({"4:3", "", MAspect43, settings.aspect == 1});
     view.items.push_back({"Square Pixels", "", MAspectSquare, settings.aspect == 2});
+    view.items.push_back({"", "", 0});
+    view.items.push_back({"Sharp", "", MFilter + 0, settings.filter == 0});
+    view.items.push_back({"Pixelated", "", MFilter + 1, settings.filter == 1});
+    view.items.push_back({"Smooth", "", MFilter + 2, settings.filter == 2});
     view.items.push_back({"Integer Scaling", "", MIntegerScale, settings.integer_scale});
-    view.items.push_back({"Smooth Scaling", "", MSmooth, settings.smooth});
     view.items.push_back({"", "", 0});
     view.items.push_back({"Fullscreen", SDL_GetScancodeName(settings.hotkeys[HotFullscreen]), MFullscreen, settings.fullscreen});
     view.items.push_back({"Show Frame Rate", "", MShowFps, settings.show_fps});
-    view.items.push_back({"Menu Bar While Playing", "", MMenuInGame, settings.menu_in_game});
-    view.items.push_back({"", "", 0});
-    const int current_theme = ui::findTheme(settings.theme);
-    for (int i = 0; i < ui::themeCount(); ++i)
-        view.items.push_back({std::string("Theme: ") + ui::themeAt(i).name, "", MTheme + i, i == current_theme});
     m.push_back(view);
 
     ui::Menu tools{"Tools", {}};
     tools.items.push_back({"Settings...", "", MSettings});
+    tools.items.push_back({"Setup...", "", MSetup, false, !in_game});
+    tools.items.push_back({"", "", 0});
+    tools.items.push_back({"Save Screenshot", SDL_GetScancodeName(settings.hotkeys[HotScreenshot]), MScreenshot, false, in_game});
+    tools.items.push_back({"Netplay...", "", MNetplay, net.active()});
+    if (net.active()) tools.items.push_back({"Stop Netplay", "", MNetStop});
     tools.items.push_back({"", "", 0});
     tools.items.push_back({"Visualizer", SDL_GetScancodeName(settings.hotkeys[HotVisualizer]), MVisualizer, vis.isOpen()});
     tools.items.push_back({"Manipulator", SDL_GetScancodeName(settings.hotkeys[HotManipulator]), MManipulator, man.isOpen()});
-    tools.items.push_back({"Save Screenshot", SDL_GetScancodeName(settings.hotkeys[HotScreenshot]), MScreenshot, false, in_game});
     m.push_back(tools);
 
     ui::Menu help{"Help", {}};
@@ -686,10 +1238,9 @@ void App::onMenu(int id) {
         if (i < settings.recent.size()) startGame(settings.recent[i]);
         return;
     }
-    if (id >= MTheme && id < MTheme + 100) {
-        settings.theme = ui::themeAt(id - MTheme).name;
+    if (id >= MFilter && id < MFilter + 3) {
+        settings.filter = id - MFilter;
         applySettings();
-        settings.save(settings_file);
         return;
     }
     switch (id) {
@@ -701,46 +1252,38 @@ void App::onMenu(int id) {
     }
     case MAddFolder: {
         std::string path;
-        if (nativePickFolder(path)) {
-            settings.rom_folders.push_back(path);
-            refreshLibrary();
-            settings.save(settings_file);
-        } else {
-            askForPath(1);
-        }
+        if (nativePickFolder(path)) addRomFolder(path);
+        else askForPath(1);
         break;
     }
     case MRefresh: refreshLibrary(); break;
     case MCloseGame: stopGame(); break;
     case MExit: running = false; break;
     case MPlay:
-        if (selected >= 0 && selected < (int)games.size()) startGame(games[selected].path);
+        if (const GameEntry* g = selectedGame()) startGame(g->path);
         break;
     case MPause: user_paused = !user_paused; break;
-    case MReset: sys.softReset(); break;
-    case MPower: sys.powerCycle(); break;
-    case MRegionAuto: case MRegionNTSC: case MRegionPAL:
-        settings.region = id - MRegionAuto;
-        applySettings();
-        if (in_game) notify("Region applies after Power Cycle");
+    case MReset: ahead.settle(sys); sys.softReset(); break;
+    case MPower: ahead.forget(); sys.powerCycle(); rewind.clear(); break;
+    case MSaveState: saveSlot(); break;
+    case MLoadState: if (!net.active()) loadSlot(); break;
+    case MNextSlot: settings.state_slot = settings.state_slot % 9 + 1; break;
+    case MRewind:
+        settings.rewind = !settings.rewind;
+        if (!settings.rewind) rewind.clear();
         break;
-    case MSpriteLimit: settings.sprite_limit = !settings.sprite_limit; applySettings(); break;
-    case MFx100: settings.superfx_speed = 100; applySettings(); break;
-    case MFx200: settings.superfx_speed = 200; applySettings(); break;
-    case MFx300: settings.superfx_speed = 300; applySettings(); break;
-    case MFx400: settings.superfx_speed = 400; applySettings(); break;
     case MAspect87: settings.aspect = 0; break;
     case MAspect43: settings.aspect = 1; break;
     case MAspectSquare: settings.aspect = 2; break;
     case MIntegerScale: settings.integer_scale = !settings.integer_scale; break;
-    case MSmooth: settings.smooth = !settings.smooth; applySettings(); break;
+
     case MFullscreen: settings.fullscreen = !settings.fullscreen; applySettings(); break;
     case MShowFps: settings.show_fps = !settings.show_fps; break;
-    case MMenuInGame: settings.menu_in_game = !settings.menu_in_game; break;
     case MSettings:
         edit = settings;
         dialog = Dialog::Settings;
         break;
+    case MSetup: startSetup(); break;
     case MVisualizer:
         if (vis.isOpen()) vis.close(); else vis.open("Visualizer", 980, 720, window);
         break;
@@ -750,10 +1293,12 @@ void App::onMenu(int id) {
     case MScreenshot: takeScreenshot(); break;
     case MControls:
         edit = settings;
-        settings_tab = 3;
+        settings_tab = 2;
         dialog = Dialog::Settings;
         break;
     case MAbout: dialog = Dialog::About; break;
+    case MNetplay: dialog = Dialog::Netplay; break;
+    case MNetStop: net.stop(); notify("Netplay stopped"); break;
     default: break;
     }
 }
@@ -762,80 +1307,136 @@ void App::drawLibrary() {
     const ui::Theme& t = *ctx.theme;
     canvas.clear(t.face);
     const int W = canvas.width(), H = canvas.height();
-    const int menu = ctx.menuBar({0, 0, W, 20}, menus());
-    canvas.hline(0, 20, W, t.shadow);
-    canvas.hline(0, 21, W, t.light);
+    const int menu = ctx.menuBar({0, 0, W, kMenuHeight}, menus());
+    canvas.hline(0, kMenuHeight, W, t.shadow);
+    canvas.hline(0, kMenuHeight + 1, W, t.light);
 
-    const int panel_w = W >= 760 ? 250 : 0;
-    const Rect list{8, 30, W - 24 - panel_w - (panel_w ? 0 : -8), H - 30 - 34};
-    std::vector<std::vector<std::string>> rows;
-    rows.reserve(games.size());
-    for (const auto& g : games) rows.push_back({g.title, g.valid ? g.chip : "?", g.region, g.valid ? sizeText(g.size) : "", g.file});
-    const int title_w = std::max(160, list.w - 110 - 60 - 70 - 180);
-    const std::vector<ui::Column> cols = {{"Title", title_w}, {"Board", 110}, {"Region", 60}, {"Size", 70}, {"File", 180}};
-    const bool activate = ctx.listView(ui::id("library"), list, cols, rows, selected, scroll, dialog == Dialog::None && !ctx.popupOpen());
-    if (activate && selected >= 0 && selected < (int)games.size()) startGame(games[selected].path);
+    const bool free = dialog == Dialog::None && !ctx.popupOpen();
+    if (free) {
+        bool changed = false;
+        for (char ch : ctx.in.typed)
+            if ((uint8_t)ch >= 32) { filter += ch; changed = true; }
+        if (ctx.in.key(SDLK_BACKSPACE) && !filter.empty()) { filter.pop_back(); changed = true; }
+        if (ctx.in.key(SDLK_ESCAPE) && !filter.empty()) { filter.clear(); changed = true; }
+        if (changed) { updateShown(); selected = 0; scroll = 0; }
+    }
+
+    const int bar_y = kMenuHeight + 6;
+    int bx = 8;
+    const auto tool = [&](const char* id, const char* text, bool enabled = true) {
+        const int w = ui::Canvas::textWidth(text) + 26;
+        const bool hit = ctx.button(ui::id(id), {bx, bar_y, w, 28}, text, enabled);
+        bx += w + 6;
+        return hit;
+    };
+    const GameEntry* g = selectedGame();
+    if (tool("tb.play", "Play", g != nullptr) && g) startGame(g->path);
+    if (tool("tb.open", "Open ROM...")) onMenu(MOpenRom);
+    if (tool("tb.folder", "Add Folder...")) onMenu(MAddFolder);
+    if (tool("tb.settings", "Settings...")) onMenu(MSettings);
+
+    const int find_w = std::min(260, std::max(140, W - bx - 70));
+    const ui::Rect find{W - 8 - find_w, bar_y + 2, find_w, 24};
+    ctx.label({find.x - 42, find.y, 40, find.h}, "Find:", 1);
+    canvas.fill(find, t.window);
+    canvas.bevel(find, t, true);
+    if (filter.empty()) canvas.textIn({find.x + 6, find.y, find.w - 12, find.h}, "type to search", t.disabled, ui::FontId::Regular, -1);
+    else canvas.textIn({find.x + 6, find.y, find.w - 12, find.h}, filter, t.window_text, ui::FontId::Regular, -1);
+
+    const int body_y = bar_y + 38;
+    const int status_h = 26;
+    const int panel_w = W >= 820 ? 270 : 0;
+    const Rect list{8, body_y, W - 16 - (panel_w ? panel_w + 8 : 0), H - body_y - status_h - 8};
+    if (games.empty()) {
+        // nothing to list yet: say where games go and offer the obvious buttons
+        canvas.fill(list, t.window);
+        canvas.bevel(list, t, true);
+        std::string where;
+        for (const auto& f : settings.rom_folders)
+            if (fs::is_directory(f)) { where = f; break; }
+        int y = list.y + list.h / 2 - 70;
+        canvas.textIn({list.x, y, list.w, 24}, "No games yet", t.window_text, ui::FontId::Bold, 0);
+        y += 30;
+        if (!where.empty()) {
+            canvas.textIn({list.x, y, list.w, 20}, "Put your ROMs in this folder:", t.window_text, ui::FontId::Regular, 0);
+            y += 22;
+            canvas.textIn({list.x + 10, y, list.w - 20, 20}, ui::Canvas::fit(where, list.w - 20), t.window_text, ui::FontId::Regular, 0);
+            y += 34;
+        } else {
+            y += 20;
+        }
+        const int bw = 128, gap = 8;
+        int x = list.x + (list.w - (2 * bw + gap)) / 2;
+        if (where.empty()) {
+            if (ctx.button(ui::id("lib.choose"), {x, y, bw, 28}, "Add Folder...")) onMenu(MAddFolder);
+            if (ctx.button(ui::id("lib.open"), {x + bw + gap, y, bw, 28}, "Open ROM...")) onMenu(MOpenRom);
+        } else {
+            if (ctx.button(ui::id("lib.openfolder"), {x, y, bw, 28}, "Open Folder")) openFolder(where);
+            if (ctx.button(ui::id("lib.refresh0"), {x + bw + gap, y, bw, 28}, "Refresh")) refreshLibrary();
+        }
+    } else {
+        std::vector<std::vector<std::string>> rows;
+        rows.reserve(shown.size());
+        for (int i : shown) {
+            const GameEntry& e = games[i];
+            rows.push_back({e.title, e.valid ? e.country : "?", e.has_save ? "Yes" : "", e.file});
+        }
+        const int title_w = std::max(170, list.w - 80 - 56 - 200 - 20);
+        const std::vector<ui::Column> cols = {{"Title", title_w}, {"Region", 80}, {"Save", 56}, {"File", 200}};
+        const bool activate = ctx.listView(ui::id("library"), list, cols, rows, selected, scroll, free);
+        g = selectedGame();
+        if (activate && g) startGame(g->path);
+    }
 
     if (panel_w) {
-        const Rect panel{W - 8 - panel_w, 26, panel_w, H - 26 - 34};
-        const Rect info_box{panel.x, panel.y, panel.w, 196};
-        ctx.groupBox(info_box, "Game");
-        const GameEntry* g = (selected >= 0 && selected < (int)games.size()) ? &games[selected] : nullptr;
-        int y = info_box.y + 22;
+        const Rect panel{W - 8 - panel_w, body_y - 6, panel_w, list.h + 6};
+        const Rect info_box{panel.x, panel.y, panel.w, games.empty() ? -8 : 176};
+        if (!games.empty()) ctx.groupBox(info_box, "Game");
+        int y = info_box.y + 26;
         const auto row = [&](const std::string& k, const std::string& v) {
-            ctx.label({info_box.x + 12, y, 62, 18}, k);
-            canvas.textIn({info_box.x + 76, y, info_box.w - 88, 18}, v, t.text, ui::FontId::Regular, -1);
-            y += 19;
+            ctx.label({info_box.x + 14, y, 62, 20}, k);
+            canvas.textIn({info_box.x + 78, y, info_box.w - 92, 20}, ui::Canvas::fit(v, info_box.w - 92), t.text,
+                          ui::FontId::Regular, -1);
+            y += 21;
         };
-        if (g) {
-            canvas.textIn({info_box.x + 12, y, info_box.w - 24, 18}, g->title, t.text, ui::FontId::Bold, -1);
-            y += 24;
-            row("Board:", g->valid ? g->chip : "unreadable");
-            row("Region:", g->region);
-            row("Size:", g->valid ? sizeText(g->size) : "-");
-            row("Saves:", g->battery ? "battery RAM" : "none");
+        if (g && !games.empty()) {
+            canvas.textIn({info_box.x + 14, y, info_box.w - 28, 20}, ui::Canvas::fit(g->title, info_box.w - 28, ui::FontId::Bold),
+                          t.text, ui::FontId::Bold, -1);
+            y += 26;
+            row("Region:", g->valid ? g->country + " (" + g->region + ")" : "unknown");
+            row("Save:", !g->battery ? "no" : g->has_save ? "found" : "none yet");
+            std::string chip = g->valid ? g->chip : "";
+            if (chip == "LoROM" || chip == "HiROM" || chip == "ExHiROM") chip.clear();
+            const std::size_t plus = chip.find(" + ");
+            if (plus != std::string::npos) chip = chip.substr(plus + 3);
+            if (!chip.empty()) row("Chip:", chip);
             row("File:", g->file);
-        } else {
-            ctx.label({info_box.x + 12, y, info_box.w - 24, 18}, "Nothing selected.");
+        } else if (!games.empty()) {
+            ctx.label({info_box.x + 14, y, info_box.w - 28, 20}, "Nothing selected.");
         }
-        if (ctx.button(ui::id("lib.play"), {info_box.x + 12, info_box.y + info_box.h - 36, 100, 26}, "Play", g != nullptr, true) && g)
-            startGame(g->path);
-        if (ctx.button(ui::id("lib.open"), {info_box.x + 120, info_box.y + info_box.h - 36, 112, 26}, "Open ROM..."))
-            onMenu(MOpenRom);
 
-        const Rect quick{panel.x, info_box.y + info_box.h + 8, panel.w, 150};
-        ctx.groupBox(quick, "Options");
-        bool changed = false;
-        changed |= ctx.checkbox(ui::id("q.vis"), {quick.x + 12, quick.y + 22, quick.w - 24, 20}, "Open Visualizer with game", settings.visualizer);
-        changed |= ctx.checkbox(ui::id("q.man"), {quick.x + 12, quick.y + 44, quick.w - 24, 20}, "Open Manipulator with game", settings.manipulator);
-        changed |= ctx.checkbox(ui::id("q.int"), {quick.x + 12, quick.y + 66, quick.w - 24, 20}, "Integer scaling", settings.integer_scale);
-        changed |= ctx.checkbox(ui::id("q.fps"), {quick.x + 12, quick.y + 88, quick.w - 24, 20}, "Show frame rate", settings.show_fps);
-        if (ctx.button(ui::id("q.settings"), {quick.x + 12, quick.y + quick.h - 32, 100, 24}, "Settings...")) onMenu(MSettings);
-        if (ctx.button(ui::id("q.keys"), {quick.x + 120, quick.y + quick.h - 32, 100, 24}, "Controls...")) onMenu(MControls);
-        if (changed) settings.save(settings_file);
-
-        const Rect folders{panel.x, quick.y + quick.h + 8, panel.w, panel.y + panel.h - (quick.y + quick.h + 8)};
-        if (folders.h > 70) {
-            ctx.groupBox(folders, "Folders");
-            int fy = folders.y + 22;
+        const Rect folders{panel.x, info_box.y + info_box.h + 8, panel.w, panel.y + panel.h - (info_box.y + info_box.h + 8)};
+        if (folders.h > 90) {
+            ctx.groupBox(folders, "ROM Folders");
+            int fy = folders.y + 26;
             for (const auto& f : settings.rom_folders) {
-                if (fy + 18 > folders.y + folders.h - 36) break;
-                canvas.textIn({folders.x + 12, fy, folders.w - 24, 18}, f, t.text, ui::FontId::Regular, -1);
-                fy += 18;
+                if (fy + 20 > folders.y + folders.h - 40) break;
+                canvas.textIn({folders.x + 14, fy, folders.w - 28, 20}, ui::Canvas::fit(f, folders.w - 28), t.text,
+                              ui::FontId::Regular, -1);
+                fy += 20;
             }
-            if (ctx.button(ui::id("lib.addfolder"), {folders.x + 12, folders.y + folders.h - 32, 100, 24}, "Add Folder..."))
+            if (ctx.button(ui::id("lib.addfolder"), {folders.x + 14, folders.y + folders.h - 38, 118, 28}, "Add Folder..."))
                 onMenu(MAddFolder);
-            if (ctx.button(ui::id("lib.refresh"), {folders.x + 120, folders.y + folders.h - 32, 100, 24}, "Refresh")) refreshLibrary();
+            if (ctx.button(ui::id("lib.refresh"), {folders.x + 140, folders.y + folders.h - 38, 100, 28}, "Refresh")) refreshLibrary();
         }
     }
 
     char count[64];
-    std::snprintf(count, sizeof count, "%u game%s", (unsigned)games.size(), games.size() == 1 ? "" : "s");
-    std::string status = SDL_GetTicks() < toast_until ? toast : "Double-click a game or press Enter to play.";
-    ctx.statusBar({0, H - 24, W, 24}, {{count, 110}, {status, 0}, {std::string("Theme: ") + t.name, 130}});
+    if (filter.empty()) std::snprintf(count, sizeof count, "%u game%s", (unsigned)games.size(), games.size() == 1 ? "" : "s");
+    else std::snprintf(count, sizeof count, "%u of %u", (unsigned)shown.size(), (unsigned)games.size());
+    ctx.statusBar({0, H - status_h, W, status_h}, {{count, 110}, {SDL_GetTicks() < toast_until ? toast : "", 0}});
 
     if (menu) onMenu(menu);
-    if (dialog == Dialog::None && !ctx.popupOpen() && ctx.in.key(SDLK_RETURN) && false) onMenu(MPlay);
 }
 
 void App::drawGameOverlay() {
@@ -844,13 +1445,14 @@ void App::drawGameOverlay() {
     const bool menu_shown = settings.menu_in_game && !settings.fullscreen;
     int top = 0;
     if (menu_shown) {
-        const int menu = ctx.menuBar({0, 0, W, 20}, menus());
-        top = 20;
+        const int menu = ctx.menuBar({0, 0, W, kMenuHeight}, menus());
+        top = kMenuHeight;
         if (menu) onMenu(menu);
     }
-    if (settings.show_fps || user_paused) {
-        char text[64];
-        if (user_paused) std::snprintf(text, sizeof text, "Paused");
+    if (settings.show_fps || user_paused || net.active()) {
+        char text[160];
+        if (net.active()) std::snprintf(text, sizeof text, "%s", net.status().c_str());
+        else if (user_paused) std::snprintf(text, sizeof text, "Paused");
         else std::snprintf(text, sizeof text, "%.1f fps", fps);
         const int tw = ui::Canvas::textWidth(text) + 12;
         const Rect box{6, top + 6, tw, 18};
@@ -867,8 +1469,6 @@ void App::drawGameOverlay() {
     }
 }
 
-// ---------------------------------------------------------------- dialogs
-
 void App::drawDialog() {
     switch (dialog) {
     case Dialog::Settings: settingsDialog(); break;
@@ -876,62 +1476,143 @@ void App::drawDialog() {
     case Dialog::Pause: pauseDialog(); break;
     case Dialog::Message: messageDialog(); break;
     case Dialog::PathEntry: pathDialog(); break;
+    case Dialog::Netplay: netplayDialog(); break;
+    case Dialog::Setup: setupDialog(); break;
     default: break;
     }
 }
 
 void App::messageDialog() {
     bool close = false;
-    const int w = std::max(320, ui::Canvas::textWidth(message_text) + 40);
-    const Rect c = ctx.beginDialog(message_title, std::min(w, canvas.width() - 20), 130, &close);
-    ctx.label({c.x + 8, c.y + 8, c.w - 16, 40}, message_text);
-    if (ctx.button(ui::id("msg.ok"), {c.x + c.w / 2 - 40, c.y + c.h - 32, 80, 26}, "OK", true, true) || close ||
+    const int w = std::min(std::max(340, ui::Canvas::textWidth(message_text) + 48), std::min(520, canvas.width() - 20));
+    // break the text into lines that fit
+    std::vector<std::string> lines;
+    std::string line, word;
+    const int room = w - 40;
+    for (std::size_t i = 0; i <= message_text.size(); ++i) {
+        const char ch = i < message_text.size() ? message_text[i] : ' ';
+        if (ch != ' ') {
+            word += ch;
+            continue;
+        }
+        if (word.empty()) continue;
+        const std::string tryline = line.empty() ? word : line + " " + word;
+        if (!line.empty() && ui::Canvas::textWidth(tryline) > room) {
+            lines.push_back(line);
+            line = word;
+        } else {
+            line = tryline;
+        }
+        word.clear();
+    }
+    if (!line.empty()) lines.push_back(line);
+    const int line_h = ui::Canvas::lineHeight() + 3;
+    const Rect c = ctx.beginDialog(message_title, w, 104 + (int)lines.size() * line_h, &close);
+    for (std::size_t i = 0; i < lines.size(); ++i)
+        ctx.label({c.x + 8, c.y + 6 + (int)i * line_h, c.w - 16, line_h}, lines[i], -1);
+    if (ctx.button(ui::id("msg.ok"), {c.x + c.w / 2 - 44, c.y + c.h - 34, 88, 28}, "OK", true, true) || close ||
         ctx.in.key(SDLK_RETURN) || ctx.in.key(SDLK_ESCAPE))
         dialog = Dialog::None;
 }
 
 void App::aboutDialog() {
     bool close = false;
-    const Rect c = ctx.beginDialog("About Super Furamicom", 440, 300, &close);
-    canvas.textIn({c.x, c.y + 6, c.w, 20}, "Super Furamicom " SF_VERSION_STRING, ctx.theme->text, ui::FontId::Bold, 0);
+    const Rect c = ctx.beginDialog("About Super Furamicom", 480, 340, &close);
+    canvas.textIn({c.x, c.y + 4, c.w, 24}, "Super Furamicom " SF_VERSION_STRING, ctx.theme->text, ui::FontId::Bold, 0);
     const char* lines[] = {
         "A Super Nintendo / Super Famicom emulator.",
         "",
         "65C816, SPC700 and S-DSP, PPU with all eight modes,",
-        "DMA/HDMA, SuperFX (GSU-1/2), SA-1, DSP-1 and MSU-1.",
+        "DMA/HDMA, SuperFX, SA-1, DSP-1 to DSP-4, ST010/ST011,",
+        "S-DD1, OBC1, S-RTC and MSU-1.",
         "",
         "Written from public hardware documentation and",
         "tested against public test ROMs.",
         "",
-        "Released under the MIT license. Uses SDL2 (zlib license)",
-        "and bitmap fonts made from DejaVu Sans.",
+        "MIT license. Uses SDL2 (zlib license).",
     };
     int y = c.y + 36;
     for (const char* l : lines) {
-        ctx.label({c.x, y, c.w, 16}, l, 0);
-        y += 16;
+        ctx.label({c.x, y, c.w, 20}, l, 0);
+        y += l[0] ? 20 : 10;
     }
-    if (ctx.button(ui::id("about.ok"), {c.x + c.w / 2 - 40, c.y + c.h - 30, 80, 26}, "OK", true, true) || close ||
+    if (ctx.button(ui::id("about.ok"), {c.x + c.w / 2 - 44, c.y + c.h - 34, 88, 28}, "OK", true, true) || close ||
         ctx.in.key(SDLK_RETURN) || ctx.in.key(SDLK_ESCAPE))
         dialog = Dialog::None;
 }
 
 void App::pauseDialog() {
     bool close = false;
-    const Rect c = ctx.beginDialog("Paused", 260, 252, &close);
+    const Rect c = ctx.beginDialog("Paused", 280, 370, &close);
     int y = c.y + 4;
-    const auto btn = [&](const char* id, const char* text, bool def = false) {
-        const bool hit = ctx.button(ui::id(id), {c.x + 20, y, c.w - 40, 26}, text, true, def);
-        y += 31;
+    const bool solo = !net.active();
+    const auto btn = [&](const char* id, const char* text, bool def = false, bool enabled = true) {
+        const bool hit = ctx.button(ui::id(id), {c.x + 20, y, c.w - 40, 30}, text, enabled, def);
+        y += 35;
         return hit;
     };
     if (btn("p.resume", "Resume", true) || close || ctx.in.key(SDLK_ESCAPE)) dialog = Dialog::None;
-    if (btn("p.reset", "Reset")) { sys.softReset(); dialog = Dialog::None; }
-    if (btn("p.power", "Power Cycle")) { sys.powerCycle(); dialog = Dialog::None; }
+    if (btn("p.save", "Save State")) { saveSlot(); dialog = Dialog::None; }
+    if (btn("p.load", "Load State", false, solo)) { loadSlot(); dialog = Dialog::None; }
+    if (btn("p.reset", "Reset", false, solo)) { ahead.settle(sys); sys.softReset(); dialog = Dialog::None; }
+    if (btn("p.power", "Power Cycle", false, solo)) { ahead.forget(); sys.powerCycle(); rewind.clear(); dialog = Dialog::None; }
     if (btn("p.shot", "Save Screenshot")) { takeScreenshot(); dialog = Dialog::None; }
     if (btn("p.settings", "Settings...")) { edit = settings; dialog = Dialog::Settings; }
     if (btn("p.library", "Back to Game List")) { stopGame(); dialog = Dialog::None; }
     if (btn("p.quit", "Quit")) running = false;
+}
+
+void App::netplayDialog() {
+    bool close = false;
+    const Rect c = ctx.beginDialog("Netplay", 520, 300, &close);
+    const ui::Theme& t = *ctx.theme;
+    int y = c.y + 2;
+    ctx.label({c.x + 4, y, c.w - 8, 20}, "Both players need the same game. Player 1 hosts, player 2 joins.");
+    y += 28;
+    const auto field = [&](int index, Rect r, std::string& text) {
+        if (ctx.hovered(r) && ctx.in.pressed) net_focus = index;
+        if (net_focus == index) {
+            for (char ch : ctx.in.typed)
+                if (ch >= 32 && ch < 127) text += ch;
+            if (ctx.in.key(SDLK_BACKSPACE) && !text.empty()) text.pop_back();
+        }
+        canvas.fill(r, t.window);
+        canvas.bevel(r, t, true);
+        canvas.textIn({r.x + 5, r.y, r.w - 10, r.h}, text + (net_focus == index && (SDL_GetTicks() / 500) % 2 ? "|" : ""), t.window_text,
+                      ui::FontId::Regular, -1);
+    };
+    ctx.groupBox({c.x, y, c.w, 76}, "Host (player 1)");
+    ctx.label({c.x + 14, y + 30, 50, 26}, "Port:");
+    field(1, {c.x + 64, y + 30, 90, 26}, net_port);
+    if (ctx.button(ui::id("net.host"), {c.x + c.w - 150, y + 29, 136, 28}, "Host Game", in_game && !net.active())) {
+        std::string error;
+        net.superfx_speed = settings.superfx_speed;
+        net.sprite_limit = settings.sprite_limit;
+        net.echo = settings.echo;
+        if (!net.host((uint16_t)std::atoi(net_port.c_str()), error)) showMessage("Netplay", error);
+    }
+    y += 86;
+    ctx.groupBox({c.x, y, c.w, 76}, "Join (player 2)");
+    ctx.label({c.x + 14, y + 30, 64, 26}, "Address:");
+    field(0, {c.x + 84, y + 30, 200, 26}, net_address);
+    if (ctx.button(ui::id("net.join"), {c.x + c.w - 150, y + 29, 136, 28}, "Join Game", in_game && !net.active())) {
+        std::string error;
+        std::string address = net_address;
+        int port = std::atoi(net_port.c_str());
+        const std::size_t colon = address.rfind(':');
+        if (colon != std::string::npos && address.find(':') == colon) {
+            port = std::atoi(address.c_str() + colon + 1);
+            address.resize(colon);
+        }
+        if (!net.join(address, (uint16_t)port, error)) showMessage("Netplay", error);
+    }
+    y += 84;
+    const std::string status = !in_game ? "Start the game first." : net.active() ? net.status() : "Not connected.";
+    ctx.label({c.x + 4, y, c.w - 8, 20}, status, -1, ui::FontId::Regular, true);
+    if (ctx.button(ui::id("net.stop"), {c.x, c.y + c.h - 32, 120, 28}, "Disconnect", net.active())) net.stop();
+    if (ctx.button(ui::id("net.close"), {c.x + c.w - 92, c.y + c.h - 32, 88, 28}, "Close", true, true) || close ||
+        ctx.in.key(SDLK_ESCAPE))
+        if (dialog == Dialog::Netplay) dialog = Dialog::None;
 }
 
 void App::askForPath(int purpose) {
@@ -943,154 +1624,201 @@ void App::askForPath(int purpose) {
 
 void App::pathDialog() {
     bool close = false;
-    const Rect c = ctx.beginDialog(path_purpose == 0 ? "Open ROM" : "Add ROM Folder", 480, 140, &close);
-    ctx.label({c.x + 4, c.y + 2, c.w - 8, 18}, path_purpose == 0 ? "Type the path of a ROM file:" : "Type the path of a folder with ROMs:");
-    const bool enter = ctx.textField(ui::id("path.field"), {c.x + 4, c.y + 24, c.w - 8, 22}, path_text, true);
-    const bool ok = ctx.button(ui::id("path.ok"), {c.x + c.w - 172, c.y + c.h - 30, 80, 26}, "OK", true, true) || enter;
-    const bool cancel = ctx.button(ui::id("path.cancel"), {c.x + c.w - 84, c.y + c.h - 30, 80, 26}, "Cancel") || close ||
+    const Rect c = ctx.beginDialog(path_purpose == 0 ? "Open ROM" : "Add ROM Folder", 520, 160, &close);
+    ctx.label({c.x + 4, c.y + 2, c.w - 8, 20}, path_purpose == 0 ? "Type the path of a ROM file:" : "Type the path of a folder with ROMs:");
+    const bool enter = ctx.textField(ui::id("path.field"), {c.x + 4, c.y + 28, c.w - 8, 26}, path_text, true);
+    const bool ok = ctx.button(ui::id("path.ok"), {c.x + c.w - 188, c.y + c.h - 34, 88, 28}, "OK", true, true) || enter;
+    const bool cancel = ctx.button(ui::id("path.cancel"), {c.x + c.w - 92, c.y + c.h - 34, 88, 28}, "Cancel") || close ||
                         ctx.in.key(SDLK_ESCAPE);
     if (ok && !path_text.empty()) {
-        SDL_StopTextInput();
         dialog = Dialog::None;
         if (path_purpose == 0) {
             startGame(path_text);
         } else if (fs::is_directory(path_text)) {
-            settings.rom_folders.push_back(path_text);
-            refreshLibrary();
-            settings.save(settings_file);
+            addRomFolder(path_text);
         } else {
             showMessage("Folder not found", path_text);
         }
     } else if (cancel) {
-        SDL_StopTextInput();
         dialog = Dialog::None;
     }
 }
 
-void App::settingsDialog() {
-    bool close = false;
-    const Rect c = ctx.beginDialog("Settings", std::min(560, canvas.width() - 20), std::min(470, canvas.height() - 20), &close);
-    static const std::vector<std::string> tabs = {"Video", "Audio", "Emulation", "Controls", "Folders"};
-    const Rect tab_area{c.x, c.y, c.w, c.h - 40};
-    ctx.tabs(ui::id("set.tabs"), tab_area, tabs, settings_tab);
-    const Rect p{tab_area.x + 14, tab_area.y + 32, tab_area.w - 28, tab_area.h - 44};
-    int y = p.y;
+// One page of options. The settings window shows these as tabs and custom
+// setup walks through the first three.
+void App::optionsPage(int page, const Rect& p) {
+    const bool adv = edit.show_advanced;
+    int x = p.x, w = p.w, y = p.y;
     const auto check = [&](const char* id, const char* text, bool& v) {
-        ctx.checkbox(ui::id(id), {p.x, y, p.w, 20}, text, v);
-        y += 24;
+        ctx.checkbox(ui::id(id), {x, y, w, 22}, text, v);
+        y += 27;
     };
     const auto combo = [&](const char* id, const char* text, int& index, const std::vector<std::string>& items) {
-        ctx.label({p.x, y, 150, 22}, text);
-        ctx.combo(ui::id(id), {p.x + 160, y, 220, 22}, index, items);
-        y += 30;
+        ctx.label({x, y, 150, 26}, text);
+        ctx.combo(ui::id(id), {x + 160, y, std::min(260, w - 160), 26}, index, items);
+        y += 33;
+    };
+    const auto pick = [&](const char* id, const char* text, int& value, const std::vector<int>& values,
+                          const std::vector<std::string>& names) {
+        int index = 0;
+        for (std::size_t i = 0; i < values.size(); ++i)
+            if (values[i] == value) index = (int)i;
+        combo(id, text, index, names);
+        value = values[index];
+    };
+    int group_y = 0;
+    const auto beginAdvanced = [&] {
+        y += 6;
+        group_y = y;
+        y += 26;
+        x = p.x + 14;
+        w = p.w - 28;
+    };
+    const auto endAdvanced = [&] {
+        y += 4;
+        ctx.groupBox({p.x, group_y, p.w, y - group_y}, "Advanced");
+        x = p.x;
+        w = p.w;
     };
 
-    switch (settings_tab) {
+    switch (page) {
     case 0: {
-        combo("set.aspect", "Shape:", edit.aspect, {"Pixel aspect 8:7 (like a TV)", "Stretch to 4:3", "Square pixels"});
-        int scale_index = edit.ui_scale - 1;
-        combo("set.uiscale", "Interface size:", scale_index, {"100%", "200%", "300%"});
-        edit.ui_scale = scale_index + 1;
-        check("set.int", "Integer scaling (sharpest picture)", edit.integer_scale);
-        check("set.smooth", "Smooth scaling", edit.smooth);
-        check("set.vsync", "Wait for vertical sync", edit.vsync);
+        combo("set.aspect", "Shape:", edit.aspect, {"TV (8:7)", "4:3", "Square pixels"});
+        combo("set.filter", "Scaling:", edit.filter, {"Sharp", "Pixelated", "Smooth"});
+        std::vector<std::string> looks;
+        for (int i = 0; i < ui::themeCount(); ++i) looks.push_back(ui::themeAt(i).name);
+        int look = ui::findTheme(edit.theme);
+        combo("set.theme", "Theme:", look, looks);
+        edit.theme = ui::themeAt(look).name;
+        pick("set.uiscale", "Interface size:", edit.ui_scale, {0, 100, 125, 150, 175, 200, 250},
+             {"Automatic", "100%", "125%", "150%", "175%", "200%", "250%"});
         check("set.full", "Fullscreen", edit.fullscreen);
         check("set.fps", "Show frame rate", edit.show_fps);
-        check("set.menu", "Show the menu bar while playing", edit.menu_in_game);
+        if (adv) {
+            beginAdvanced();
+            combo("set.signal", "Video signal:", edit.video_out, {"RGB", "Component", "S-Video", "Composite"});
+            combo("set.ahead", "Run-ahead:", edit.run_ahead, {"Off", "1 frame", "2 frames"});
+            check("set.delay", "Frame delay", edit.frame_delay);
+            check("set.vsync", "Vertical sync", edit.vsync);
+            check("set.int", "Integer scaling", edit.integer_scale);
+            check("set.menu", "Menu bar while playing", edit.menu_in_game);
+            endAdvanced();
+        }
         break;
     }
     case 1: {
-        check("set.audio", "Sound output", edit.audio);
-        ctx.label({p.x, y, 150, 22}, "Volume:");
-        ctx.slider(ui::id("set.vol"), {p.x + 160, y, 220, 24}, edit.volume, 0, 100);
-        ctx.label({p.x + 390, y, 50, 22}, std::to_string(edit.volume) + "%");
-        y += 32;
-        static const int latencies[] = {32, 48, 64, 96, 128};
-        int li = 2;
-        for (int i = 0; i < 5; ++i) if (latencies[i] == edit.latency_ms) li = i;
-        combo("set.lat", "Buffer:", li, {"32 ms (fast PC)", "48 ms", "64 ms", "96 ms", "128 ms (safest)"});
-        edit.latency_ms = latencies[li];
-        check("set.interp", "Smooth samples (hardware-style interpolation)", edit.interpolation);
-        check("set.echo", "Echo / reverb", edit.echo);
-        y += 6;
-        ctx.label({p.x, y, p.w, 18}, "Single voices can be muted in Tools > Manipulator.", -1, ui::FontId::Regular, false);
+        check("set.audio", "Sound", edit.audio);
+        ctx.label({x, y, 150, 26}, "Volume:");
+        ctx.slider(ui::id("set.vol"), {x + 160, y, std::min(260, w - 220), 26}, edit.volume, 0, 100);
+        ctx.label({x + 160 + std::min(260, w - 220) + 10, y, 50, 26}, std::to_string(edit.volume) + "%");
+        y += 34;
+        if (adv) {
+            beginAdvanced();
+            pick("set.lat", "Buffer:", edit.audio_ms, {16, 24, 32, 48, 64, 96},
+                 {"16 ms", "24 ms", "32 ms", "48 ms", "64 ms", "96 ms"});
+            check("set.interp", "Interpolation", edit.interpolation);
+            check("set.echo", "Echo", edit.echo);
+            endAdvanced();
+        }
         break;
     }
     case 2: {
-        combo("set.region", "Region:", edit.region, {"Automatic (from the ROM)", "NTSC, 60 Hz", "PAL, 50 Hz"});
-        static const int fx[] = {100, 150, 200, 300, 400};
-        int fi = 0;
-        for (int i = 0; i < 5; ++i) if (fx[i] == edit.superfx_speed) fi = i;
-        combo("set.fx", "SuperFX speed:", fi, {"100% (real hardware)", "150%", "200%", "300%", "400%"});
-        edit.superfx_speed = fx[fi];
-        int ff = edit.fast_forward - 2;
-        combo("set.ff", "Fast forward:", ff, {"2x", "3x", "4x", "5x", "6x", "7x", "8x"});
-        edit.fast_forward = ff + 2;
-        static const int saves[] = {5, 10, 30, 60};
-        int si = 1;
-        for (int i = 0; i < 4; ++i) if (saves[i] == edit.save_interval) si = i;
-        combo("set.save", "Write saves every:", si, {"5 seconds", "10 seconds", "30 seconds", "60 seconds"});
-        edit.save_interval = saves[si];
-        combo("set.ram", "RAM at power on:", edit.power_on_ram, {"Console pattern (55)", "All zeros", "Random"});
-        check("set.limit", "Sprite limit (hardware flicker, 32 sprites / 34 tiles per line)", edit.sprite_limit);
-        check("set.bg", "Pause when the window is in the background", edit.pause_unfocused);
-        check("set.opp", "Allow left+right and up+down at the same time", edit.allow_opposite);
+        const int col_w = (w - 12) / 2;
+        const auto keyGrid = [&](int count, int base, int label_w, const auto& name, const auto& key) {
+            for (int i = 0; i < count; ++i) {
+                const int cx = x + (i % 2) * (col_w + 12);
+                const int cy = y + (i / 2) * 27;
+                ctx.label({cx, cy, label_w, 24}, name(i));
+                const std::string text = binding == base + i ? "press a key..." : SDL_GetScancodeName(key(i));
+                if (ctx.button(ui::id("set.key", base + i), {cx + label_w + 2, cy, col_w - label_w - 6, 24}, text))
+                    binding = base + i;
+            }
+            y += ((count + 1) / 2) * 27;
+        };
+        ctx.label({x, y, 54, 26}, "Port 1:");
+        ctx.combo(ui::id("set.port1"), {x + 56, y, col_w - 60, 26}, edit.port1, {"Automatic", "Controller", "Mouse"});
+        ctx.label({x + col_w + 12, y, 54, 26}, "Port 2:");
+        ctx.combo(ui::id("set.port2"), {x + col_w + 68, y, col_w - 72, 26}, edit.port2,
+                  {"Automatic", "Controller", "Mouse", "Super Scope", "Multitap"});
+        y += 34;
+        keyGrid(kButtonCount, 0, 70, [](int i) { return buttonTable()[i].name; }, [&](int i) { return edit.keys[i]; });
         y += 6;
-        ctx.label({p.x, y, p.w, 18}, "The RAM pattern is used the next time the console is powered on.", -1, ui::FontId::Regular, false);
-        break;
-    }
-    case 3: {
-        ctx.label({p.x, y, p.w, 18}, "Click a key, then press the new key (Esc cancels).");
-        y += 22;
-        const int col_w = (p.w - 10) / 2;
-        for (int i = 0; i < kButtonCount; ++i) {
-            const int cx = p.x + (i % 2) * (col_w + 10);
-            const int cy = y + (i / 2) * 26;
-            ctx.label({cx, cy, 60, 22}, buttonTable()[i].name);
-            const std::string key = binding == i ? "press a key..." : SDL_GetScancodeName(edit.keys[i]);
-            if (ctx.button(ui::id("set.key", i), {cx + 62, cy, col_w - 66, 22}, key)) binding = i;
-        }
-        y += 6 * 26 + 8;
-        for (int i = 0; i < HotCount; ++i) {
-            const int cx = p.x + (i % 2) * (col_w + 10);
-            const int cy = y + (i / 2) * 26;
-            ctx.label({cx, cy, 120, 22}, hotkeyTable()[i].name);
-            const std::string key = binding == 100 + i ? "press a key..." : SDL_GetScancodeName(edit.hotkeys[i]);
-            if (ctx.button(ui::id("set.hot", i), {cx + 122, cy, col_w - 126, 22}, key)) binding = 100 + i;
-        }
-        y += ((HotCount + 1) / 2) * 26 + 4;
-        ctx.checkbox(ui::id("set.pads"), {p.x, y, 260, 20}, "Use game controllers", edit.gamepads);
-        if (ctx.button(ui::id("set.keydefaults"), {p.x + p.w - 130, y - 2, 130, 24}, "Default Keys")) {
+        canvas.hline(x, y - 1, w, ctx.theme->shadow);
+        canvas.hline(x, y, w, ctx.theme->light);
+        y += 7;
+        keyGrid(HotCount, 100, 140, [](int i) { return hotkeyTable()[i].name; }, [&](int i) { return edit.hotkeys[i]; });
+        y += 6;
+        ctx.checkbox(ui::id("set.pads"), {x, y, 260, 22}, "Use game controllers", edit.gamepads);
+        if (ctx.button(ui::id("set.keydefaults"), {x + w - 130, y - 2, 130, 26}, "Default Keys")) {
             const Settings fresh;
             edit.keys = fresh.keys;
             edit.hotkeys = fresh.hotkeys;
         }
         break;
     }
-    default: {
-        ctx.label({p.x, y, p.w, 18}, "Games are listed from these folders (and their subfolders):");
+    case 3: {
+        ctx.label({x, y, w, 20}, "ROM folders:");
         y += 24;
         static int folder_sel = 0, folder_scroll = 0;
         std::vector<std::vector<std::string>> rows;
         for (const auto& f : edit.rom_folders) rows.push_back({f});
-        ctx.listView(ui::id("set.folders"), {p.x, y, p.w, p.h - 90}, {{"Folder", p.w - 20}}, rows, folder_sel, folder_scroll, false);
-        const int by = p.y + p.h - 52;
-        if (ctx.button(ui::id("set.addf"), {p.x, by, 100, 24}, "Add...")) {
+        const int list_h = adv ? 120 : 170;
+        ctx.listView(ui::id("set.folders"), {x, y, w - 110, list_h}, {{"Folder", w - 130}}, rows, folder_sel, folder_scroll, false);
+        if (ctx.button(ui::id("set.addf"), {x + w - 100, y, 100, 28}, "Add...")) {
             std::string path;
             if (nativePickFolder(path)) edit.rom_folders.push_back(path);
         }
-        if (ctx.button(ui::id("set.remf"), {p.x + 108, by, 100, 24}, "Remove", !edit.rom_folders.empty()) && folder_sel >= 0 &&
-            folder_sel < (int)edit.rom_folders.size())
+        if (ctx.button(ui::id("set.remf"), {x + w - 100, y + 34, 100, 28}, "Remove", !edit.rom_folders.empty()) &&
+            folder_sel >= 0 && folder_sel < (int)edit.rom_folders.size())
             edit.rom_folders.erase(edit.rom_folders.begin() + folder_sel);
-        ctx.label({p.x, by + 30, p.w, 18}, "Screenshots go to: " + edit.screenshot_folder, -1, ui::FontId::Regular, false);
+        if (ctx.button(ui::id("set.openf"), {x + w - 100, y + 68, 100, 28}, "Open",
+                       folder_sel >= 0 && folder_sel < (int)edit.rom_folders.size()))
+            openFolder(edit.rom_folders[folder_sel]);
+        y += list_h + 12;
+        pick("set.ff", "Fast forward:", edit.fast_forward, {2, 3, 4, 5, 6, 8}, {"2x", "3x", "4x", "5x", "6x", "8x"});
+        check("set.rewind", "Rewind", edit.rewind);
+        check("set.bg", "Pause in the background", edit.pause_unfocused);
+        if (adv) {
+            beginAdvanced();
+            pick("set.rwlen", "Rewind length:", edit.rewind_seconds, {10, 30, 60, 120},
+                 {"10 seconds", "30 seconds", "1 minute", "2 minutes"});
+            pick("set.save", "Write saves every:", edit.save_interval, {5, 10, 30, 60},
+                 {"5 seconds", "10 seconds", "30 seconds", "60 seconds"});
+            endAdvanced();
+        }
+        break;
+    }
+    default: {
+        combo("set.region", "Region:", edit.region, {"Automatic", "NTSC (60 Hz)", "PAL (50 Hz)"});
+        pick("set.fx", "SuperFX speed:", edit.superfx_speed, {100, 150, 200, 300, 400}, {"100%", "150%", "200%", "300%", "400%"});
+        combo("set.ram", "RAM at power on:", edit.power_on_ram, {"Console pattern", "Zeros", "Random"});
+        check("set.limit", "Sprite limit", edit.sprite_limit);
+        check("set.opp", "Allow left+right and up+down", edit.allow_opposite);
+        check("set.autovis", "Open the Visualizer with each game", edit.visualizer);
+        check("set.automan", "Open the Manipulator with each game", edit.manipulator);
         break;
     }
     }
+}
 
-    const bool ok = ctx.button(ui::id("set.ok"), {c.x + c.w - 260, c.y + c.h - 30, 80, 26}, "OK", true, true);
-    const bool cancel = ctx.button(ui::id("set.cancel"), {c.x + c.w - 172, c.y + c.h - 30, 80, 26}, "Cancel") || close ||
+void App::settingsDialog() {
+    bool close = false;
+    const Rect c = ctx.beginDialog("Settings", std::min(620, canvas.width() - 20), std::min(560, canvas.height() - 20), &close);
+    static const std::vector<std::string> basic_tabs = {"Video", "Sound", "Controls", "Games"};
+    static const std::vector<std::string> all_tabs = {"Video", "Sound", "Controls", "Games", "Emulation"};
+    if (!edit.show_advanced && settings_tab > 3) settings_tab = 0;
+    const Rect tab_area{c.x, c.y, c.w, c.h - 44};
+    ctx.tabs(ui::id("set.tabs"), tab_area, edit.show_advanced ? all_tabs : basic_tabs, settings_tab);
+    optionsPage(settings_tab, {tab_area.x + 16, tab_area.y + 38, tab_area.w - 32, tab_area.h - 50});
+
+    if (ctx.checkbox(ui::id("set.adv"), {c.x + 4, c.y + c.h - 29, 220, 22}, "Show advanced settings", edit.show_advanced)) {
+        settings.show_advanced = edit.show_advanced;
+        settings.save(settings_file);
+    }
+    const bool ok = ctx.button(ui::id("set.ok"), {c.x + c.w - 282, c.y + c.h - 32, 88, 28}, "OK", true, true);
+    const bool cancel = ctx.button(ui::id("set.cancel"), {c.x + c.w - 186, c.y + c.h - 32, 88, 28}, "Cancel") || close ||
                         (binding < 0 && ctx.in.key(SDLK_ESCAPE));
-    const bool apply = ctx.button(ui::id("set.apply"), {c.x + c.w - 84, c.y + c.h - 30, 80, 26}, "Apply");
+    const bool apply = ctx.button(ui::id("set.apply"), {c.x + c.w - 90, c.y + c.h - 32, 88, 28}, "Apply");
     if (ok || apply) {
         const bool folders_changed = edit.rom_folders != settings.rom_folders;
         settings = edit;
@@ -1104,7 +1832,208 @@ void App::settingsDialog() {
     }
 }
 
-// ---------------------------------------------------------------- native pickers
+void App::startSetup() {
+    edit = settings;
+    setup_page = 0;
+    setup_custom = false;
+    setup_focus = 0;
+    setup_new = baseDir() + "Games";
+    setup_have.clear();
+    setup_counted.clear();
+    setup_games = -1;
+    setup_choice = 1;
+    // offer the folder the game list already uses, if there are games in it
+    for (const auto& f : settings.rom_folders) {
+        setup_have = f;
+        countSetupFolder();
+        if (setup_games > 0) {
+            setup_choice = 0;
+            break;
+        }
+    }
+    if (setup_choice == 1) {
+        setup_have.clear();
+        setup_counted.clear();
+    }
+    dialog = Dialog::Setup;
+}
+
+void App::countSetupFolder() {
+    if (setup_have == setup_counted) return;
+    setup_counted = setup_have;
+    setup_games = -1;
+    setup_saves = 0;
+    std::error_code ec;
+    if (setup_have.empty() || !fs::is_directory(setup_have, ec)) return;
+    const std::vector<GameEntry> found = scanLibrary({setup_have});
+    setup_games = (int)found.size();
+    for (const auto& g : found) setup_saves += g.has_save;
+}
+
+void App::setupDialog() {
+    const ui::Theme& t = *ctx.theme;
+    bool close = false;
+    const int last = setup_custom ? 4 : 1;
+    const bool tall = setup_page >= 2;
+    const Rect c = ctx.beginDialog("Super Furamicom Setup", std::min(600, canvas.width() - 20),
+                                   std::min(tall ? 560 : 330, canvas.height() - 20), &close);
+
+    // the first page has a banner down the left, the others a white band on top
+    const Rect band{c.x - 7, c.y - 6, c.w + 14, 58};
+    static const char* titles[] = {"Welcome to Super Furamicom", "Where are your games?", "Picture", "Sound", "Controls"};
+    const auto drawIcon = [&](Rect r, uint32_t bg) {
+        uint32_t icon[32 * 32];
+        for (int i = 0; i < 32 * 32; ++i) icon[i] = ui::mix(bg, kIcon32[i] | 0xFF000000u, (int)(kIcon32[i] >> 24));
+        canvas.blit(icon, 32, 32, 32, r);
+    };
+    int left = c.x + 18;
+    if (setup_page == 0) {
+        const Rect banner{c.x - 7, c.y - 6, 150, c.h - 38};
+        canvas.gradient(banner, t.title_a, t.title_b);
+        uint32_t icon[32 * 32];
+        for (int i = 0; i < 32 * 32; ++i) {
+            const uint32_t bg = ui::mix(t.title_a, t.title_b, (43 + (i % 32) * 2) * 256 / (banner.w - 1));
+            icon[i] = ui::mix(bg, kIcon32[i] | 0xFF000000u, (int)(kIcon32[i] >> 24));
+        }
+        canvas.blit(icon, 32, 32, 32, {banner.x + 43, banner.y + 30, 64, 64});
+        canvas.vline(banner.x + banner.w, banner.y, banner.h, t.shadow);
+        left = banner.x + banner.w + 24;
+        canvas.textIn({left, c.y + 8, c.x + c.w - left, 28}, titles[0], t.text, ui::FontId::Bold, -1);
+    } else {
+        canvas.fill(band, t.window);
+        canvas.textIn({band.x + 20, band.y, band.w - 80, band.h}, titles[setup_page], t.window_text, ui::FontId::Bold, -1);
+        drawIcon({band.x + band.w - 52, band.y + 13, 32, 32}, t.window);
+        canvas.hline(band.x, band.y + band.h, band.w, t.shadow);
+        canvas.hline(band.x, band.y + band.h + 1, band.w, t.light);
+    }
+
+    const int body_top = setup_page == 0 ? c.y + 56 : band.y + band.h + 18;
+    const Rect body{left, body_top, c.x + c.w - 18 - left, c.y + c.h - 52 - body_top};
+    int y = body.y;
+    std::string problem;
+    switch (setup_page) {
+    case 0:
+        if (ctx.radio(ui::id("su.quick"), {body.x, y, body.w, 24}, "Quick setup (recommended)", !setup_custom)) setup_custom = false;
+        y += 32;
+        if (ctx.radio(ui::id("su.custom"), {body.x, y, body.w, 24}, "Custom setup", setup_custom)) setup_custom = true;
+        break;
+    case 1: {
+        const int field_w = body.w - 24 - 110;
+        const Rect have_field{body.x + 24, y + 30, field_w, 26};
+        const Rect new_field{body.x + 24, y + 116, field_w, 26};
+        if (ctx.in.pressed && !ctx.popupOpen()) {
+            setup_focus = ctx.hovered(have_field) ? 1 : ctx.hovered(new_field) ? 2 : 0;
+            if (setup_focus) setup_choice = setup_focus - 1;
+        }
+        if (setup_choice == 0 && setup_focus != 1) countSetupFolder();
+        if (ctx.radio(ui::id("su.have"), {body.x, y, body.w, 24}, "Use a folder I already have", setup_choice == 0)) setup_choice = 0;
+        if (ctx.textField(ui::id("su.havepath"), have_field, setup_have, setup_focus == 1)) {
+            setup_focus = 0;
+            countSetupFolder();
+        }
+        if (ctx.button(ui::id("su.browse"), {have_field.x + field_w + 8, have_field.y, 102, 26}, "Browse...")) {
+            std::string path;
+            if (nativePickFolder(path)) {
+                setup_have = path;
+                setup_choice = 0;
+                countSetupFolder();
+            }
+        }
+        if (setup_choice == 0 && !setup_have.empty() && setup_counted == setup_have) {
+            char line[96];
+            if (setup_games < 0) std::snprintf(line, sizeof line, "Folder not found.");
+            else if (setup_games == 0) std::snprintf(line, sizeof line, "No games in this folder yet.");
+            else if (setup_saves > 0)
+                std::snprintf(line, sizeof line, "%d game%s and %d save%s found.", setup_games, setup_games == 1 ? "" : "s",
+                              setup_saves, setup_saves == 1 ? "" : "s");
+            else std::snprintf(line, sizeof line, "%d game%s found.", setup_games, setup_games == 1 ? "" : "s");
+            ctx.label({have_field.x, have_field.y + 30, field_w, 20}, line);
+        }
+        if (ctx.radio(ui::id("su.new"), {body.x, y + 86, body.w, 24}, "Make a new folder", setup_choice == 1)) setup_choice = 1;
+        ctx.textField(ui::id("su.newpath"), new_field, setup_new, setup_focus == 2);
+        if (ctx.button(ui::id("su.change"), {new_field.x + field_w + 8, new_field.y, 102, 26}, "Change...")) {
+            std::string path;
+            if (nativePickFolder(path)) {
+                setup_new = (fs::path(path) / "Games").string();
+                setup_choice = 1;
+            }
+        }
+        if ((setup_choice == 0 && setup_have.empty()) || (setup_choice == 1 && setup_new.empty())) problem = "pick";
+        break;
+    }
+    case 2: optionsPage(0, body); break;
+    case 3: optionsPage(1, body); break;
+    default: optionsPage(2, body); break;
+    }
+
+    canvas.hline(c.x - 7, c.y + c.h - 44, c.w + 14, t.shadow);
+    canvas.hline(c.x - 7, c.y + c.h - 43, c.w + 14, t.light);
+    if (setup_page >= 2 &&
+        ctx.checkbox(ui::id("su.adv"), {c.x + 4, c.y + c.h - 29, 200, 22}, "Show advanced settings", edit.show_advanced))
+        binding = -1;
+    const int by = c.y + c.h - 32;
+    const bool back = ctx.button(ui::id("su.back"), {c.x + c.w - 288, by, 88, 28}, "< Back", setup_page > 0);
+    const bool next = ctx.button(ui::id("su.next"), {c.x + c.w - 196, by, 88, 28}, setup_page == last ? "Finish" : "Next >",
+                                 problem.empty(), true) ||
+                      (binding < 0 && setup_page < 2 && problem.empty() && ctx.in.key(SDLK_RETURN));
+    const bool cancel = ctx.button(ui::id("su.cancel"), {c.x + c.w - 90, by, 88, 28}, "Cancel") || close ||
+                        (binding < 0 && ctx.in.key(SDLK_ESCAPE));
+    if (back && setup_page > 0) {
+        --setup_page;
+        binding = -1;
+    }
+    if (cancel) {
+        binding = -1;
+        dialog = Dialog::None;
+        settings.save(settings_file);
+        return;
+    }
+    if (!next) return;
+    if (setup_page == 1) {
+        setup_focus = 0;
+        if (setup_choice == 0) {
+            countSetupFolder();
+            if (setup_games < 0) return;
+        }
+    }
+    if (setup_page < last) {
+        ++setup_page;
+        return;
+    }
+
+    std::string folder = setup_choice == 0 ? setup_have : setup_new;
+    if (setup_choice == 1) {
+        std::error_code ec;
+        fs::create_directories(folder, ec);
+        if (!fs::is_directory(folder, ec)) {
+            showMessage("Setup", "Couldn't make the folder " + folder + ".");
+            return;
+        }
+    }
+    if (!setup_custom) {
+        const bool advanced = edit.show_advanced;
+        edit = settings;
+        edit.show_advanced = advanced;
+    }
+    edit.rom_folders = {folder};
+    settings = edit;
+    binding = -1;
+    dialog = Dialog::None;
+    applySettings();
+    settings.save(settings_file);
+    refreshLibrary();
+    filter.clear();
+}
+
+void App::openFolder(const std::string& path) {
+#ifdef _WIN32
+    ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+    std::error_code ec;
+    const std::string url = "file://" + fs::absolute(path, ec).string();
+    SDL_OpenURL(url.c_str());
+#endif
+}
 
 bool App::nativeOpenFile(std::string& out) {
 #ifdef _WIN32
@@ -1115,7 +2044,7 @@ bool App::nativeOpenFile(std::string& out) {
     OPENFILENAMEA ofn{};
     ofn.lStructSize = sizeof ofn;
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = "SNES ROMs (*.sfc, *.smc)\0*.sfc;*.smc;*.swc;*.fig;*.bs\0All files\0*.*\0";
+    ofn.lpstrFilter = "SNES ROMs (*.sfc, *.smc)\0*.sfc;*.smc;*.swc;*.fig;*.st;*.bs\0All files\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrTitle = "Open ROM";

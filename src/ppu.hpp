@@ -1,14 +1,16 @@
-// Picture processing: VRAM/OAM/CGRAM, the $2100-$213F registers and a
-// scanline renderer covering modes 0-7, offset-per-tile, mosaic, windows,
-// color math, hi-res and pseudo hi-res.
+// Picture processing: VRAM/OAM/CGRAM, the $2100-$213F registers and the
+// renderer (modes 0-7, offset-per-tile, mosaic, windows, color math, hi-res).
 //
-// Output is a 512x240 ARGB frame. Low-res lines are written with every
-// pixel doubled so the frame always has the same shape.
+// A line is drawn in pieces as the beam moves: every register write first
+// draws the pixels up to the current dot, so mid-line changes show up.
+// Output is a 512x240 ARGB frame; low-res pixels are doubled.
 
 #pragma once
 
 #include <array>
 #include <cstdint>
+
+class State;
 
 class PPU {
 public:
@@ -17,6 +19,7 @@ public:
 
     PPU();
     void reset();
+    void serialize(State& s);
 
     uint8_t read(uint8_t reg, uint8_t open_bus);
     void write(uint8_t reg, uint8_t value);
@@ -24,24 +27,27 @@ public:
     // called by the bus as the frame progresses
     void frameStart();
     void vblankStart();
-    void renderLine(int v);                       // v = 1..239
+    void lineStart(int v);                        // v = 1..239
+    void catchUp(int hclock);                     // draw up to the given master clock of the line
+    void lineEnd();
     void latchCounters(uint16_t h, uint16_t v);
     void setPAL(bool pal) { pal_mode = pal; }
 
     bool overscan() const { return setini & 0x04; }
+    bool interlace() const { return setini & 0x01; }
     int visibleLines() const { return overscan() ? 239 : 224; }
     bool lineIsHiRes(int row) const { return row >= 0 && row < kHeight && hires_rows[row]; }
     bool frameUsedHiRes() const { return frame_hires; }
     const uint32_t* frame() const { return framebuffer.data(); }
+    // 15-bit color before the brightness stage, brightness in bits 16-19
+    const uint32_t* rawFrame() const { return rawbuffer.data(); }
 
-    // user options
     void setLayerMask(uint8_t main_mask, uint8_t sub_mask) { user_main = main_mask; user_sub = sub_mask; }
     uint8_t layerMaskMain() const { return user_main; }
     uint8_t layerMaskSub() const { return user_sub; }
     void setSpriteLimit(bool on) { sprite_limit = on; }
     void setColorMath(bool on) { color_math_on = on; }
 
-    // inspection
     const uint8_t* vramBytes() const { return reinterpret_cast<const uint8_t*>(vram.data()); }
     const uint16_t* vramWords() const { return vram.data(); }
     const uint16_t* cgramWords() const { return cgram.data(); }
@@ -66,6 +72,10 @@ public:
 
     static uint32_t toARGB(uint16_t bgr);
 
+    // with drawing off, lines are only scanned for the sprite flags
+    void setRendering(bool on) { render_on = on; }
+    bool rendering() const { return render_on; }
+
 private:
     struct Background {
         uint16_t map_base = 0;      // word address
@@ -85,10 +95,10 @@ private:
     std::array<uint16_t, 256> cgram{};
     std::array<uint8_t, 544> oam{};
     std::array<uint32_t, kWidth * kHeight> framebuffer{};
+    std::array<uint32_t, kWidth * kHeight> rawbuffer{};
     std::array<bool, kHeight> hires_rows{};
     bool frame_hires = false;
 
-    // registers
     uint8_t display = 0x80;
     uint8_t obsel = 0;
     uint16_t oam_base = 0;          // word address from $2102/3
@@ -118,7 +128,6 @@ private:
     int32_t mpy = 0;
     uint8_t ppu1_bus = 0, ppu2_bus = 0;
 
-    // counters
     uint16_t latched_h = 0, latched_v = 0;
     bool counter_latched = false;
     bool hcount_high = false, vcount_high = false;
@@ -128,28 +137,31 @@ private:
     bool stat_time_over = false, stat_range_over = false;
     int mosaic_origin = 1;
 
-    // options
     uint8_t user_main = 0x1F, user_sub = 0x1F;
     bool sprite_limit = true;
     bool color_math_on = true;
+    bool render_on = true;
 
     // line scratch
+    int cur_line = 0;
+    int cur_x = 0;
+    bool line_active = false;
     std::array<Layer, 5> line{};
     std::array<std::array<uint8_t, 256>, 6> window_mask{};
 
-    // helpers
     bool vramWritable() const { return (display & 0x80) || in_vblank; }
     uint16_t vramMapped() const;
     void vramIncrement(bool high);
     void writeOAM(uint8_t value);
     uint8_t readOAM();
 
-    void buildWindows();
-    void drawBackground(int n, int bpp, int v, bool hires);
-    void drawMode7(int v);
-    void drawSprites(int v);
+    void buildWindows(int x0, int x1);
+    void drawBackground(int n, int bpp, int v, bool hires, int x0, int x1);
+    void drawMode7(int v, int x0, int x1);
+    void drawSprites(int v, bool draw);
     uint16_t mapEntry(int n, int tx, int ty) const;
     int zOrder(int layer, int prio) const;
-    void compose(int v, bool hires, bool pseudo);
+    void compose(int v, bool hires, bool pseudo, int x0, int x1);
+    void renderSegment(int x0, int x1);
     uint16_t blend(uint16_t main, uint16_t sub, bool subtract, bool half) const;
 };

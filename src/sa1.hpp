@@ -13,11 +13,14 @@
 #include <cstdint>
 #include <vector>
 
+class State;
+
 class SA1 {
 public:
     SA1(const uint8_t* rom, std::size_t rom_size, std::vector<uint8_t>& bwram);
 
     void reset();
+    void serialize(State& s);
     void run(int64_t master_clocks);
 
     bool snesRead(uint32_t address, uint8_t& value);
@@ -89,7 +92,6 @@ private:
     uint32_t vda = 0;
     unsigned vbit = 0;
 
-    // shared helpers
     std::size_t romOffset(uint8_t bank, uint16_t addr) const;
     uint8_t romByte(std::size_t offset) const;
     uint8_t bwByte(std::size_t offset) const;

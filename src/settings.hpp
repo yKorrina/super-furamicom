@@ -26,7 +26,10 @@ struct ButtonInfo {
 constexpr int kButtonCount = 12;
 const std::array<ButtonInfo, kButtonCount>& buttonTable();
 
-enum Hotkey { HotPause, HotFastForward, HotReset, HotScreenshot, HotFullscreen, HotVisualizer, HotManipulator, HotCount };
+enum Hotkey {
+    HotPause, HotFastForward, HotRewind, HotReset, HotSaveState, HotLoadState, HotNextSlot,
+    HotScreenshot, HotFullscreen, HotVisualizer, HotManipulator, HotCount
+};
 
 struct HotkeyInfo {
     const char* name;
@@ -38,22 +41,26 @@ const std::array<HotkeyInfo, HotCount>& hotkeyTable();
 struct Settings {
     // look
     std::string theme = "Cloud";
-    int ui_scale = 1;
+    int ui_scale = 0;               // percent, 0 = follow the system setting
+    bool show_advanced = false;     // advanced rows in the settings window
 
     // video
     int aspect = 0;                 // 0 = 8:7 pixels, 1 = 4:3 stretch, 2 = square pixels
     bool integer_scale = false;
-    bool smooth = false;
+    int filter = 0;                 // 0 sharp, 1 nearest, 2 smooth
     bool vsync = true;
     bool fullscreen = false;
     bool show_fps = false;
     bool menu_in_game = true;
-    int window_w = 900, window_h = 700;
+    int window_w = 960, window_h = 720;
+    int video_out = 0;              // 0 RGB, 1 component, 2 S-Video, 3 composite
+    bool frame_delay = true;        // start each frame as late as is safe before the refresh
+    int run_ahead = 1;              // frames
 
     // audio
     bool audio = true;
     int volume = 80;                // percent
-    int latency_ms = 64;
+    int audio_ms = 24;              // sound queue depth to start from
     bool interpolation = true;
     bool echo = true;
 
@@ -66,6 +73,9 @@ struct Settings {
     int save_interval = 10;         // seconds between battery save checks
     int power_on_ram = 0;           // 0 console pattern, 1 zeros, 2 random
     bool allow_opposite = false;    // let left+right / up+down through
+    bool rewind = true;
+    int rewind_seconds = 30;
+    int state_slot = 1;
 
     // tools
     bool visualizer = false;
@@ -75,6 +85,8 @@ struct Settings {
     std::array<SDL_Scancode, kButtonCount> keys{};
     std::array<SDL_Scancode, HotCount> hotkeys{};
     bool gamepads = true;
+    int port1 = 0;                  // 0 automatic, 1 pad, 2 mouse
+    int port2 = 0;                  // 0 automatic, 1 pad, 2 mouse, 3 Super Scope, 4 multitap
 
     // library
     std::vector<std::string> rom_folders;

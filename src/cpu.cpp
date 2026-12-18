@@ -5,6 +5,7 @@
 // instead of a per-opcode guess.
 
 #include "cpu.hpp"
+#include "state.hpp"
 
 #include <cstdio>
 
@@ -108,19 +109,15 @@ void CPU::reset() {
     }
 }
 
-// --------------------------------------------------------------------------
-// Bus and stack helpers
-// --------------------------------------------------------------------------
-
 uint8_t CPU::rd(uint32_t address) {
     address &= 0xFFFFFF;
-    clocks += bus->accessClocks(address);
+    tick(bus->accessClocks(address));
     return bus->read(address);
 }
 
 void CPU::wr(uint32_t address, uint8_t value) {
     address &= 0xFFFFFF;
-    clocks += bus->accessClocks(address);
+    tick(bus->accessClocks(address));
     bus->write(address, value);
 }
 
@@ -170,10 +167,6 @@ uint16_t CPU::dpNext(uint16_t address) const {
     if (E && (D & 0xFF) == 0) return (uint16_t)((address & 0xFF00) | (uint8_t)(address + 1));
     return (uint16_t)(address + 1);
 }
-
-// --------------------------------------------------------------------------
-// Addressing modes
-// --------------------------------------------------------------------------
 
 void CPU::amImmediate(bool wide) {
     ea = ((uint32_t)PB << 16) | PC;
@@ -323,10 +316,6 @@ void CPU::storeRMW(uint16_t value, bool wide) {
     wr(ea, (uint8_t)value);
 }
 
-// --------------------------------------------------------------------------
-// ALU
-// --------------------------------------------------------------------------
-
 void CPU::setNZ(uint16_t value, bool wide) {
     P &= (uint8_t)~(kFlagN | kFlagZ);
     if (wide) {
@@ -433,10 +422,6 @@ void CPU::setIndexWidthFromFlags() {
     }
 }
 
-// --------------------------------------------------------------------------
-// Control flow
-// --------------------------------------------------------------------------
-
 void CPU::branch(bool take) {
     const int8_t rel = (int8_t)fetch();
     if (!take) return;
@@ -461,9 +446,9 @@ void CPU::interrupt(uint16_t native_vector, uint16_t emulation_vector, bool soft
     P &= (uint8_t)~kFlagD;
     PB = 0;
     const uint16_t vector = E ? emulation_vector : native_vector;
-    clocks += bus->accessClocks(vector);
+    tick(bus->accessClocks(vector));
     const uint8_t lo = bus->readVector(vector);
-    clocks += bus->accessClocks((uint16_t)(vector + 1));
+    tick(bus->accessClocks((uint16_t)(vector + 1)));
     const uint8_t hi = bus->readVector((uint16_t)(vector + 1));
     PC = (uint16_t)(lo | (hi << 8));
 }
@@ -495,10 +480,10 @@ void CPU::recordHistory(uint32_t pc_full, uint8_t opcode) {
 int CPU::step() {
     clocks = 0;
     if (!bus) return 6;
-    if (stopped) return io_clocks;
+    if (stopped) { idle(); return clocks; }
 
     if (waiting) {
-        if (!nmi_pending && !irq_line) return io_clocks;
+        if (!nmi_pending && !irq_line) { idle(); return clocks; }
         waiting = false;
         idle();
     }
@@ -519,10 +504,6 @@ int CPU::step() {
     execute(opcode);
     return clocks;
 }
-
-// --------------------------------------------------------------------------
-// Instruction decoder
-// --------------------------------------------------------------------------
 
 void CPU::execute(uint8_t op) {
     // The eight accumulator ALU instructions share one operand layout:
@@ -674,7 +655,6 @@ void CPU::execute(uint8_t op) {
     };
 
     switch (op) {
-    // ---- interrupts / misc ------------------------------------------------
     case 0x00: fetch(); interrupt(0xFFE6, 0xFFFE, true); break;   // BRK
     case 0x02: fetch(); interrupt(0xFFE4, 0xFFF4, true); break;   // COP
     case 0x42: fetch(); break;                                    // WDM
@@ -686,7 +666,6 @@ void CPU::execute(uint8_t op) {
         if (trace_enabled) log_file << "# CPU STOPPED (STP)\n";
         break;
 
-    // ---- shifts / rotates --------------------------------------------------
     case 0x0A: accumulatorOp([&](uint16_t v, bool w) { return shiftLeft(v, w, false); }); break;
     case 0x2A: accumulatorOp([&](uint16_t v, bool w) { return shiftLeft(v, w, true); }); break;
     case 0x4A: accumulatorOp([&](uint16_t v, bool w) { return shiftRight(v, w, false); }); break;
@@ -708,7 +687,6 @@ void CPU::execute(uint8_t op) {
     case 0x76: amDirectX();       rmw([&](uint16_t v, bool w) { return shiftRight(v, w, true); }); break;
     case 0x7E: amAbsoluteX(true); rmw([&](uint16_t v, bool w) { return shiftRight(v, w, true); }); break;
 
-    // ---- increment / decrement --------------------------------------------
     case 0x1A: accumulatorOp([&](uint16_t v, bool w) { uint16_t r = (uint16_t)(v + 1); if (!w) r &= 0xFF; setNZ(r, w); return r; }); break;
     case 0x3A: accumulatorOp([&](uint16_t v, bool w) { uint16_t r = (uint16_t)(v - 1); if (!w) r &= 0xFF; setNZ(r, w); return r; }); break;
     case 0xE6: amDirect();        rmw([&](uint16_t v, bool w) { uint16_t r = (uint16_t)(v + 1); if (!w) r &= 0xFF; setNZ(r, w); return r; }); break;
@@ -724,7 +702,6 @@ void CPU::execute(uint8_t op) {
     case 0xCA: incReg(X, -1); break;   // DEX
     case 0x88: incReg(Y, -1); break;   // DEY
 
-    // ---- bit tests ---------------------------------------------------------
     case 0x89: amImmediate(!m8()); bitTest(true); break;
     case 0x24: amDirect();          bitTest(false); break;
     case 0x2C: amAbsolute();        bitTest(false); break;
@@ -735,7 +712,6 @@ void CPU::execute(uint8_t op) {
     case 0x14: amDirect();   testAndSet(false); break;   // TRB
     case 0x1C: amAbsolute(); testAndSet(false); break;
 
-    // ---- index register loads / stores / compares -------------------------
     case 0xA2: amImmediate(!x8()); loadIndex(X); break;
     case 0xA6: amDirect();         loadIndex(X); break;
     case 0xAE: amAbsolute();       loadIndex(X); break;
@@ -763,7 +739,6 @@ void CPU::execute(uint8_t op) {
     case 0xC4: amDirect();         compare(Y, load(!x8()), !x8()); break;
     case 0xCC: amAbsolute();       compare(Y, load(!x8()), !x8()); break;
 
-    // ---- branches ----------------------------------------------------------
     case 0x10: branch(!(P & kFlagN)); break;
     case 0x30: branch((P & kFlagN) != 0); break;
     case 0x50: branch(!(P & kFlagV)); break;
@@ -780,7 +755,6 @@ void CPU::execute(uint8_t op) {
         break;
     }
 
-    // ---- jumps and calls ---------------------------------------------------
     case 0x4C: PC = fetch16(); break;                  // JMP abs
     case 0x5C: {                                       // JML long
         const uint16_t target = fetch16();
@@ -877,7 +851,6 @@ void CPU::execute(uint8_t op) {
         break;
     }
 
-    // ---- stack -------------------------------------------------------------
     case 0x48: pushReg(A, !m8()); break;               // PHA
     case 0xDA: pushReg(X, !x8()); break;               // PHX
     case 0x5A: pushReg(Y, !x8()); break;               // PHY
@@ -944,7 +917,6 @@ void CPU::execute(uint8_t op) {
         break;
     }
 
-    // ---- flags -------------------------------------------------------------
     case 0x18: setFlag(kFlagC, false); break;
     case 0x38: setFlag(kFlagC, true); break;
     case 0x58: setFlag(kFlagI, false); break;
@@ -979,7 +951,6 @@ void CPU::execute(uint8_t op) {
         break;
     }
 
-    // ---- register transfers ------------------------------------------------
     case 0xAA: transferToIndex(X, A); break;           // TAX
     case 0xA8: transferToIndex(Y, A); break;           // TAY
     case 0xBA: transferToIndex(X, S); break;           // TSX
@@ -1005,7 +976,6 @@ void CPU::execute(uint8_t op) {
         setNZ(A & 0xFF, false);
         break;
 
-    // ---- block moves -------------------------------------------------------
     case 0x44: blockMove(-1); break;                   // MVP
     case 0x54: blockMove(1); break;                    // MVN
 
@@ -1013,4 +983,8 @@ void CPU::execute(uint8_t op) {
         idle();
         break;
     }
+}
+
+void CPU::serialize(State& s) {
+    s.all(A, X, Y, S, D, PC, PB, DB, P, E, nmi_pending, irq_line, waiting, stopped, io_clocks);
 }

@@ -25,9 +25,11 @@ bool ToolWindow::open(const std::string& title, int w, int h, SDL_Window* beside
         if (SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(beside), &usable) == 0 && x + w > usable.x + usable.w)
             x = std::max(usable.x, usable.x + usable.w - w);
     }
+    w = (int)(w * scale);
+    h = (int)(h * scale);
     window = SDL_CreateWindow(title.c_str(), x, y, w, h, SDL_WINDOW_RESIZABLE);
     if (!window) return false;
-    SDL_SetWindowMinimumSize(window, 480, 320);
+    SDL_SetWindowMinimumSize(window, (int)(480 * scale), (int)(320 * scale));
     if (SDL_Surface* icon = SDL_CreateRGBSurfaceWithFormatFrom((void*)kIcon32, 32, 32, 32, 32 * 4, SDL_PIXELFORMAT_ARGB8888)) {
         SDL_SetWindowIcon(window, icon);
         SDL_FreeSurface(icon);
@@ -54,27 +56,28 @@ void ToolWindow::close() {
 bool ToolWindow::handleEvent(const SDL_Event& e) {
     if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE) return false;
     if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE && !ctx.popupOpen()) return false;
-    ctx.in.feed(e, 1);
+    ctx.in.feed(e, scale);
     return true;
 }
 
 void ToolWindow::beginDraw() {
     int w = 0, h = 0;
     SDL_GetRendererOutputSize(renderer, &w, &h);
-    if (w != canvas.width() || h != canvas.height()) canvas.resize(w, h);
+    if (scale != canvas.scale()) canvas.setScale(scale);
+    if (w != canvas.pixelWidth() || h != canvas.pixelHeight()) canvas.resize(w, h);
     ctx.beginFrame();
 }
 
 void ToolWindow::present() {
     ctx.endFrame();
     ctx.in.beginFrame();
-    if (!texture || tex_w != canvas.width() || tex_h != canvas.height()) {
+    if (!texture || tex_w != canvas.pixelWidth() || tex_h != canvas.pixelHeight()) {
         if (texture) SDL_DestroyTexture(texture);
-        texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, canvas.width(), canvas.height());
-        tex_w = canvas.width();
-        tex_h = canvas.height();
+        tex_w = canvas.pixelWidth();
+        tex_h = canvas.pixelHeight();
+        texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h);
     }
-    SDL_UpdateTexture(texture, nullptr, canvas.data(), canvas.width() * 4);
+    SDL_UpdateTexture(texture, nullptr, canvas.data(), tex_w * 4);
     SDL_RenderClear(renderer);
     SDL_RenderCopy(renderer, texture, nullptr, nullptr);
     SDL_RenderPresent(renderer);

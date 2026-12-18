@@ -1,4 +1,5 @@
 #include "spc700.hpp"
+#include "state.hpp"
 
 static const char* const kMnemonics[256] = {
     "NOP","TCALL0","SET1","BBS","OR","OR","OR","OR","OR","OR","OR1","ASL","ASL","PUSH","TSET1","BRK",
@@ -98,7 +99,6 @@ void SPC700::execute(uint8_t op) {
     const uint8_t lo = op & 0x0F;
     const uint8_t hi = op >> 4;
 
-    // ---- the OR/AND/EOR/CMP/ADC/SBC block (rows 0-B, columns 4-9) ----
     if (op < 0xC0 && lo >= 4 && lo <= 9) {
         const int k = op >> 5;
         const bool odd = hi & 1;
@@ -136,7 +136,6 @@ void SPC700::execute(uint8_t op) {
         return;
     }
 
-    // ---- MOV A <-> memory (rows C-F, columns 4-7) ----
     if (op >= 0xC0 && lo >= 4 && lo <= 7) {
         const bool odd = hi & 1;
         uint16_t address = 0;
@@ -155,7 +154,6 @@ void SPC700::execute(uint8_t op) {
         return;
     }
 
-    // ---- columns 1-3: TCALL, SET1/CLR1, BBS/BBC ----
     if (lo == 1) {                                             // TCALL n
         idle();
         idle();
@@ -184,7 +182,6 @@ void SPC700::execute(uint8_t op) {
         return;
     }
 
-    // ---- branches (column 0, odd rows) ----
     if (lo == 0 && (hi & 1)) {
         bool take = false;
         switch (hi >> 1) {
@@ -202,7 +199,6 @@ void SPC700::execute(uint8_t op) {
     }
 
     switch (op) {
-    // ---- flag and misc single-byte ops ----
     case 0x00: idle(); break;                                  // NOP
     case 0x20: idle(); flag(P, false); break;                  // CLRP
     case 0x40: idle(); flag(P, true); break;                   // SETP
@@ -217,7 +213,6 @@ void SPC700::execute(uint8_t op) {
         stopped = true;
         break;
 
-    // ---- read-modify-write on memory ----
     case 0x0B: case 0x2B: case 0x4B: case 0x6B: case 0x8B: case 0xAB: {   // dp
         const uint8_t d = fetch();
         const int kind = (op == 0x8B) ? 4 : (op == 0xAB) ? 5 : (op >> 5);
@@ -247,7 +242,6 @@ void SPC700::execute(uint8_t op) {
     case 0xDC: idle(); r.y = shift(4, r.y); break;
     case 0xFC: idle(); r.y = shift(5, r.y); break;
 
-    // ---- index register compares ----
     case 0xC8: alu(3, r.x, fetch()); break;
     case 0x3E: alu(3, r.x, rdDP(fetch())); break;
     case 0x1E: alu(3, r.x, rd(fetchWord())); break;
@@ -255,7 +249,6 @@ void SPC700::execute(uint8_t op) {
     case 0x7E: alu(3, r.y, rdDP(fetch())); break;
     case 0x5E: alu(3, r.y, rd(fetchWord())); break;
 
-    // ---- moves ----
     case 0xE8: r.a = nz(fetch()); break;
     case 0xCD: r.x = nz(fetch()); break;
     case 0x8D: r.y = nz(fetch()); break;
@@ -293,7 +286,6 @@ void SPC700::execute(uint8_t op) {
         break;
     }
 
-    // ---- 16-bit ops ----
     case 0xBA: {                                               // MOVW YA,dp
         const uint8_t d = fetch();
         r.a = rdDP(d);
@@ -347,7 +339,6 @@ void SPC700::execute(uint8_t op) {
         break;
     }
 
-    // ---- multiply / divide / decimal ----
     case 0xCF: {                                               // MUL YA
         for (int i = 0; i < 8; ++i) idle();
         const uint16_t prod = (uint16_t)(r.y * r.a);
@@ -395,7 +386,6 @@ void SPC700::execute(uint8_t op) {
         break;
     }
 
-    // ---- bit ops on mem.bit ----
     case 0x0A: case 0x2A: case 0x4A: case 0x6A: case 0x8A: case 0xAA: {
         const uint16_t w = fetchWord();
         const bool bit = (rd(w & 0x1FFF) >> (w >> 13)) & 1;
@@ -436,7 +426,6 @@ void SPC700::execute(uint8_t op) {
         break;
     }
 
-    // ---- compare-and-branch / decrement-and-branch ----
     case 0x2E: {                                               // CBNE dp,rel
         const uint8_t d = fetch();
         const uint8_t v = rdDP(d);
@@ -467,7 +456,6 @@ void SPC700::execute(uint8_t op) {
     }
     case 0x2F: branch(true); break;                            // BRA
 
-    // ---- jumps, calls, returns ----
     case 0x5F: r.pc = fetchWord(); break;                      // JMP abs
     case 0x1F: {                                               // JMP [abs+X]
         const uint16_t a = (uint16_t)(fetchWord() + r.x);
@@ -516,7 +504,6 @@ void SPC700::execute(uint8_t op) {
         break;
     }
 
-    // ---- stack ----
     case 0x0D: idle(); push(r.psw); idle(); break;
     case 0x2D: idle(); push(r.a); idle(); break;
     case 0x4D: idle(); push(r.x); idle(); break;
@@ -530,4 +517,8 @@ void SPC700::execute(uint8_t op) {
         idle();                                                // every opcode is covered above
         break;
     }
+}
+
+void SPC700::serialize(State& s) {
+    s.all(r, stopped);
 }

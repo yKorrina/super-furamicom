@@ -1,4 +1,5 @@
 #include "sa1.hpp"
+#include "state.hpp"
 
 #include "mirror.hpp"
 
@@ -39,8 +40,6 @@ void SA1::reset() {
     vda = 0;
     vbit = 0;
 }
-
-// ---------------------------------------------------------------- memory
 
 std::size_t SA1::romOffset(uint8_t bank, uint16_t addr) const {
     if (!(bank & 0x40)) {
@@ -96,8 +95,6 @@ void SA1::iramWrite(uint16_t offset, uint8_t v, bool from_snes) {
     if (!((mask >> (offset >> 8)) & 1)) return;
     iram[offset] = v;
 }
-
-// ---------------------------------------------------------------- SNES side
 
 bool SA1::snesRead(uint32_t address, uint8_t& value) {
     const uint8_t bank = (uint8_t)(address >> 16);
@@ -162,8 +159,6 @@ bool SA1::snesIRQ() const {
     return ((sfr_flags & 0x80) && (sie & 0x80)) || ((sfr_flags & 0x20) && (sie & 0x20));
 }
 
-// ---------------------------------------------------------------- SA-1 side
-
 uint8_t SA1::Bus::read(uint32_t address) { return sa1.sa1Read(address); }
 void SA1::Bus::write(uint32_t address, uint8_t value) { sa1.sa1Write(address, value); }
 
@@ -223,8 +218,6 @@ void SA1::sa1Write(uint32_t address, uint8_t value) {
     if (bank >= 0x40 && bank < 0x50) bwWrite(((std::size_t)(bank & 0x0F) << 16) | a, value, false);
     else if (bank >= 0x60 && bank < 0x70) bitmapWrite(((std::size_t)(bank & 0x0F) << 16) | a, value);
 }
-
-// ---------------------------------------------------------------- registers
 
 uint8_t SA1::readRegister(uint16_t addr, bool from_snes) {
     switch (addr) {
@@ -346,8 +339,6 @@ void SA1::writeRegister(uint16_t addr, uint8_t v, bool from_snes) {
         break;
     }
 }
-
-// ---------------------------------------------------------------- units
 
 void SA1::startCPU() {
     cpu.reset();
@@ -478,4 +469,13 @@ void SA1::run(int64_t master_clocks) {
         updateCPUInterrupts();
         budget -= cpu.step();
     }
+}
+
+void SA1::serialize(State& s) {
+    s.tag("SA1 ");
+    s.all(iram, budget, ccnt, sie, scnt, cie, sfr_flags, cfr_flags, crv, cnv, civ, snv, siv, prev_nmi);
+    s.all(tmc, hcnt, vcnt, timer_h, timer_v, timer_clock, latched_h, latched_v);
+    s.all(mmc, bmaps, bmap, sbwe, cbwe, bwpa, siwp, ciwp);
+    s.all(dcnt, cdma, sda, dda, dtc, bbf, brf, brf_row, brf_tile, mcnt, ma, mb, mr, overflow, vbd, vda, vbit);
+    cpu.serialize(s);
 }

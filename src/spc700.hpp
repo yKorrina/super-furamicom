@@ -7,6 +7,8 @@
 
 #include <cstdint>
 
+class State;
+
 class SPC700Bus {
 public:
     virtual ~SPC700Bus() = default;
@@ -26,6 +28,7 @@ public:
 
     void connectBus(SPC700Bus* b) { bus = b; }
     void reset();
+    void serialize(State& s);
 
     // Runs one instruction and returns the number of SMP cycles it took.
     int step();

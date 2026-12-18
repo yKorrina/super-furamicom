@@ -1,18 +1,17 @@
-// NEC uPD77C25 programmed as the DSP-1 math coprocessor.
-//
-// The real chip runs microcode; here each command is evaluated directly
-// with double precision and rounded back to the chip's 16-bit formats.
-// Results can differ from hardware in the last bit or two, which games
-// don't notice.
+// DSP-1 commands evaluated directly, used when no dsp1b.rom is available.
+// Results can differ from the real chip in the last bit or two.
 
 #pragma once
 
 #include <array>
 #include <cstdint>
 
+class State;
+
 class DSP1 {
 public:
     void reset();
+    void serialize(State& s);
 
     uint8_t readData();
     void writeData(uint8_t value);
@@ -22,7 +21,7 @@ public:
     uint32_t commandsRun() const { return command_count; }
 
 private:
-    enum State : uint8_t { WaitCommand, ReadParams, WriteResults };
+    enum Stage : uint8_t { WaitCommand, ReadParams, WriteResults };
     enum : uint8_t { RQM = 0x80, DRS = 0x10, DRC = 0x04 };
 
     struct Matrix { double m[3][3] = {}; };
@@ -41,7 +40,7 @@ private:
         double sec_azs = 1;
     };
 
-    State state = WaitCommand;
+    Stage state = WaitCommand;
     uint8_t status = RQM;
     uint16_t dr = 0x0080;
     uint8_t command = 0;

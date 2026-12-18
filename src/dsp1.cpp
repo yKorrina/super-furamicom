@@ -1,4 +1,5 @@
 #include "dsp1.hpp"
+#include "state.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -203,8 +204,6 @@ void DSP1::inverse(int16_t c, int16_t e, int16_t& oc, int16_t& oe) const {
     oe = (int16_t)exp;
 }
 
-// ---- projection set-up shared by Raster / Project / Target ----
-
 void DSP1::parameter() {
     const double fx = in[0], fy = in[1], fz = in[2];
     const double lfe = in[3];
@@ -279,8 +278,6 @@ void DSP1::target() {
     out[1] = clip(v.ground_y - across * v.sin_aas + along * v.cos_aas);
 }
 
-// ---- matrices ----
-
 void DSP1::attitude(Matrix& m) {
     const double s = (double)(in[0] >> 1);               // the chip halves the scale first
     const double sz = std::sin(radians(in[1])), cz = std::cos(radians(in[1]));
@@ -342,4 +339,9 @@ void DSP1::polar() {
     out[0] = clip(x);
     out[1] = clip(ny);
     out[2] = clip(fz);
+}
+
+void DSP1::serialize(State& s) {
+    s.tag("DSP1");
+    s.all(state, status, dr, command, command_count, frozen, in, out, in_count, in_needed, out_pos, out_count, mat, view);
 }

@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 
+class State;
+
 class SuperFX {
 public:
     enum class Chip : uint8_t { MarioChip, GSU1, GSU2 };
@@ -20,6 +22,7 @@ public:
         uint64_t stops = 0;
         uint64_t plots = 0;
         uint64_t cache_misses = 0;
+        uint64_t bus_waits = 0;
         uint16_t last_start_pc = 0;
         uint8_t last_start_bank = 0;
     };
@@ -27,6 +30,7 @@ public:
     SuperFX(Chip chip, const uint8_t* rom, std::size_t rom_size, uint8_t* ram, std::size_t ram_size);
 
     void reset();
+    void serialize(State& s);
     void run(int64_t master_clocks);
     // 100 = real speed; higher values let 3D games reach better frame rates
     void setSpeedPercent(int percent) { speed_percent = percent < 100 ? 100 : percent; }
@@ -42,7 +46,6 @@ public:
     // SNES reads of ROM while the GSU owns it see this vector pattern instead.
     static uint8_t busyVectorByte(uint32_t address);
 
-    // inspection
     Chip chip() const { return model; }
     const char* chipName() const;
     uint16_t reg(int n) const { return r[n & 15]; }
@@ -64,6 +67,7 @@ private:
         Zf = 1 << 1, CY = 1 << 2, Sf = 1 << 3, OV = 1 << 4, GO = 1 << 5, RR = 1 << 6,
         ALT1 = 1 << 8, ALT2 = 1 << 9, IL = 1 << 10, IH = 1 << 11, Bf = 1 << 12, IRQ = 1 << 15,
     };
+    static constexpr uint8_t RAN = 0x08, RON = 0x10;      // SCMR: bus belongs to the GSU
 
     Chip model;
     const uint8_t* rom;
@@ -110,6 +114,8 @@ private:
     void writeRAMWord(uint16_t address, uint16_t value);
     void waitROM();
     void reloadROMBuffer();
+    bool busReady() const;
+    static constexpr int64_t kRomPending = INT64_MIN;
     uint8_t fetchCode();
     uint8_t operand();
     void flushCache() { cache_valid = 0; }

@@ -1,4 +1,5 @@
 #include "bus.hpp"
+#include "state.hpp"
 
 #include "apu.hpp"
 #include "cartridge.hpp"
@@ -11,7 +12,7 @@ namespace {
 
 constexpr int kLineClocks = 1364;
 constexpr int kRefreshPoint = 538;     // DRAM refresh steals 40 clocks here
-constexpr int kRenderPoint = 1088;     // the line is drawn as HBlank begins
+constexpr int kRenderPoint = 1100;
 constexpr int kHDMAPoint = 1104;
 constexpr int kVIRQPoint = 10;
 
@@ -57,6 +58,7 @@ void Bus::resetRegisters() {
     wram_addr = 0;
     mdr = 0;
     h = 0;
+    event_at = 0;
     v = 0;
     stall = 0;
     frames = 0;
@@ -71,8 +73,9 @@ void Bus::resetRegisters() {
     wrio = 0xFF;
     fast_rom = false;
     hdma_enable = 0;
+    dma_pending = 0;
     for (auto& c : channels) c = DMAChannel{};
-    shift = {};
+    for (auto& p : ports) p.reset();
     auto_read = {};
     strobe = false;
     visible_lines = 224;
@@ -81,8 +84,6 @@ void Bus::resetRegisters() {
 void Bus::setPAL(bool pal) {
     lines_per_frame = pal ? 312 : 262;
 }
-
-// ---------------------------------------------------------------- decoding
 
 int Bus::accessClocks(uint32_t address) const {
     const uint8_t bank = (uint8_t)(address >> 16);
@@ -157,11 +158,9 @@ uint8_t Bus::peek(uint32_t address) {
     if (!(bank & 0x40) && a < 0x2000) return wram[a];
     if (!(bank & 0x40) && a >= 0x2000 && a < 0x6000) return 0;    // don't poke I/O from a viewer
     uint8_t value = 0;
-    if (cartridge) cartridge->read(address, value);
+    if (cartridge && !cartridge->volatileAt(address)) cartridge->read(address, value);
     return value;
 }
-
-// ---------------------------------------------------------------- B bus
 
 uint8_t Bus::readB(uint8_t reg) {
     if (reg < 0x40) {
@@ -185,6 +184,7 @@ uint8_t Bus::readB(uint8_t reg) {
 
 void Bus::writeB(uint8_t reg, uint8_t value) {
     if (reg < 0x40) {
+        ppu.catchUp(h);
         ppu.write(reg, value);
         return;
     }
@@ -220,16 +220,9 @@ void Bus::writeA(uint32_t address, uint8_t value) {
     write(address, value);
 }
 
-// ---------------------------------------------------------------- CPU I/O
-
 uint8_t Bus::readIO(uint16_t a) {
-    if (a == 0x4016 || a == 0x4017) {
-        const int port = a & 1;
-        const uint8_t bit = (shift[port] >> 15) & 1;
-        if (!strobe) shift[port] = (uint16_t)((shift[port] << 1) | 1);
-        else shift[port] = pads[port];
-        return port ? (uint8_t)((mdr & 0xE0) | 0x1C | bit) : (uint8_t)((mdr & 0xFC) | bit);
-    }
+    if (a == 0x4016) return (uint8_t)((mdr & 0xFC) | ports[0].clock(wrio & 0x40));
+    if (a == 0x4017) return (uint8_t)((mdr & 0xE0) | 0x1C | ports[1].clock(wrio & 0x80));
     if (a >= 0x4300 && a < 0x4380) {
         const DMAChannel& c = channels[(a >> 4) & 7];
         switch (a & 0x0F) {
@@ -273,16 +266,19 @@ uint8_t Bus::readIO(uint16_t a) {
     case 0x4219: return (uint8_t)(auto_read[0] >> 8);
     case 0x421A: return (uint8_t)auto_read[1];
     case 0x421B: return (uint8_t)(auto_read[1] >> 8);
-    case 0x421C: case 0x421D: case 0x421E: case 0x421F: return 0;
+    case 0x421C: return (uint8_t)auto_read[2];
+    case 0x421D: return (uint8_t)(auto_read[2] >> 8);
+    case 0x421E: return (uint8_t)auto_read[3];
+    case 0x421F: return (uint8_t)(auto_read[3] >> 8);
     default: return mdr;
     }
 }
 
 void Bus::writeIO(uint16_t a, uint8_t value) {
     if (a == 0x4016) {
-        const bool was = strobe;
         strobe = value & 1;
-        if (strobe || was) shift = pads;                  // latch on either edge while held
+        ports[0].strobe(strobe);
+        ports[1].strobe(strobe);
         return;
     }
     if (a >= 0x4300 && a < 0x4380) {
@@ -308,6 +304,7 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
     case 0x4200: {
         const bool nmi_was = irq_control & 0x80;
         irq_control = value;
+        event_at = 0;
         if (!(value & 0x30)) irq_flag = false;
         if (!nmi_was && (value & 0x80) && nmi_flag) nmi_edge = true;   // enabling NMI mid-VBlank fires it
         break;
@@ -332,8 +329,8 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
             product = (uint16_t)(dividend % value);
         }
         break;
-    case 0x4207: htime = (uint16_t)((htime & 0x100) | value); break;
-    case 0x4208: htime = (uint16_t)((htime & 0x0FF) | ((value & 1) << 8)); break;
+    case 0x4207: htime = (uint16_t)((htime & 0x100) | value); event_at = 0; break;
+    case 0x4208: htime = (uint16_t)((htime & 0x0FF) | ((value & 1) << 8)); event_at = 0; break;
     case 0x4209: vtime = (uint16_t)((vtime & 0x100) | value); break;
     case 0x420A: vtime = (uint16_t)((vtime & 0x0FF) | ((value & 1) << 8)); break;
     case 0x420B: runDMA(value); break;
@@ -343,21 +340,23 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
     }
 }
 
-// ---------------------------------------------------------------- DMA
-
 void Bus::runDMA(uint8_t mask) {
     if (!mask) return;
-    stall += 8;
+    dma_pending = mask;
+    advance(8);
     for (int n = 0; n < 8; ++n) {
-        if (!(mask & (1 << n))) continue;
+        if (!(dma_pending & (1 << n))) continue;
         DMAChannel& c = channels[n];
         const int mode = c.control & 7;
         const bool to_a = c.control & 0x80;
         const bool fixed = c.control & 0x08;
         const int step = (c.control & 0x10) ? -1 : 1;
-        stall += 8;
+        advance(8);
+        if (cartridge && !to_a) cartridge->dmaBegin(n, (uint32_t)c.a_bank << 16 | c.a_addr);
         int i = 0;
         do {
+            advance(8);
+            if (!(dma_pending & (1 << n))) break;
             const uint8_t reg = (uint8_t)(c.bbus + kPattern[mode][i & 3]);
             const uint32_t addr = ((uint32_t)c.a_bank << 16) | c.a_addr;
             if (to_a) writeA(addr, readB(reg));
@@ -365,14 +364,20 @@ void Bus::runDMA(uint8_t mask) {
             if (!fixed) c.a_addr = (uint16_t)(c.a_addr + step);
             --c.count;
             ++i;
-            stall += 8;
         } while (c.count != 0);
+        if (cartridge && !to_a) cartridge->dmaEnd(n);
+        dma_pending &= (uint8_t)~(1 << n);
     }
+    dma_pending = 0;
 }
 
 void Bus::hdmaInit() {
-    for (auto& c : channels) c.finished = true;
+    for (auto& c : channels) {
+        c.finished = false;
+        c.do_transfer = false;
+    }
     if (!hdma_enable) return;
+    dma_pending &= (uint8_t)~hdma_enable;
     stall += 18;
     for (int n = 0; n < 8; ++n) {
         if (!(hdma_enable & (1 << n))) continue;
@@ -396,6 +401,7 @@ void Bus::hdmaLine() {
     for (int n = 0; n < 8; ++n) {
         DMAChannel& c = channels[n];
         if (!(hdma_enable & (1 << n)) || c.finished) continue;
+        dma_pending &= (uint8_t)~(1 << n);
         any = true;
         stall += 8;
         const bool indirect = c.control & 0x40;
@@ -426,8 +432,6 @@ void Bus::hdmaLine() {
     if (any) stall += 18;
 }
 
-// ---------------------------------------------------------------- timing
-
 int Bus::irqPoint() const {
     switch ((irq_control >> 4) & 3) {
     case 1: case 3: return htime < 340 ? htime * 4 + 14 : -1;
@@ -445,12 +449,13 @@ void Bus::startVBlank() {
     nmi_flag = true;
     if (irq_control & 0x80) nmi_edge = true;
     ppu.vblankStart();
-    if (irq_control & 1) {
-        auto_read = pads;
-        shift = {0xFFFF, 0xFFFF};
-    }
     frame_ready = true;
     ++frames;
+}
+
+void Bus::attach(Cartridge* cart) {
+    cartridge = cart;
+    clocked_cart = cart && cart->clocked() ? cart : nullptr;
 }
 
 void Bus::startFrame() {
@@ -471,7 +476,7 @@ void Bus::handleEvent(int point) {
         stall += 40;
         break;
     case kRenderPoint:
-        if (v >= 1 && v <= visible_lines) ppu.renderLine(v);
+        ppu.lineEnd();
         break;
     case kHDMAPoint:
         if (v <= visible_lines) hdmaLine();
@@ -481,33 +486,92 @@ void Bus::handleEvent(int point) {
         ++v;
         apu.sync();
         if (v == visible_lines + 1) startVBlank();
+        // automatic joypad reading takes about three lines; the result shows up when it's done
+        if (v == visible_lines + 4 && (irq_control & 1)) autoRead();
+        scopeCheck();
         if (v >= lines_per_frame) {
             v = 0;
             startFrame();
         }
+        if (v >= 1 && v <= visible_lines) ppu.lineStart(v);
         break;
     default:
         break;
     }
 }
 
-int Bus::advance(int clocks) {
+int Bus::nextEvent() const {
+    int next = kLineClocks;
+    const auto consider = [&](int p) { if (p > h && p < next) next = p; };
+    consider(kRefreshPoint);
+    consider(kRenderPoint);
+    consider(kHDMAPoint);
+    consider(irqPoint());
+    return next;
+}
+
+void Bus::advance(int clocks) {
     while (clocks > 0) {
-        int next = kLineClocks;
-        const auto consider = [&](int p) { if (p > h && p < next) next = p; };
-        consider(kRefreshPoint);
-        consider(kRenderPoint);
-        consider(kHDMAPoint);
-        consider(irqPoint());
-        const int step = std::min(clocks, next - h);
+        if (event_at <= h) event_at = nextEvent();
+        const int step = std::min(clocks, event_at - h);
         h += step;
         clocks -= step;
         apu.addMasterClocks(step);
-        if (cartridge) cartridge->run(step);
-        if (h == next) {
-            handleEvent(next);
-            if (frame_ready) return clocks;
+        if (clocked_cart) clocked_cart->run(step);
+        if (h == event_at) {
+            const int point = event_at;
+            event_at = 0;
+            handleEvent(point);
+            clocks += stall;
+            stall = 0;
         }
     }
-    return 0;
+}
+
+void Bus::serialize(State& s) {
+    s.tag("BUS ");
+    s.io(wram);
+    s.all(wram_addr, mdr, h, v, lines_per_frame, visible_lines, stall, frames, frame_ready, in_vblank);
+    s.all(irq_control, htime, vtime, nmi_flag, irq_flag, nmi_edge, mul_a, dividend, quotient, product);
+    std::array<uint16_t, 2> joy12 = {auto_read[0], auto_read[1]}, unused{};
+    s.all(wrio, fast_rom, hdma_enable, dma_pending, channels, unused, joy12, strobe);
+    auto_read[0] = joy12[0];
+    auto_read[1] = joy12[1];
+    event_at = 0;
+}
+
+void Bus::serializePorts(State& s) {
+    s.tag("PADS");
+    s.all(auto_read[2], auto_read[3]);
+    ports[0].serialize(s);
+    ports[1].serialize(s);
+}
+
+// The console strobes both ports, then clocks 16 bits out of each data line.
+void Bus::autoRead() {
+    ports[0].strobe(true);
+    ports[1].strobe(true);
+    ports[0].strobe(false);
+    ports[1].strobe(false);
+    auto_read = {};
+    for (int i = 0; i < 16; ++i) {
+        const uint8_t a = ports[0].clock(wrio & 0x40), b = ports[1].clock(wrio & 0x80);
+        auto_read[0] = (uint16_t)(auto_read[0] << 1 | (a & 1));
+        auto_read[1] = (uint16_t)(auto_read[1] << 1 | (b & 1));
+        auto_read[2] = (uint16_t)(auto_read[2] << 1 | (a >> 1));
+        auto_read[3] = (uint16_t)(auto_read[3] << 1 | (b >> 1));
+    }
+    if (strobe) {
+        ports[0].strobe(true);
+        ports[1].strobe(true);
+    }
+}
+
+// A Super Scope in port 2 pulls the I/O line low as the beam passes where it
+// points, which latches the PPU counters (if the line is left as an input).
+void Bus::scopeCheck() {
+    int x, y;
+    if (!ports[1].scopeSees(x, y) || v != y + 1) return;
+    ports[1].scopeLatched();
+    if (wrio & 0x80) ppu.latchCounters((uint16_t)(x + 40), (uint16_t)v);
 }

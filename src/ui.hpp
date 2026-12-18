@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -48,13 +49,22 @@ uint32_t mix(uint32_t a, uint32_t b, int amount_of_b_256);
 
 class Canvas {
 public:
-    void resize(int w, int h);
-    int width() const { return w_; }
-    int height() const { return h_; }
+    void resize(int pixel_w, int pixel_h);
+    void setScale(float s);
+    float scale() const { return scale_; }
+    int width() const { return lw_; }
+    int height() const { return lh_; }
+    int pixelWidth() const { return w_; }
+    int pixelHeight() const { return h_; }
     uint32_t* data() { return px_.data(); }
     const uint32_t* data() const { return px_.data(); }
 
     void clear(uint32_t c);
+    void clearRows(int top, int bottom);
+    // the band of pixel rows touched since resetDirty()
+    void resetDirty() { dirty_top_ = h_; dirty_bottom_ = 0; }
+    int dirtyTop() const { return dirty_top_; }
+    int dirtyBottom() const { return dirty_bottom_; }
     void fill(Rect r, uint32_t c);
     void gradient(Rect r, uint32_t left, uint32_t right);
     void frame(Rect r, uint32_t c);
@@ -63,8 +73,11 @@ public:
     void pixel(int x, int y, uint32_t c);
     void dottedFrame(Rect r, uint32_t c);
     void line(int x0, int y0, int x1, int y1, uint32_t c);
+    void stroke(float x0, float y0, float x1, float y1, float width, uint32_t c);
+    void arrow(Rect r, int direction, uint32_t c);     // 0 up, 1 down, 2 left, 3 right
+    void checkMark(Rect r, uint32_t c);
+    void radioDot(Rect r, const Theme& t, bool enabled, bool selected);
 
-    // classic two-pixel edges: raised for buttons, sunken for fields
     void bevel(Rect r, const Theme& t, bool sunken);
     void thinBevel(Rect r, const Theme& t, bool sunken);
     void groove(Rect r, const Theme& t);
@@ -80,11 +93,22 @@ public:
     void popClip();
 
 private:
-    int w_ = 0, h_ = 0;
+    int w_ = 0, h_ = 0, lw_ = 0, lh_ = 0;
+    float scale_ = 1.0f;
     std::vector<uint32_t> px_;
+    int dirty_top_ = 0, dirty_bottom_ = 0;
+    void touch(int top, int bottom) {
+        dirty_top_ = std::min(dirty_top_, top);
+        dirty_bottom_ = std::max(dirty_bottom_, bottom);
+    }
     std::vector<Rect> clips_;
     Rect clip_{};
-    void glyph(int x, int y, char ch, uint32_t c, FontId f);
+    int P(int v) const { return (int)(v * scale_ + 0.5f); }
+    Rect phys(Rect r) const;
+    int thickness() const { return scale_ < 1.75f ? 1 : (int)(scale_ + 0.25f); }
+    void fillPhys(Rect r, uint32_t c);
+    void blend(int x, int y, uint32_t c, int alpha);
+    int drawText(int px, int py, const std::string& s, uint32_t c, FontId f);
 };
 
 struct Input {
@@ -98,8 +122,7 @@ struct Input {
     std::vector<SDL_Keycode> keys;
     std::string typed;
     void beginFrame() { pressed = released = double_click = right_pressed = false; wheel = 0; keys.clear(); typed.clear(); }
-    // feeds one SDL event in; window-space coordinates are divided by scale
-    void feed(const SDL_Event& e, int scale);
+    void feed(const SDL_Event& e, float scale);
     bool key(SDL_Keycode k) const { for (auto x : keys) if (x == k) return true; return false; }
 };
 
@@ -135,7 +158,6 @@ public:
     bool popupOpen() const { return open_menu >= 0 || combo_open != 0; }
     bool mouseFree() const { return !popupOpen() && modal_depth == 0; }
 
-    // widgets
     bool button(uint32_t id, Rect r, const std::string& label, bool enabled = true, bool is_default = false);
     bool checkbox(uint32_t id, Rect r, const std::string& label, bool& value, bool enabled = true);
     bool radio(uint32_t id, Rect r, const std::string& label, bool selected, bool enabled = true);

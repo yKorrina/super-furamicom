@@ -1,6 +1,9 @@
 #include "ui.hpp"
 
+#include "font.hpp"
+
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace ui {
@@ -75,20 +78,82 @@ uint32_t mix(uint32_t a, uint32_t b, int t) {
     return out;
 }
 
-// ---------------------------------------------------------------- canvas
+namespace {
+
+float g_scale = 1.0f;
+bool g_ttf = false;
+bool g_ttf_checked = false;
+
+float fontPx(FontId f) { return f == FontId::Mono ? 12.0f : 13.0f; }
+
+font::Style styleOf(FontId f) {
+    switch (f) {
+    case FontId::Bold: return font::Bold;
+    case FontId::Mono: return font::Mono;
+    default: return font::Regular;
+    }
+}
+
+bool useTTF() {
+    if (!g_ttf_checked) {
+        g_ttf_checked = true;
+        g_ttf = font::library().init();
+    }
+    return g_ttf;
+}
+
+int bitmapZoom() { return std::max(1, (int)(g_scale + 0.5f)); }
+
+int physTextWidth(const std::string& s, FontId f) {
+    if (useTTF()) {
+        float w = 0;
+        const float px = fontPx(f) * g_scale;
+        for (std::size_t i = 0; i < s.size();) w += font::library().advance(styleOf(f), px, font::nextCodepoint(s, i));
+        return (int)std::ceil(w);
+    }
+    const FontFace& face = faceFor(f);
+    int w = 0;
+    for (char ch : s) {
+        const int code = (ch < 32 || ch > 126) ? '?' : ch;
+        w += face.glyphs[code - 32].advance;
+    }
+    return w * bitmapZoom();
+}
+
+int physLineHeight(FontId f) {
+    if (useTTF()) return (int)std::ceil(font::library().lineHeight(styleOf(f), fontPx(f) * g_scale));
+    return faceFor(f).height * bitmapZoom();
+}
+
+} // namespace
 
 void Canvas::resize(int w, int h) {
     w_ = std::max(1, w);
     h_ = std::max(1, h);
     px_.assign((std::size_t)w_ * h_, 0xFF000000u);
+    lw_ = std::max(1, (int)(w_ / scale_));
+    lh_ = std::max(1, (int)(h_ / scale_));
     clips_.clear();
     clip_ = {0, 0, w_, h_};
 }
 
+void Canvas::setScale(float s) {
+    scale_ = std::clamp(s, 0.5f, 4.0f);
+    g_scale = scale_;
+    lw_ = std::max(1, (int)(w_ / scale_));
+    lh_ = std::max(1, (int)(h_ / scale_));
+}
+
+Rect Canvas::phys(Rect r) const {
+    const int x0 = P(r.x), y0 = P(r.y);
+    return {x0, y0, P(r.x + r.w) - x0, P(r.y + r.h) - y0};
+}
+
 void Canvas::pushClip(Rect r) {
     clips_.push_back(clip_);
-    const int x0 = std::max(clip_.x, r.x), y0 = std::max(clip_.y, r.y);
-    const int x1 = std::min(clip_.x + clip_.w, r.x + r.w), y1 = std::min(clip_.y + clip_.h, r.y + r.h);
+    const Rect p = phys(r);
+    const int x0 = std::max(clip_.x, p.x), y0 = std::max(clip_.y, p.y);
+    const int x1 = std::min(clip_.x + clip_.w, p.x + p.w), y1 = std::min(clip_.y + clip_.h, p.y + p.h);
     clip_ = {x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
 }
 
@@ -98,156 +163,267 @@ void Canvas::popClip() {
     clips_.pop_back();
 }
 
-void Canvas::clear(uint32_t c) { std::fill(px_.begin(), px_.end(), c); }
+void Canvas::clear(uint32_t c) {
+    std::fill(px_.begin(), px_.end(), c);
+    touch(0, h_);
+}
 
-void Canvas::fill(Rect r, uint32_t c) {
+void Canvas::clearRows(int top, int bottom) {
+    top = std::max(0, top);
+    bottom = std::min(h_, bottom);
+    if (bottom > top) std::fill(px_.begin() + (std::ptrdiff_t)top * w_, px_.begin() + (std::ptrdiff_t)bottom * w_, 0u);
+}
+
+void Canvas::fillPhys(Rect r, uint32_t c) {
     const int x0 = std::max(r.x, clip_.x), y0 = std::max(r.y, clip_.y);
     const int x1 = std::min(r.x + r.w, clip_.x + clip_.w), y1 = std::min(r.y + r.h, clip_.y + clip_.h);
-    for (int y = y0; y < y1; ++y) std::fill(&px_[(std::size_t)y * w_ + x0], &px_[(std::size_t)y * w_ + x0] + std::max(0, x1 - x0), c);
+    if (x1 <= x0 || y1 <= y0) return;
+    touch(y0, y1);
+    for (int y = y0; y < y1; ++y) std::fill(&px_[(std::size_t)y * w_ + x0], &px_[(std::size_t)y * w_ + x1], c);
+}
+
+void Canvas::fill(Rect r, uint32_t c) { fillPhys(phys(r), c); }
+
+void Canvas::blend(int x, int y, uint32_t c, int a) {
+    if (a <= 0 || x < clip_.x || y < clip_.y || x >= clip_.x + clip_.w || y >= clip_.y + clip_.h) return;
+    touch(y, y + 1);
+    uint32_t& d = px_[(std::size_t)y * w_ + x];
+    d = a >= 255 ? (c | 0xFF000000u) : mix(d, c, a + (a >> 7));
 }
 
 void Canvas::gradient(Rect r, uint32_t left, uint32_t right) {
-    for (int i = 0; i < r.w; ++i) vline(r.x + i, r.y, r.h, mix(left, right, r.w > 1 ? i * 256 / (r.w - 1) : 0));
+    const Rect p = phys(r);
+    for (int i = 0; i < p.w; ++i) fillPhys({p.x + i, p.y, 1, p.h}, mix(left, right, p.w > 1 ? i * 256 / (p.w - 1) : 0));
 }
 
-void Canvas::pixel(int x, int y, uint32_t c) {
-    if (x < clip_.x || y < clip_.y || x >= clip_.x + clip_.w || y >= clip_.y + clip_.h) return;
-    px_[(std::size_t)y * w_ + x] = c;
+void Canvas::pixel(int x, int y, uint32_t c) { fillPhys(phys({x, y, 1, 1}), c); }
+
+void Canvas::hline(int x, int y, int len, uint32_t c) {
+    const int x0 = P(x);
+    fillPhys({x0, P(y), P(x + len) - x0, thickness()}, c);
 }
 
-void Canvas::hline(int x, int y, int len, uint32_t c) { fill({x, y, len, 1}, c); }
-void Canvas::vline(int x, int y, int len, uint32_t c) { fill({x, y, 1, len}, c); }
+void Canvas::vline(int x, int y, int len, uint32_t c) {
+    const int y0 = P(y);
+    fillPhys({P(x), y0, thickness(), P(y + len) - y0}, c);
+}
 
 void Canvas::frame(Rect r, uint32_t c) {
-    hline(r.x, r.y, r.w, c);
-    hline(r.x, r.y + r.h - 1, r.w, c);
-    vline(r.x, r.y, r.h, c);
-    vline(r.x + r.w - 1, r.y, r.h, c);
+    const Rect p = phys(r);
+    const int t = thickness();
+    fillPhys({p.x, p.y, p.w, t}, c);
+    fillPhys({p.x, p.y + p.h - t, p.w, t}, c);
+    fillPhys({p.x, p.y, t, p.h}, c);
+    fillPhys({p.x + p.w - t, p.y, t, p.h}, c);
 }
 
 void Canvas::dottedFrame(Rect r, uint32_t c) {
-    for (int i = 0; i < r.w; i += 2) { pixel(r.x + i, r.y, c); pixel(r.x + i, r.y + r.h - 1, c); }
-    for (int i = 0; i < r.h; i += 2) { pixel(r.x, r.y + i, c); pixel(r.x + r.w - 1, r.y + i, c); }
+    const Rect p = phys(r);
+    for (int i = 0; i < p.w; i += 2) { blend(p.x + i, p.y, c, 255); blend(p.x + i, p.y + p.h - 1, c, 255); }
+    for (int i = 0; i < p.h; i += 2) { blend(p.x, p.y + i, c, 255); blend(p.x + p.w - 1, p.y + i, c, 255); }
+}
+
+void Canvas::stroke(float x0, float y0, float x1, float y1, float width, uint32_t c) {
+    x0 *= scale_; y0 *= scale_; x1 *= scale_; y1 *= scale_;
+    const float half = std::max(0.5f, width * scale_ * 0.5f);
+    const int bx0 = (int)std::floor(std::min(x0, x1) - half - 1), bx1 = (int)std::ceil(std::max(x0, x1) + half + 1);
+    const int by0 = (int)std::floor(std::min(y0, y1) - half - 1), by1 = (int)std::ceil(std::max(y0, y1) + half + 1);
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float len2 = std::max(1e-6f, dx * dx + dy * dy);
+    for (int y = by0; y <= by1; ++y)
+        for (int x = bx0; x <= bx1; ++x) {
+            const float px = x + 0.5f, py = y + 0.5f;
+            const float t = std::clamp(((px - x0) * dx + (py - y0) * dy) / len2, 0.0f, 1.0f);
+            const float ex = x0 + t * dx - px, ey = y0 + t * dy - py;
+            const float d = std::sqrt(ex * ex + ey * ey);
+            const float cov = std::clamp(half + 0.5f - d, 0.0f, 1.0f);
+            if (cov > 0) blend(x, y, c, (int)(cov * 255));
+        }
 }
 
 void Canvas::line(int x0, int y0, int x1, int y1, uint32_t c) {
-    const int dx = std::abs(x1 - x0), dy = -std::abs(y1 - y0);
-    const int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-    for (;;) {
-        pixel(x0, y0, c);
-        if (x0 == x1 && y0 == y1) break;
-        const int e2 = 2 * err;
-        if (e2 >= dy) { err += dy; x0 += sx; }
-        if (e2 <= dx) { err += dx; y0 += sy; }
+    stroke(x0 + 0.5f, y0 + 0.5f, x1 + 0.5f, y1 + 0.5f, 1.0f, c);
+}
+
+void Canvas::arrow(Rect r, int dir, uint32_t c) {
+    const Rect p = phys(r);
+    const int size = std::max(2, std::min(p.w, p.h) / 3);
+    const int cx = p.x + p.w / 2, cy = p.y + p.h / 2;
+    for (int i = 0; i < size; ++i) {
+        const int span = 2 * (size - i) - 1;
+        switch (dir) {
+        case 0: fillPhys({cx - (size - i) + 1, cy - size / 2 + (size - 1 - i), span, 1}, c); break;
+        case 1: fillPhys({cx - (size - i) + 1, cy - size / 2 + i, span, 1}, c); break;
+        case 2: fillPhys({cx - size / 2 + (size - 1 - i), cy - (size - i) + 1, 1, span}, c); break;
+        default: fillPhys({cx - size / 2 + i, cy - (size - i) + 1, 1, span}, c); break;
+        }
+    }
+}
+
+void Canvas::checkMark(Rect r, uint32_t c) {
+    const float x = (float)r.x, y = (float)r.y, w = (float)r.w, h = (float)r.h;
+    stroke(x + w * 0.22f, y + h * 0.52f, x + w * 0.42f, y + h * 0.72f, 1.8f, c);
+    stroke(x + w * 0.42f, y + h * 0.72f, x + w * 0.78f, y + h * 0.28f, 1.8f, c);
+}
+
+void Canvas::radioDot(Rect r, const Theme& t, bool enabled, bool selected) {
+    const Rect p = phys(r);
+    const float cx = p.x + p.w / 2.0f, cy = p.y + p.h / 2.0f;
+    const float rad = std::min(p.w, p.h) / 2.0f;
+    const float ring = std::max(1.0f, scale_);
+    for (int y = p.y; y < p.y + p.h; ++y)
+        for (int x = p.x; x < p.x + p.w; ++x) {
+            const float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            const float outer = std::clamp(rad - d, 0.0f, 1.0f);
+            if (outer <= 0) continue;
+            const bool upper_left = dx + dy < 0;
+            uint32_t c;
+            if (d > rad - ring) c = upper_left ? t.shadow : t.light;
+            else if (d > rad - 2 * ring) c = upper_left ? t.dark : t.face;
+            else c = enabled ? t.window : t.face;
+            blend(x, y, c, (int)(outer * 255));
+        }
+    if (selected) {
+        const float dot = rad * 0.36f;
+        for (int y = p.y; y < p.y + p.h; ++y)
+            for (int x = p.x; x < p.x + p.w; ++x) {
+                const float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+                const float cov = std::clamp(dot - std::sqrt(dx * dx + dy * dy) + 0.5f, 0.0f, 1.0f);
+                if (cov > 0) blend(x, y, enabled ? t.window_text : t.disabled, (int)(cov * 255));
+            }
     }
 }
 
 void Canvas::bevel(Rect r, const Theme& t, bool sunken) {
+    const Rect p = phys(r);
+    const int k = thickness();
     const uint32_t outer_tl = sunken ? t.shadow : t.light;
     const uint32_t outer_br = sunken ? t.light : t.dark;
     const uint32_t inner_tl = sunken ? t.dark : mix(t.face, t.light, 96);
     const uint32_t inner_br = sunken ? mix(t.face, t.light, 64) : t.shadow;
-    hline(r.x, r.y, r.w - 1, outer_tl);
-    vline(r.x, r.y, r.h - 1, outer_tl);
-    hline(r.x, r.y + r.h - 1, r.w, outer_br);
-    vline(r.x + r.w - 1, r.y, r.h, outer_br);
-    hline(r.x + 1, r.y + 1, r.w - 3, inner_tl);
-    vline(r.x + 1, r.y + 1, r.h - 3, inner_tl);
-    hline(r.x + 1, r.y + r.h - 2, r.w - 2, inner_br);
-    vline(r.x + r.w - 2, r.y + 1, r.h - 2, inner_br);
+    fillPhys({p.x, p.y, p.w - k, k}, outer_tl);
+    fillPhys({p.x, p.y, k, p.h - k}, outer_tl);
+    fillPhys({p.x, p.y + p.h - k, p.w, k}, outer_br);
+    fillPhys({p.x + p.w - k, p.y, k, p.h}, outer_br);
+    fillPhys({p.x + k, p.y + k, p.w - 3 * k, k}, inner_tl);
+    fillPhys({p.x + k, p.y + k, k, p.h - 3 * k}, inner_tl);
+    fillPhys({p.x + k, p.y + p.h - 2 * k, p.w - 2 * k, k}, inner_br);
+    fillPhys({p.x + p.w - 2 * k, p.y + k, k, p.h - 2 * k}, inner_br);
 }
 
 void Canvas::thinBevel(Rect r, const Theme& t, bool sunken) {
+    const Rect p = phys(r);
+    const int k = thickness();
     const uint32_t tl = sunken ? t.shadow : t.light;
     const uint32_t br = sunken ? t.light : t.shadow;
-    hline(r.x, r.y, r.w - 1, tl);
-    vline(r.x, r.y, r.h - 1, tl);
-    hline(r.x, r.y + r.h - 1, r.w, br);
-    vline(r.x + r.w - 1, r.y, r.h, br);
+    fillPhys({p.x, p.y, p.w - k, k}, tl);
+    fillPhys({p.x, p.y, k, p.h - k}, tl);
+    fillPhys({p.x, p.y + p.h - k, p.w, k}, br);
+    fillPhys({p.x + p.w - k, p.y, k, p.h}, br);
 }
 
 void Canvas::groove(Rect r, const Theme& t) {
-    frame({r.x, r.y, r.w - 1, r.h - 1}, t.shadow);
-    frame({r.x + 1, r.y + 1, r.w - 1, r.h - 1}, t.light);
+    const Rect p = phys(r);
+    const int k = thickness();
+    const auto box = [&](Rect b, uint32_t c) {
+        fillPhys({b.x, b.y, b.w, k}, c);
+        fillPhys({b.x, b.y + b.h - k, b.w, k}, c);
+        fillPhys({b.x, b.y, k, b.h}, c);
+        fillPhys({b.x + b.w - k, b.y, k, b.h}, c);
+    };
+    box({p.x + k, p.y + k, p.w - k, p.h - k}, t.light);
+    box({p.x, p.y, p.w - k, p.h - k}, t.shadow);
 }
 
-void Canvas::glyph(int x, int y, char ch, uint32_t c, FontId f) {
-    if (ch < 32 || ch > 126) ch = '?';
-    const FontFace& face = faceFor(f);
-    const Glyph& g = face.glyphs[ch - 32];
-    for (int row = 0; row < face.height; ++row) {
-        const uint16_t bits = g.rows[row];
-        if (!bits) continue;
-        for (int col = 0; col < g.width; ++col)
-            if (bits & (1u << col)) pixel(x + col, y + row, c);
+int Canvas::drawText(int px, int py, const std::string& s, uint32_t c, FontId f) {
+    if (useTTF()) {
+        auto& lib = font::library();
+        const font::Style st = styleOf(f);
+        const float size = fontPx(f) * scale_;
+        const int base = py + (int)std::lround(lib.ascent(st, size));
+        float pen = (float)px;
+        for (std::size_t i = 0; i < s.size();) {
+            const uint32_t cp = font::nextCodepoint(s, i);
+            const font::Bitmap& g = lib.glyph(st, size, cp);
+            const int ox = (int)std::lround(pen) + g.left, oy = base + g.top;
+            if (ox < clip_.x + clip_.w && oy < clip_.y + clip_.h && ox + g.width > clip_.x && oy + g.height > clip_.y)
+                for (int y = 0; y < g.height; ++y)
+                    for (int x = 0; x < g.width; ++x) blend(ox + x, oy + y, c, g.alpha[(std::size_t)y * g.width + x]);
+            pen += g.advance;
+        }
+        return (int)std::ceil(pen) - px;
     }
+    const int z = bitmapZoom();
+    const FontFace& face = faceFor(f);
+    int cx = px;
+    for (char ch : s) {
+        const int code = (ch < 32 || ch > 126) ? '?' : ch;
+        const Glyph& g = face.glyphs[code - 32];
+        for (int row = 0; row < face.height; ++row)
+            for (int col = 0; col < g.width; ++col)
+                if (g.rows[row] & (1u << col)) fillPhys({cx + col * z, py + row * z, z, z}, c);
+        cx += g.advance * z;
+    }
+    return cx - px;
 }
 
 int Canvas::text(int x, int y, const std::string& s, uint32_t c, FontId f) {
-    const FontFace& face = faceFor(f);
-    int cx = x;
-    for (char ch : s) {
-        glyph(cx, y, ch, c, f);
-        const int code = (ch < 32 || ch > 126) ? '?' : ch;
-        cx += face.glyphs[code - 32].advance;
-    }
-    return cx - x;
+    const int w = drawText(P(x), P(y), s, c, f);
+    return (int)std::ceil(w / scale_);
 }
 
-int Canvas::textWidth(const std::string& s, FontId f) {
-    const FontFace& face = faceFor(f);
-    int w = 0;
-    for (char ch : s) {
-        const int code = (ch < 32 || ch > 126) ? '?' : ch;
-        w += face.glyphs[code - 32].advance;
-    }
-    return w;
-}
+int Canvas::textWidth(const std::string& s, FontId f) { return (int)std::ceil(physTextWidth(s, f) / g_scale); }
 
-int Canvas::lineHeight(FontId f) { return faceFor(f).height; }
+int Canvas::lineHeight(FontId f) { return (int)std::ceil(physLineHeight(f) / g_scale); }
 
 std::string Canvas::fit(const std::string& s, int width, FontId f) {
     if (textWidth(s, f) <= width) return s;
     std::string out = s;
-    while (!out.empty() && textWidth(out + "...", f) > width) out.pop_back();
+    while (!out.empty()) {
+        out.pop_back();
+        while (!out.empty() && ((uint8_t)out.back() & 0xC0) == 0x80) out.pop_back();
+        if (!out.empty() && (uint8_t)out.back() >= 0xC0) out.pop_back();
+        if (textWidth(out + "...", f) <= width) break;
+    }
     return out + "...";
 }
 
 void Canvas::textIn(Rect r, const std::string& s, uint32_t c, FontId f, int align) {
     const std::string shown = fit(s, r.w, f);
-    const int tw = textWidth(shown, f);
-    int x = r.x;
-    if (align == 0) x = r.x + (r.w - tw) / 2;
-    else if (align > 0) x = r.x + r.w - tw;
-    const int y = r.y + (r.h - lineHeight(f)) / 2;
-    text(x, y, shown, c, f);
+    const Rect p = phys(r);
+    const int tw = physTextWidth(shown, f);
+    int x = p.x;
+    if (align == 0) x = p.x + (p.w - tw) / 2;
+    else if (align > 0) x = p.x + p.w - tw;
+    const int y = p.y + (p.h - physLineHeight(f)) / 2;
+    drawText(x, y, shown, c, f);
 }
 
 void Canvas::blit(const uint32_t* src, int sw, int sh, int stride, Rect dst) {
-    if (dst.w <= 0 || dst.h <= 0 || sw <= 0 || sh <= 0) return;
-    const int x0 = std::max(dst.x, clip_.x), y0 = std::max(dst.y, clip_.y);
-    const int x1 = std::min(dst.x + dst.w, clip_.x + clip_.w), y1 = std::min(dst.y + dst.h, clip_.y + clip_.h);
+    const Rect d = phys(dst);
+    if (d.w <= 0 || d.h <= 0 || sw <= 0 || sh <= 0) return;
+    const int x0 = std::max(d.x, clip_.x), y0 = std::max(d.y, clip_.y);
+    const int x1 = std::min(d.x + d.w, clip_.x + clip_.w), y1 = std::min(d.y + d.h, clip_.y + clip_.h);
+    if (x1 > x0 && y1 > y0) touch(y0, y1);
     for (int y = y0; y < y1; ++y) {
-        const int sy = (y - dst.y) * sh / dst.h;
+        const int sy = (y - d.y) * sh / d.h;
         const uint32_t* row = src + (std::size_t)sy * stride;
         uint32_t* out = &px_[(std::size_t)y * w_];
-        for (int x = x0; x < x1; ++x) out[x] = row[(x - dst.x) * sw / dst.w];
+        for (int x = x0; x < x1; ++x) out[x] = row[(x - d.x) * sw / d.w];
     }
 }
 
-// ---------------------------------------------------------------- input
-
-void Input::feed(const SDL_Event& e, int scale) {
-    if (scale < 1) scale = 1;
+void Input::feed(const SDL_Event& e, float scale) {
+    if (scale <= 0) scale = 1;
     switch (e.type) {
     case SDL_MOUSEMOTION:
-        mx = e.motion.x / scale;
-        my = e.motion.y / scale;
+        mx = (int)(e.motion.x / scale);
+        my = (int)(e.motion.y / scale);
         break;
     case SDL_MOUSEBUTTONDOWN:
-        mx = e.button.x / scale;
-        my = e.button.y / scale;
+        mx = (int)(e.button.x / scale);
+        my = (int)(e.button.y / scale);
         if (e.button.button == SDL_BUTTON_LEFT) {
             down = true;
             pressed = true;
@@ -257,8 +433,8 @@ void Input::feed(const SDL_Event& e, int scale) {
         }
         break;
     case SDL_MOUSEBUTTONUP:
-        mx = e.button.x / scale;
-        my = e.button.y / scale;
+        mx = (int)(e.button.x / scale);
+        my = (int)(e.button.y / scale);
         if (e.button.button == SDL_BUTTON_LEFT) {
             down = false;
             released = true;
@@ -280,8 +456,6 @@ void Input::feed(const SDL_Event& e, int scale) {
         break;
     }
 }
-
-// ---------------------------------------------------------------- context
 
 void Context::beginFrame() {
     modal_depth = 0;
@@ -340,18 +514,11 @@ bool Context::checkbox(uint32_t wid, Rect r, const std::string& text, bool& valu
         if (hot) { value = !value; changed = true; }
         active = 0;
     }
-    const Rect box{r.x, r.y + (r.h - 13) / 2, 13, 13};
+    const Rect box{r.x, r.y + (r.h - 14) / 2, 14, 14};
     canvas.fill(box, (active == wid && hot) ? t.face : t.window);
     canvas.bevel(box, t, true);
-    if (value) {
-        const uint32_t c = enabled ? t.window_text : t.disabled;
-        for (int i = 0; i < 7; ++i) {
-            const int x = box.x + 3 + i;
-            const int y = i < 3 ? box.y + 5 + i : box.y + 9 - (i - 2);
-            canvas.vline(x, y, 3, c);
-        }
-    }
-    const Rect lr{r.x + 18, r.y, r.w - 18, r.h};
+    if (value) canvas.checkMark(box, enabled ? t.window_text : t.disabled);
+    const Rect lr{r.x + 21, r.y, r.w - 21, r.h};
     canvas.textIn(lr, text, enabled ? t.text : t.disabled, FontId::Regular, -1);
     return changed;
 }
@@ -365,26 +532,8 @@ bool Context::radio(uint32_t wid, Rect r, const std::string& text, bool selected
         clicked = hot;
         active = 0;
     }
-    const int cx = r.x + 6, cy = r.y + r.h / 2;
-    static const char* const shape[12] = {
-        "....SSSS....", "..SSDDDDSS..", ".SDDWWWWDDL.", ".SDWWWWWWFL.", "SDWWWWWWWWFL", "SDWWWWWWWWFL",
-        "SDWWWWWWWWFL", "SDWWWWWWWWFL", ".SDWWWWWWFL.", ".SFFWWWWFFL.", "..LLFFFFLL..", "....LLLL....",
-    };
-    for (int y = 0; y < 12; ++y)
-        for (int x = 0; x < 12; ++x) {
-            uint32_t c;
-            switch (shape[y][x]) {
-            case 'S': c = t.shadow; break;
-            case 'D': c = t.dark; break;
-            case 'W': c = enabled ? t.window : t.face; break;
-            case 'F': c = t.face; break;
-            case 'L': c = t.light; break;
-            default: continue;
-            }
-            canvas.pixel(cx - 6 + x, cy - 6 + y, c);
-        }
-    if (selected) canvas.fill({cx - 2, cy - 2, 4, 4}, enabled ? t.window_text : t.disabled);
-    canvas.textIn({r.x + 18, r.y, r.w - 18, r.h}, text, enabled ? t.text : t.disabled, FontId::Regular, -1);
+    canvas.radioDot({r.x, r.y + (r.h - 14) / 2, 14, 14}, t, enabled, selected);
+    canvas.textIn({r.x + 21, r.y, r.w - 21, r.h}, text, enabled ? t.text : t.disabled, FontId::Regular, -1);
     return clicked;
 }
 
@@ -417,12 +566,12 @@ bool Context::combo(uint32_t wid, Rect r, int& index, const std::vector<std::str
     }
     canvas.fill(r, t.window);
     canvas.bevel(r, t, true);
-    const Rect arrow{r.x + r.w - 18, r.y + 2, 16, r.h - 4};
+    const Rect arrow{r.x + r.w - 19, r.y + 2, 17, r.h - 4};
     canvas.fill(arrow, t.face);
     canvas.bevel(arrow, t, false);
-    for (int i = 0; i < 4; ++i) canvas.hline(arrow.x + 4 + i, arrow.y + arrow.h / 2 - 1 + i, 7 - 2 * i, t.text);
+    canvas.arrow(arrow, 1, t.text);
     const std::string shown = (index >= 0 && index < (int)items.size()) ? items[index] : std::string();
-    canvas.textIn({r.x + 4, r.y, r.w - 24, r.h}, shown, t.window_text, FontId::Regular, -1);
+    canvas.textIn({r.x + 5, r.y, r.w - 26, r.h}, shown, t.window_text, FontId::Regular, -1);
 
     if (!popupOpen() && hovered(r) && in.pressed) {
         combo_open = wid;
@@ -436,7 +585,7 @@ bool Context::combo(uint32_t wid, Rect r, int& index, const std::vector<std::str
 
 void Context::drawComboDropdown() {
     const Theme& t = *theme;
-    const int row_h = 17;
+    const int row_h = 21;
     const int count = (int)combo_items.size();
     Rect list{combo_rect.x, combo_rect.y + combo_rect.h, combo_rect.w, count * row_h + 2};
     if (list.y + list.h > canvas.height()) list.y = combo_rect.y - list.h;
@@ -448,7 +597,7 @@ void Context::drawComboDropdown() {
         if (hot) combo_choice = i;
         const bool sel = i == combo_choice;
         if (sel) canvas.fill(row, t.select_bg);
-        canvas.textIn({row.x + 4, row.y, row.w - 8, row.h}, combo_items[i], sel ? t.select_text : t.window_text, FontId::Regular, -1);
+        canvas.textIn({row.x + 5, row.y, row.w - 10, row.h}, combo_items[i], sel ? t.select_text : t.window_text, FontId::Regular, -1);
     }
     if (in.released && !menu_just_opened) {
         if (list.contains(in.mx, in.my)) {
@@ -473,22 +622,22 @@ void Context::groupBox(Rect r, const std::string& title) {
     const Rect box{r.x, r.y + lh / 2, r.w, r.h - lh / 2};
     canvas.groove(box, t);
     if (!title.empty()) {
-        const int tw = Canvas::textWidth(title);
-        canvas.fill({r.x + 7, r.y, tw + 6, lh}, t.face);
-        canvas.text(r.x + 10, r.y, title, t.text);
+        const int tw = Canvas::textWidth(title, FontId::Bold);
+        canvas.fill({r.x + 8, r.y, tw + 8, lh}, t.face);
+        canvas.text(r.x + 12, r.y, title, t.text, FontId::Bold);
     }
 }
 
 bool Context::tabs(uint32_t wid, Rect r, const std::vector<std::string>& names, int& current) {
     const Theme& t = *theme;
-    const int tab_h = 20;
+    const int tab_h = 25;
     const Rect panel{r.x, r.y + tab_h - 2, r.w, r.h - tab_h + 2};
     canvas.fill(panel, t.face);
     canvas.bevel(panel, t, false);
     int x = r.x + 2;
     bool changed = false;
     for (int i = 0; i < (int)names.size(); ++i) {
-        const int w = Canvas::textWidth(names[i]) + 16;
+        const int w = Canvas::textWidth(names[i]) + 22;
         const bool sel = i == current;
         Rect tab{x - (sel ? 2 : 0), r.y + (sel ? 0 : 2), w + (sel ? 4 : 0), tab_h - (sel ? 0 : 2)};
         canvas.fill(tab, t.face);
@@ -519,7 +668,7 @@ void Context::statusBar(Rect r, const std::vector<std::pair<std::string, int>>& 
         if (w <= 0 || i + 1 == parts.size()) w = r.x + r.w - 2 - x;
         const Rect cell{x, r.y + 2, w, r.h - 4};
         canvas.thinBevel(cell, t, true);
-        canvas.textIn({cell.x + 4, cell.y, cell.w - 8, cell.h}, parts[i].first, t.text, FontId::Regular, -1);
+        canvas.textIn({cell.x + 6, cell.y, cell.w - 12, cell.h}, parts[i].first, t.text, FontId::Regular, -1);
         x += w + 2;
     }
 }
@@ -528,7 +677,7 @@ void Context::caption(Rect r, const std::string& title, bool active_caption) {
     const Theme& t = *theme;
     if (active_caption) canvas.gradient(r, t.title_a, t.title_b);
     else canvas.gradient(r, t.shadow, mix(t.shadow, t.face, 160));
-    canvas.textIn({r.x + 5, r.y, r.w - 10, r.h}, title, t.title_text, FontId::Bold, -1);
+    canvas.textIn({r.x + 7, r.y, r.w - 14, r.h}, title, t.title_text, FontId::Bold, -1);
 }
 
 int Context::menuBar(Rect r, const std::vector<Menu>& menus) {
@@ -538,7 +687,7 @@ int Context::menuBar(Rect r, const std::vector<Menu>& menus) {
     canvas.fill(r, t.face);
     int x = r.x + 2;
     for (int i = 0; i < (int)menus.size(); ++i) {
-        const int w = Canvas::textWidth(menus[i].title) + 14;
+        const int w = Canvas::textWidth(menus[i].title) + 18;
         const Rect tr{x, r.y + 1, w, r.h - 2};
         menu_title_rects.push_back(tr);
         const bool hot = tr.contains(in.mx, in.my) && modal_depth == 0;
@@ -571,11 +720,11 @@ void Context::drawMenuDropdown() {
         label_w = std::max(label_w, Canvas::textWidth(it.label));
         short_w = std::max(short_w, Canvas::textWidth(it.shortcut));
     }
-    const int row_h = 18, sep_h = 8;
+    const int row_h = 23, sep_h = 9;
     int h = 6;
     for (const auto& it : m.items) h += it.label.empty() ? sep_h : row_h;
     const Rect title = menu_title_rects[open_menu];
-    Rect box{title.x, title.y + title.h, label_w + short_w + 60, h};
+    Rect box{title.x, title.y + title.h, label_w + short_w + 72, h};
     if (box.x + box.w > canvas.width()) box.x = canvas.width() - box.w;
     canvas.fill(box, t.face);
     canvas.bevel(box, t, false);
@@ -592,15 +741,9 @@ void Context::drawMenuDropdown() {
         const bool hot = row.contains(in.mx, in.my);
         if (hot && it.enabled) canvas.fill(row, t.select_bg);
         const uint32_t fg = !it.enabled ? t.disabled : (hot ? t.select_text : t.text);
-        if (it.checked) {
-            for (int i = 0; i < 7; ++i) {
-                const int cx = row.x + 5 + i;
-                const int cy = i < 3 ? row.y + 7 + i : row.y + 11 - (i - 2);
-                canvas.vline(cx, cy, 3, fg);
-            }
-        }
-        canvas.textIn({row.x + 20, row.y, label_w + 10, row.h}, it.label, fg, FontId::Regular, -1);
-        if (!it.shortcut.empty()) canvas.textIn({row.x + row.w - short_w - 10, row.y, short_w, row.h}, it.shortcut, fg, FontId::Regular, 1);
+        if (it.checked) canvas.checkMark({row.x + 4, row.y + (row.h - 14) / 2, 14, 14}, fg);
+        canvas.textIn({row.x + 24, row.y, label_w + 10, row.h}, it.label, fg, FontId::Regular, -1);
+        if (!it.shortcut.empty()) canvas.textIn({row.x + row.w - short_w - 12, row.y, short_w, row.h}, it.shortcut, fg, FontId::Regular, 1);
         if (hot && it.enabled && in.released && !menu_just_opened) clicked = it.id;
         y += row_h;
     }
@@ -623,10 +766,8 @@ void Context::scrollbar(uint32_t wid, Rect r, int& pos, int visible, int total) 
         canvas.fill(b, t.face);
         canvas.bevel(b, t, false);
     }
-    for (int i = 0; i < 4; ++i) {
-        canvas.hline(up.x + up.w / 2 - i, up.y + 6 + i, 1 + 2 * i, max_pos ? t.text : t.disabled);
-        canvas.hline(down.x + down.w / 2 - i, down.y + down.h - 7 - i, 1 + 2 * i, max_pos ? t.text : t.disabled);
-    }
+    canvas.arrow(up, 0, max_pos ? t.text : t.disabled);
+    canvas.arrow(down, 1, max_pos ? t.text : t.disabled);
     if (max_pos <= 0) { pos = 0; return; }
     const int track = r.h - 2 * r.w;
     const int thumb_h = std::max(12, track * visible / std::max(1, total));
@@ -650,7 +791,7 @@ void Context::scrollbar(uint32_t wid, Rect r, int& pos, int visible, int total) 
 bool Context::listView(uint32_t wid, Rect r, const std::vector<Column>& cols, const std::vector<std::vector<std::string>>& rows,
                        int& selected, int& scroll, bool keyboard_focus) {
     const Theme& t = *theme;
-    const int header_h = 19, row_h = 17, sb_w = 16;
+    const int header_h = 23, row_h = 21, sb_w = 17;
     canvas.fill(r, t.window);
     canvas.bevel(r, t, true);
     const Rect inner = r.inset(2);
@@ -660,7 +801,6 @@ bool Context::listView(uint32_t wid, Rect r, const std::vector<Column>& cols, co
     scroll = std::clamp(scroll, 0, std::max(0, total - visible));
     const int content_w = inner.w - sb_w;
 
-    // header
     int x = inner.x;
     for (std::size_t c = 0; c < cols.size(); ++c) {
         int w = cols[c].width;
@@ -668,7 +808,7 @@ bool Context::listView(uint32_t wid, Rect r, const std::vector<Column>& cols, co
         const Rect hr{x, inner.y, w, header_h};
         canvas.fill(hr, t.face);
         canvas.thinBevel(hr, t, false);
-        canvas.textIn({hr.x + 5, hr.y, hr.w - 10, hr.h}, cols[c].title, t.text, FontId::Regular, -1);
+        canvas.textIn({hr.x + 6, hr.y, hr.w - 12, hr.h}, cols[c].title, t.text, FontId::Regular, -1);
         x += w;
     }
 
@@ -684,7 +824,7 @@ bool Context::listView(uint32_t wid, Rect r, const std::vector<Column>& cols, co
         for (std::size_t c = 0; c < cols.size() && c < rows[row].size(); ++c) {
             int w = cols[c].width;
             if (c + 1 == cols.size()) w = std::max(w, body.x + body.w - cx);
-            canvas.textIn({cx + 5, rr.y, w - 10, rr.h}, rows[row][c], sel ? t.select_text : t.window_text, FontId::Regular, -1);
+            canvas.textIn({cx + 6, rr.y, w - 12, rr.h}, rows[row][c], sel ? t.select_text : t.window_text, FontId::Regular, -1);
             cx += w;
         }
         if (sel && keyboard_focus) canvas.dottedFrame(rr, mix(t.select_bg, t.select_text, 160));
@@ -722,38 +862,52 @@ bool Context::textField(uint32_t wid, Rect r, std::string& text, bool focused) {
     canvas.bevel(r, t, true);
     if (focused) {
         for (char ch : in.typed)
-            if (ch >= 32 && ch < 127) text += ch;
-        if (in.key(SDLK_BACKSPACE) && !text.empty()) text.pop_back();
+            if ((uint8_t)ch >= 32 && ch != 127) text += ch;
+        const bool ctrl = (SDL_GetModState() & KMOD_CTRL) != 0;
+        if (ctrl && in.key(SDLK_v)) {
+            if (char* clip = SDL_GetClipboardText()) {
+                for (const char* q = clip; *q; ++q)
+                    if ((uint8_t)*q >= 32 && *q != 127) text += *q;
+                SDL_free(clip);
+            }
+        }
+        if (in.key(SDLK_BACKSPACE) && !text.empty()) {
+            if (ctrl) text.clear();
+            else {
+                // drop a whole UTF-8 character
+                while (text.size() > 1 && ((uint8_t)text.back() & 0xC0) == 0x80) text.pop_back();
+                text.pop_back();
+            }
+        }
     }
     std::string shown = text;
     const int avail = r.w - 10;
-    while (!shown.empty() && Canvas::textWidth(shown) > avail) shown.erase(shown.begin());
-    const int tw = canvas.text(r.x + 4, r.y + (r.h - Canvas::lineHeight()) / 2, shown, t.window_text);
-    if (focused && (SDL_GetTicks() / 500) % 2 == 0) canvas.vline(r.x + 5 + tw, r.y + 3, r.h - 6, t.window_text);
+    while (!shown.empty() && Canvas::textWidth(shown) > avail) {
+        shown.erase(shown.begin());
+        while (!shown.empty() && ((uint8_t)shown.front() & 0xC0) == 0x80) shown.erase(shown.begin());
+    }
+    canvas.textIn({r.x + 5, r.y, avail, r.h}, shown, t.window_text, FontId::Regular, -1);
+    const int tw = Canvas::textWidth(shown);
+    if (focused && (SDL_GetTicks() / 500) % 2 == 0) canvas.vline(r.x + 6 + tw, r.y + 4, r.h - 8, t.window_text);
     return focused && (in.key(SDLK_RETURN) || in.key(SDLK_KP_ENTER));
 }
 
 Rect Context::beginDialog(const std::string& title, int w, int h, bool* close_clicked) {
     const Theme& t = *theme;
     const Rect box{(canvas.width() - w) / 2, (canvas.height() - h) / 2, w, h};
-    canvas.fill({box.x + 4, box.y + 4, box.w, box.h}, t.dark);
     canvas.fill(box, t.face);
     canvas.bevel(box, t, false);
-    const Rect cap{box.x + 3, box.y + 3, box.w - 6, 18};
+    const Rect cap{box.x + 3, box.y + 3, box.w - 6, 22};
     caption(cap, title);
     modal_depth = 1;
     modal_rect = box;
-    const Rect close{cap.x + cap.w - 18, cap.y + 2, 16, 14};
+    const Rect close{cap.x + cap.w - 21, cap.y + 3, 18, 16};
     canvas.fill(close, t.face);
     canvas.bevel(close, t, false);
-    for (int i = 0; i < 7; ++i) {
-        canvas.pixel(close.x + 4 + i, close.y + 3 + i, t.text);
-        canvas.pixel(close.x + 5 + i, close.y + 3 + i, t.text);
-        canvas.pixel(close.x + 10 - i, close.y + 3 + i, t.text);
-        canvas.pixel(close.x + 11 - i, close.y + 3 + i, t.text);
-    }
+    canvas.stroke(close.x + 5.5f, close.y + 4.5f, close.x + close.w - 6.5f, close.y + close.h - 5.0f, 1.6f, t.text);
+    canvas.stroke(close.x + close.w - 6.5f, close.y + 4.5f, close.x + 5.5f, close.y + close.h - 5.0f, 1.6f, t.text);
     if (close_clicked) *close_clicked = !popupOpen() && close.contains(in.mx, in.my) && in.released;
-    return {box.x + 8, box.y + 28, box.w - 16, box.h - 36};
+    return {box.x + 10, box.y + 34, box.w - 20, box.h - 44};
 }
 
 void Context::endDialog() {}

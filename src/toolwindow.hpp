@@ -18,11 +18,12 @@ public:
     // returns false if the window asked to close
     bool handleEvent(const SDL_Event& e);
     void setTheme(const ui::Theme& t) { ctx.theme = &t; }
+    void setScale(float s) { scale = s; }
 #ifdef SF_DEV_HOOKS
     void dumpCanvas(const char* path) {
         if (!window || canvas.width() < 2) return;
-        SDL_Surface* s = SDL_CreateRGBSurfaceWithFormatFrom(canvas.data(), canvas.width(), canvas.height(), 32, canvas.width() * 4,
-                                                            SDL_PIXELFORMAT_ARGB8888);
+        SDL_Surface* s = SDL_CreateRGBSurfaceWithFormatFrom(canvas.data(), canvas.pixelWidth(), canvas.pixelHeight(), 32,
+                                                            canvas.pixelWidth() * 4, SDL_PIXELFORMAT_ARGB8888);
         if (s) { SDL_SaveBMP(s, path); SDL_FreeSurface(s); }
     }
 #endif
@@ -34,6 +35,7 @@ protected:
     ui::Canvas canvas;
     ui::Context ctx{canvas, ui::themeAt(3)};
     int tex_w = 0, tex_h = 0;
+    float scale = 1.0f;
 
     void beginDraw();     // resizes the canvas to the window and starts a UI frame
     void present();

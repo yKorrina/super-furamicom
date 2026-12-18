@@ -1,4 +1,5 @@
 #include "msu1.hpp"
+#include "state.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -24,6 +25,7 @@ void MSU1::reset() {
     data_cache.clear();
     cache_start = 0;
     audio.close();
+    open_track = -1;
     track_number = track_latch = 0;
     audio_ok = audio_playing = audio_repeat = audio_error = false;
     volume = 255;
@@ -96,6 +98,7 @@ void MSU1::openTrack() {
     position = 0;
     chunk.clear();
     audio.open(base + "-" + std::to_string(track_number) + ".pcm", std::ios::binary | std::ios::ate);
+    open_track = track_number;
     audio_ok = false;
     if (audio) {
         const std::streamoff size = audio.tellg();
@@ -155,4 +158,17 @@ void MSU1::mixSample(int& left, int& right) {
     left += l * volume / 255;
     right += r * volume / 255;
     position += kStep;
+}
+
+void MSU1::serialize(State& s) {
+    s.tag("MSU1");
+    bool playing = audio_playing, repeat = audio_repeat;
+    double at = position;
+    s.all(data_offset, seek_target, track_number, track_latch, playing, repeat, volume, at);
+    if (!s.saving) {
+        if (open_track != track_number) openTrack();
+        audio_playing = audio_ok && playing;
+        audio_repeat = repeat;
+        position = at;
+    }
 }

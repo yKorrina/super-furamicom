@@ -1,0 +1,84 @@
+#include "audioout.hpp"
+#include "apu.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+void AudioOut::configure(int rate, int target_frames) {
+    out_rate = std::max(8000, rate);
+    step = (double)APU::kSampleRate / (double)out_rate;
+    target = base_target = std::max(256, target_frames);
+    depth_ms = target * 1000 / APU::kSampleRate;
+    calm_frames = 0;
+    restart_flag = true;
+}
+
+void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
+    if (restart_flag.exchange(false)) {
+        starving = true;
+        pos = 0.0;
+        err_avg = integral = 0.0;
+        std::memset(hist, 0, sizeof hist);
+    }
+
+    const std::size_t queued = apu.bufferedFrames();
+    if (starving) {
+        if (queued < (std::size_t)target) {
+            std::memset(out, 0, frames * 4);
+            return;
+        }
+        starving = false;
+    }
+
+    // a proportional term for quick corrections and a slow integral term that
+    // settles on the real ratio between the two clocks
+    const double err = std::clamp(((double)queued - target) / target, -1.0, 1.0);
+    err_avg += (err - err_avg) * 0.05;
+    integral = std::clamp(integral + err_avg * 0.00005, -0.01, 0.01);
+    const double adjust = std::clamp(1.0 + 0.004 * err_avg + integral, 0.98, 1.02);
+    last_adjust = adjust;
+    const double s = step * adjust;
+
+    std::size_t need = 0;
+    double p = pos;
+    for (std::size_t i = 0; i < frames; ++i) {
+        p += s;
+        while (p >= 1.0) {
+            p -= 1.0;
+            ++need;
+        }
+    }
+    input.resize(need * 2);
+    const std::size_t got = need ? apu.takeSamples(input.data(), need) : 0;
+    if (got < need) {
+        starving = true;
+        ++underrun_count;
+        target = std::min(target + 256, std::max(base_target * 4, 4096));
+        calm_frames = 0;
+    } else if ((calm_frames += frames) > (std::size_t)out_rate * 60 && target > base_target) {
+        target = std::max(base_target, target - 256);
+        calm_frames = 0;
+    }
+    depth_ms = target * 1000 / APU::kSampleRate;
+
+    std::size_t next = 0;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double t = pos;
+        for (int c = 0; c < 2; ++c) {
+            const double p0 = hist[0][c], p1 = hist[1][c], p2 = hist[2][c], p3 = hist[3][c];
+            const double v = p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
+            const int scaled = (int)(v * volume / 100.0);
+            out[i * 2 + c] = (int16_t)std::clamp(scaled, -32768, 32767);
+        }
+        pos += s;
+        while (pos >= 1.0) {
+            pos -= 1.0;
+            std::memmove(hist[0], hist[1], sizeof(hist[0]) * 3);
+            if (next < need) {
+                hist[3][0] = input[next * 2];
+                hist[3][1] = input[next * 2 + 1];
+                ++next;
+            }
+        }
+    }
+}

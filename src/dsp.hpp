@@ -9,6 +9,8 @@
 #include <array>
 #include <cstdint>
 
+class State;
+
 class DSP {
 public:
     struct VoiceInfo {
@@ -22,6 +24,7 @@ public:
     };
 
     void reset();
+    void serialize(State& s);
     void attachRAM(uint8_t* aram) { ram = aram; }
 
     uint8_t read(uint8_t address) const { return regs[address & 0x7F]; }

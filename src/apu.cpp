@@ -1,4 +1,5 @@
 #include "apu.hpp"
+#include "state.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -84,10 +85,25 @@ void APU::tick() {
     }
 }
 
+void APU::setCapture(std::vector<int16_t>* sink) {
+    flushStage();
+    capture = sink;
+}
+
+void APU::queueSamples(const std::vector<int16_t>& stereo) {
+    pushFrames(stereo.data(), stereo.size() / 2);
+}
+
 void APU::flushStage() {
+    if (capture) capture->insert(capture->end(), stage.begin(), stage.begin() + (std::ptrdiff_t)(stage_count * 2));
+    else pushFrames(stage.data(), stage_count);
+    stage_count = 0;
+}
+
+void APU::pushFrames(const int16_t* stereo, std::size_t frames) {
     std::lock_guard<std::mutex> guard(fifo_lock);
-    for (std::size_t i = 0; i < stage_count; ++i) {
-        const int16_t l = stage[i * 2], r = stage[i * 2 + 1];
+    for (std::size_t i = 0; i < frames; ++i) {
+        const int16_t l = stereo[i * 2], r = stereo[i * 2 + 1];
         if (fifo_count == kFifoFrames) {                  // consumer fell behind: drop oldest
             fifo_read = (fifo_read + 1) % kFifoFrames;
             --fifo_count;
@@ -101,7 +117,6 @@ void APU::flushStage() {
         scope_pos = (scope_pos + 1) % kScopeSize;
         peak = std::max(peak, std::max(std::abs((int)l), std::abs((int)r)));
     }
-    stage_count = 0;
 }
 
 std::size_t APU::takeSamples(int16_t* stereo, std::size_t frames) {
@@ -196,4 +211,11 @@ void APU::writeIO(uint16_t address, uint8_t value) {
         break;
     default: break;
     }
+}
+
+void APU::serialize(State& s) {
+    s.tag("APU ");
+    s.all(aram, to_smp, to_cpu, timers, dsp_addr, aux, ipl_visible, cycle, debt, master_hz);
+    core.serialize(s);
+    dsp.serialize(s);
 }

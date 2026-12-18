@@ -1,4 +1,5 @@
 #include "superfx.hpp"
+#include "state.hpp"
 
 #include "mirror.hpp"
 
@@ -55,8 +56,6 @@ uint8_t SuperFX::busyVectorByte(uint32_t address) {
     return pattern[address & 15];
 }
 
-// ---------------------------------------------------------------- memory
-
 uint8_t SuperFX::romAt(std::size_t offset) const {
     return rom_bytes ? rom[mirrorOffset(offset & rom_mask, rom_bytes)] : 0;
 }
@@ -94,13 +93,42 @@ void SuperFX::writeRAMWord(uint16_t address, uint16_t value) {
 }
 
 void SuperFX::reloadROMBuffer() {
+    // without the ROM bus the fetch waits until the S-CPU hands it back
+    if (running() && !(scmr & RON)) {
+        rom_ready = kRomPending;
+        return;
+    }
     if (now < rom_ready) now = rom_ready;
     rom_buffer = busRead(rombr, r[14]);
     rom_ready = now + memCycles();
 }
 
 void SuperFX::waitROM() {
+    if (rom_ready == kRomPending) {
+        rom_ready = now;
+        reloadROMBuffer();
+    }
     if (now < rom_ready) now = rom_ready;
+}
+
+// RON/RAN cleared while running: the GSU waits as soon as it needs that bus
+bool SuperFX::busReady() const {
+    const bool rom_ok = scmr & RON, ram_ok = scmr & RAN;
+    const uint16_t a = r[15];
+    const bool cached = (uint16_t)(a - cbr) < 512 && (cache_valid & (1u << ((a >> 4) & 31)));
+    if (!cached && !((pbr & 0x7F) >= 0x70 ? ram_ok : rom_ok)) return false;
+    const uint8_t op = pipe;
+    const int n = op & 0x0F;
+    const bool a1 = sfr & ALT1, a2 = sfr & ALT2;
+    switch (op >> 4) {
+    case 0x3: return n > 0x0B || ram_ok;                    // ST / STB
+    case 0x4: return n > 0x0C || ram_ok;                    // LD / LDB, PLOT / RPIX
+    case 0x9: return n != 0 || ram_ok;                      // SBK
+    case 0xA: case 0xF: return (a1 == a2) || ram_ok;        // LMS / SMS, LM / SM
+    case 0xD: return n != 0x0F || a2 || rom_ok;             // GETC
+    case 0xE: return n != 0x0F || rom_ok;                   // GETB...
+    default: return true;
+    }
 }
 
 uint8_t SuperFX::fetchCode() {
@@ -127,8 +155,6 @@ uint8_t SuperFX::operand() {
     pipe = fetchCode();
     return v;
 }
-
-// ---------------------------------------------------------------- registers
 
 void SuperFX::setReg(int n, uint16_t v) {
     r[n] = v;
@@ -157,8 +183,6 @@ void SuperFX::stop() {
     pixel_row = 0xFFFFFFFF;
     ++counters.stops;
 }
-
-// ---------------------------------------------------------------- plotting
 
 int SuperFX::bitsPerPixel() const {
     switch (scmr & 3) {
@@ -238,8 +262,6 @@ uint8_t SuperFX::readPixel() {
     return c;
 }
 
-// ---------------------------------------------------------------- execution
-
 void SuperFX::run(int64_t master_clocks) {
     if (!running()) {
         budget = 0;
@@ -248,6 +270,12 @@ void SuperFX::run(int64_t master_clocks) {
     budget += master_clocks * speed_percent / 100;
     const int64_t clocks_per_cycle = (clsr & 1) ? 1 : 2;
     while (running() && budget > 0) {
+        if (!busReady()) {
+            ++counters.bus_waits;
+            now += budget / clocks_per_cycle;
+            budget = 0;
+            break;
+        }
         const int64_t before = now;
         step();
         budget -= (now - before) * clocks_per_cycle;
@@ -561,8 +589,6 @@ void SuperFX::execute(uint8_t op) {
     endInstruction();
 }
 
-// ---------------------------------------------------------------- SNES side
-
 uint8_t SuperFX::readIO(uint16_t address) {
     if (address >= 0x3100 && address < 0x3300)
         return cache[(cbr + (address - 0x3100)) & 511];
@@ -626,4 +652,11 @@ void SuperFX::writeIO(uint16_t address, uint8_t value) {
     case 0x3A: scmr = value; break;
     default: break;
     }
+}
+
+void SuperFX::serialize(State& s) {
+    s.tag("GSU ");
+    s.all(r, sfr, pbr, rombr, rambr, bramr, cbr, scbr, scmr, colr, por, cfgr, clsr);
+    s.all(pipe, r15_written, src, dst, rom_buffer, rom_ready, ram_ready, last_ram_addr, now, budget, irq_line);
+    s.all(cache, cache_valid, pixel_row);
 }

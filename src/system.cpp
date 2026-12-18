@@ -1,8 +1,49 @@
 #include "system.hpp"
 
 #include "msu1.hpp"
+#include "state.hpp"
 
 #include <algorithm>
+#include <filesystem>
+
+namespace {
+
+constexpr uint32_t kStateMagic = 0x54534653;   // "SFST"
+constexpr uint32_t kStateVersion = 1;
+
+uint32_t crc32(const std::vector<uint8_t>& data) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint8_t b : data) {
+        crc ^= b;
+        for (int i = 0; i < 8; ++i) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
+    }
+    return ~crc;
+}
+
+} // namespace
+
+std::string System::findSave(const std::string& rom_path, bool* found) {
+    namespace fs = std::filesystem;
+    const fs::path rom(rom_path);
+    const fs::path dir = rom.parent_path();
+    const std::string stem = rom.stem().string();
+    const std::string file = rom.filename().string();
+    std::vector<fs::path> spots = {dir / (stem + ".srm"), dir / (file + ".srm"), dir / (stem + ".sav")};
+    for (const char* sub : {"saves", "Saves", "SAVES", "save", "Save", "sram", "SRAM"}) {
+        spots.push_back(dir / sub / (stem + ".srm"));
+        spots.push_back(dir / sub / (stem + ".sav"));
+        if (dir.has_parent_path() && dir.parent_path() != dir) spots.push_back(dir.parent_path() / sub / (stem + ".srm"));
+    }
+    std::error_code ec;
+    for (const auto& spot : spots) {
+        if (fs::is_regular_file(spot, ec) && fs::file_size(spot, ec) > 0) {
+            if (found) *found = true;
+            return spot.string();
+        }
+    }
+    if (found) *found = false;
+    return spots[0].string();
+}
 
 System::System() {
     cpu.connectBus(&bus);
@@ -16,9 +57,12 @@ bool System::load(const std::string& path, std::string& error) {
     rom_path = path;
     const std::size_t dot = path.find_last_of('.');
     const std::size_t slash = path.find_last_of("/\\");
-    save_path = (dot != std::string::npos && (slash == std::string::npos || dot > slash) ? path.substr(0, dot) : path) + ".srm";
+    base_path = dot != std::string::npos && (slash == std::string::npos || dot > slash) ? path.substr(0, dot) : path;
+    save_path = findSave(path);
+    rom_crc = crc32(cart->romData()) ^ crc32(cart->slotData());
     if (cart->hasBattery()) cart->loadSave(save_path);
     saved_copy = cart->saveRAM();
+    saved_clock = cart->clockOffset();
     bus.attach(cart.get());
     apu.setExtraSource(cart->msu1());
     powerCycle();
@@ -57,23 +101,106 @@ void System::runFrame() {
     bus.clearFrameDone();
     int guard = 0;
     while (!bus.frameDone() && ++guard < 4000000) {
-        int clocks;
-        if (bus.hasStall()) {
-            clocks = bus.takeStall();
-        } else {
-            cpu.setIRQLine(bus.irqLine());
-            if (bus.takeNMI()) cpu.nmi();
-            clocks = cpu.step();
-        }
-        const int left = bus.advance(clocks);
-        if (left > 0) bus.addStall(left);         // finish the rest next frame
+        cpu.setIRQLine(bus.irqLine());
+        if (bus.takeNMI()) cpu.nmi();
+        cpu.step();
     }
 }
 
 bool System::flushSave() {
     if (!cart || !cart->hasBattery()) return false;
-    if (cart->saveRAM() == saved_copy) return false;
+    // a clock set by the game counts as a change too
+    if (cart->saveRAM() == saved_copy && cart->clockOffset() == saved_clock) return false;
     if (!cart->writeSave(save_path)) return false;
     saved_copy = cart->saveRAM();
+    saved_clock = cart->clockOffset();
+    return true;
+}
+
+bool System::cpuLost() {
+    if (!cart || cpu.isHalted()) return false;
+    const uint32_t pc = cpu.getProgramCounter();
+    const uint8_t bank = (uint8_t)(pc >> 16);
+    if (bank == 0x7E || bank == 0x7F) return false;
+    if (!(bank & 0x40) && (pc & 0xFFFF) < 0x8000) return false;   // RAM, I/O and expansion: leave alone
+    uint8_t value = 0;
+    return !cart->read(pc, value);
+}
+
+std::string System::statePath(int slot) const {
+    return base_path + ".st" + std::to_string(slot);
+}
+
+std::vector<uint8_t> System::saveState() {
+    std::vector<uint8_t> out;
+    saveState(out);
+    return out;
+}
+
+void System::saveState(std::vector<uint8_t>& out) {
+    State s(out);
+    uint32_t magic = kStateMagic, version = kStateVersion, crc = rom_crc;
+    s.all(magic, version, crc);
+    cpu.serialize(s);
+    ppu.serialize(s);
+    apu.serialize(s);
+    bus.serialize(s);
+    if (cart) cart->serialize(s);
+    bus.serializePorts(s);
+}
+
+void System::restoreState(const std::vector<uint8_t>& data) {
+    State s(data);
+    uint32_t magic = 0, version = 0, crc = 0;
+    s.all(magic, version, crc);
+    cpu.serialize(s);
+    ppu.serialize(s);
+    apu.serialize(s);
+    bus.serialize(s);
+    if (cart) cart->serialize(s);
+    if (s.more()) bus.serializePorts(s);
+}
+
+bool System::loadState(const std::vector<uint8_t>& data, std::string& error) {
+    if (!cart) {
+        error = "No game is running.";
+        return false;
+    }
+    State s(data);
+    uint32_t magic = 0, version = 0, crc = 0;
+    s.all(magic, version, crc);
+    if (!s.ok || magic != kStateMagic) {
+        error = "That isn't a Super Furamicom save state.";
+        return false;
+    }
+    if (version != kStateVersion) {
+        error = "The save state is from a different version.";
+        return false;
+    }
+    if (crc != rom_crc) {
+        error = "The save state belongs to a different game.";
+        return false;
+    }
+    const std::vector<uint8_t> before = saveState();
+    cpu.serialize(s);
+    ppu.serialize(s);
+    apu.serialize(s);
+    bus.serialize(s);
+    cart->serialize(s);
+    if (s.more()) bus.serializePorts(s);
+    if (!s.finished()) {
+        State undo(before);
+        uint32_t m = 0, v = 0, c = 0;
+        undo.all(m, v, c);
+        cpu.serialize(undo);
+        ppu.serialize(undo);
+        apu.serialize(undo);
+        bus.serialize(undo);
+        cart->serialize(undo);
+        bus.serializePorts(undo);
+        error = "The save state is damaged.";
+        return false;
+    }
+    apu.clearAudio();
     return true;
 }

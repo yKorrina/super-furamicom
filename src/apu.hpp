@@ -15,6 +15,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <vector>
+
+class State;
 
 // Something that adds its own sound to the output (the MSU-1).
 class AudioSource {
@@ -37,6 +40,7 @@ public:
 
     APU();
     void reset();
+    void serialize(State& s);
 
     // main CPU side ($2140-$2143)
     uint8_t readPort(int port) { return to_cpu[port & 3]; }
@@ -50,17 +54,19 @@ public:
 
     // audio output
     std::size_t takeSamples(int16_t* stereo, std::size_t frames);
+    // while capturing, new samples go to `sink` instead of the sound queue
+    // (frames run ahead of time); nullptr sends them to the queue again
+    void setCapture(std::vector<int16_t>* sink);
+    void queueSamples(const std::vector<int16_t>& stereo);
     std::size_t bufferedFrames() const;
     void clearAudio();
     void copyScope(int16_t* out, std::size_t count) const;
 
-    // settings
     void setVoiceMask(uint8_t mask) { dsp.setVoiceMask(mask); }
     uint8_t getVoiceMask() const { return dsp.getVoiceMask(); }
     void setEchoEnabled(bool on) { dsp.setEchoEnabled(on); }
     void setInterpolation(bool on) { dsp.setInterpolation(on); }
 
-    // inspection
     const SPC700& smp() const { return core; }
     const DSP& sound() const { return dsp; }
     uint8_t dspRegister(uint8_t r) const { return dsp.read(r); }
@@ -98,6 +104,8 @@ private:
     std::size_t fifo_read = 0, fifo_count = 0;
     std::array<int16_t, kStageFrames * 2> stage{};
     std::size_t stage_count = 0;
+    std::vector<int16_t>* capture = nullptr;
+    void pushFrames(const int16_t* stereo, std::size_t frames);
     std::array<int16_t, kScopeSize> scope{};
     std::size_t scope_pos = 0;
     uint64_t samples_made = 0;

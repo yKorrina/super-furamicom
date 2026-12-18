@@ -1,5 +1,5 @@
 // Live switches for the sound voices, background/sprite layers and a few
-// effects, so you can pull a game's picture and music apart (F6).
+// effects, so you can pull a game's picture and music apart (F10).
 
 #pragma once
 

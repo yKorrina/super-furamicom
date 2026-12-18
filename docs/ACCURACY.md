@@ -9,13 +9,17 @@ recorded test vectors.
 ## Timing model
 
 The whole machine runs off the 21.477 MHz master clock (21.281 MHz on PAL).
-The 65C816 reports how many master clocks each instruction took, and the bus
-moves the PPU counters, DMA, HDMA, IRQ timers and the sound chip forward by
-that much. A line is 1364 clocks, with the 40-clock DRAM refresh at 538.
+The 65C816 reports the time of every bus access and internal cycle as it
+happens, and the bus moves the PPU counters, HDMA, IRQ timers and the sound
+chip forward right then, so a register read in the middle of an instruction
+sees the counters at that exact cycle. A line is 1364 clocks, with the
+40-clock DRAM refresh at 538.
 
-The PPU draws each line once the CPU has reached the end of the visible part
-of that line. Register writes in the middle of a line show up on the next
-one, which is fine for nearly all games but not for a few raster tricks.
+The PPU works out which sprites are on a line at its start and then draws the
+line in pieces: before every write to a PPU register it draws the pixels the
+beam has already passed (dot x sits at clock 88 + 4x). Scroll, color, window
+and mode changes in the middle of a line land on the right pixel. The rest of
+the line is drawn at clock 1100, just before HDMA runs.
 
 The SPC700 and S-DSP run on their own clock (1.024 MHz) and are caught up
 with the CPU whenever the CPU touches the sound ports, and at the end of each
@@ -54,11 +58,40 @@ frame.
 - VRAM is only writable during blanking; OAM and CGRAM address handling
   follows the hardware.
 
+## Joypad
+
+Automatic reading starts with vblank and takes about three lines; $4212 bit
+0 is set for those lines and $4218-$421F hold the result once it ends. A
+game that reads them while the read is still running sees the previous
+values.
+
+Each port is modelled as a device on the strobe, clock and two data lines.
+The automatic read strobes both ports and clocks 16 bits out of all four
+lines, so whatever is plugged in sees the same pulses as on the console:
+
+- Pad: 16 bits, then ones.
+- Mouse: 32 bits (buttons, speed setting, ID 1, then direction and size of
+  the motion since the last strobe). A clock while the strobe is held steps
+  the speed setting, which is how games set it. Motion that isn't read piles
+  up, and each axis reports at most 127 per strobe.
+- Super Scope: fire (once per press, or while held in turbo mode), cursor,
+  turbo, pause (once per press), offscreen and ID $F. While fire or cursor is
+  reported, the gun pulls the I/O line low as the beam passes where it
+  points, which latches the PPU counters at H = X + 40, V = Y + 1 if $4201
+  bit 7 is left high.
+- Multitap: four pads behind one port; $4201 bit 7 (bit 6 for port 1) picks
+  players 2/3 or 4/5 on the two data lines, and the second line reads high
+  while strobed, which is how games detect it.
+
 ## DMA and HDMA
 
 All eight transfer patterns, both directions, fixed/increment/decrement,
 indirect HDMA, the repeat flag, the 8-bit line counter, and the clocks DMA
-takes away from the CPU.
+takes away from the CPU. General DMA moves one byte every 8 clocks in real
+time, so the counters, HDMA and the PPU keep going while it runs, and an HDMA
+channel that starts stops a DMA on the same channel. Channels switched on in
+the middle of a frame start from whatever their table registers hold (this is
+what Yoshi's Island's intro text relies on).
 
 ## SuperFX
 
@@ -70,6 +103,9 @@ takes away from the CPU.
   128/160/192 lines and OBJ mode.
 - SNES reads from ROM while the GSU owns it return the interrupt vector
   pattern the hardware gives.
+- When the S-CPU takes the ROM or RAM bus back (clearing RON/RAN) while the
+  GSU runs, the GSU waits as soon as it needs that bus and carries on when
+  it gets it back, including a ROM buffer fetch started in between.
 - The GSU homebrew instruction test ROMs pass; Yoshi's Island runs.
 - Speed can be raised to 400% for less slowdown.
 
@@ -80,20 +116,87 @@ the 2/4 bpp bitmap view), Super MMC banking, normal and character-conversion
 DMA (types 1 and 2), the arithmetic unit, the variable-length bit reader, H/V
 timers and the interrupt registers. Super Mario RPG runs.
 
-## DSP-1
+## NEC DSP and Seta chips
 
-The command set is implemented with ordinary math following the documented
-behaviour of each command (multiply, inverse, triangle, radius, range,
-distance, rotate, polar, the projection setup and raster/project/target
-commands, attitude and the coordinate conversions). It doesn't reproduce the
-chip's exact rounding, so values can be off by one in the last bit.
-Super Mario Kart races work.
+The uPD77C25 (DSP-1 to DSP-4) and uPD96050 (ST010, ST011) are emulated at the
+instruction level from nocash's description of the chip: the 24-bit
+instruction word with its ALU, move and jump forms, the two accumulators and
+flag sets, the 16x16 multiplier that runs every cycle, the data pointer
+modifiers, the stack, and the status/data registers the SNES talks to. With
+the firmware file present the games run the real program, so results are bit
+exact. The ST010/ST011 data RAM is battery backed and mapped at $68-$6F.
+
+A unit test assembles a tiny program by hand and checks the result through
+the SNES side.
+
+When `dsp1b.rom` is missing, DSP-1 games use a fallback that evaluates each
+command with ordinary math. It doesn't reproduce the chip's rounding, so
+values can be off by one in the last bit; Super Mario Kart races work.
+
+## S-DD1, OBC1, S-RTC
+
+- S-DD1: the bank registers for $C0-$FF and the decompressor (bit-plane
+  modes, the context model and the probability state machine). Compressed
+  data is produced as DMA reads it, the way the chip does it.
+- OBC1: the sprite attribute helper in Metal Combat.
+- S-RTC: the nibble command protocol; the clock follows the computer's clock
+  and its offset is stored with the battery save.
+
+## Cx4
+
+The HG51B169 runs Capcom's program from the cartridge ROM: 16-bit opcodes
+in 256-word pages, a page register for far jumps and calls, an 8-entry call
+stack, 24-bit A, multiply result, 16 general registers shared with the S-CPU
+at $7F80, and the 3 KB data RAM. The flag behaviour was checked against how
+the game's own code uses it (moves and exchanges leave the flags alone; add,
+subtract and compare set N, Z and C, with carry meaning no borrow). The
+1024-entry constant table is computed from the formulas it follows, rounded
+down; it matches a dump of the chip entry for entry. A command runs to its
+end as soon as it is started, since the chip's timing isn't known.
+
+## SPC7110
+
+- Decompression: the three modes (1, 2 and 4 bits per pixel) with the
+  adaptive context model, checked against reference data. Output is made
+  as $4800 or bank $50 is read. The start offset counts bytes, pairs or
+  groups of four depending on the mode.
+- The data port at $4810/$481A with its step, offset, sign and auto-add
+  options. It reads zeros until it's set up, which Hudson's own test
+  program checks.
+- Multiply and divide, unsigned or signed ($482E bit 0). Results are
+  ready at once.
+- Banks $D0-$FF map 1 MB pieces of the data ROM through $4831-$4833;
+  save RAM only answers once $4830 bit 7 is set.
+- The RTC-4513 for Far East of Eden Zero: command, index and data nibbles,
+  12/24-hour modes, and the control registers kept with the save.
+- A fresh save RAM gets the "SPC7110 CHECK OK" mark that the factory test
+  leaves, so the games start instead of running the test.
+
+## Sufami Turbo
+
+BIOS at $00-$1F, slot A ROM at $20-$3F and its save RAM at $60-$63 (all in
+the upper half of each bank), sized from the mini cartridge's header. Slot B
+is empty.
+
+## Save states, rewind, netplay
+
+Every part of the machine (both CPUs, the PPU and its in-progress line, the
+sound chips, DMA, cartridge RAM and coprocessors) is written to a tagged
+binary state. Saving and loading the same state gives the same next frames
+bit for bit, which was checked across several games. Rewind stores the
+difference between neighbouring states with runs of zeroes packed, so a push
+takes about 0.2 ms. Netplay sends the full state once and then only the pads,
+and both sides compare a work-RAM hash every two seconds.
 
 ## MSU-1
 
 Data file seeking and reading, track selection, volume, repeat and the
 status flags. PCM tracks are resampled from 44.1 kHz to the console's
 32 kHz and mixed after the S-DSP.
+
+## Analog video
+
+See [VIDEO_SIGNAL.md](VIDEO_SIGNAL.md).
 
 ## How it was tested
 
@@ -109,8 +212,12 @@ status flags. PCM tracks are resampled from 44.1 kHz to the console's
 
 ## Known problems
 
-- Mid-line register changes are not visible (see above).
-- The DSP-1 is not bit exact.
-- Chips that are missing entirely: S-DD1, SPC7110, Cx4, DSP-2/3/4,
-  ST010/011/018, OBC1, S-RTC, BS-X, Super Game Boy.
-- A thin stray stripe appears in one of Yoshi's Island's intro text boxes.
+- The DSP-1 fallback (without `dsp1b.rom`) is not bit exact.
+- Chips that are missing entirely: ST018, BS-X, Super Game Boy.
+- The Cx4 and the SPC7110's multiply/divide unit finish instantly.
+- The game clock of S-RTC and SPC7110 games follows the computer's clock, so
+  replays of those two games across a second boundary can differ.
+- Sprites for a line are picked at the start of the line, so OAM changes in
+  the middle of a line are seen one line late.
+- The sound chip is caught up when the CPU touches its ports and once per
+  frame, not cycle by cycle against the CPU.

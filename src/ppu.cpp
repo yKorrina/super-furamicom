@@ -1,4 +1,5 @@
 #include "ppu.hpp"
+#include "state.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -33,21 +34,45 @@ inline uint16_t directColor(uint8_t p, uint8_t pal) {
     return (uint16_t)(r | (g << 5) | (b << 10));
 }
 
-// one row of an 8-pixel character, 2/4/8 bits per pixel
-inline void decodeRow(const uint16_t* vram, uint32_t char_word, int row, int bpp, uint8_t out[8]) {
-    uint8_t planes[8] = {};
+// each bit of a plane byte moved to the low bit of its own byte, leftmost pixel first
+struct Spread {
+    uint64_t v[256];
+    constexpr Spread() : v() {
+        for (int b = 0; b < 256; ++b)
+            for (int i = 0; i < 8; ++i)
+                if (b & (0x80 >> i)) v[b] |= 1ull << (i * 8);
+    }
+};
+constexpr Spread kSpread;
+
+// one row of an 8-pixel character, 2/4/8 bits per pixel, a byte per pixel
+inline uint64_t rowBits(const uint16_t* vram, uint32_t char_word, int row, int bpp) {
+    uint64_t v = 0;
     for (int pair = 0; pair < bpp / 2; ++pair) {
         const uint16_t w = vram[(char_word + (uint32_t)pair * 8 + (uint32_t)row) & 0x7FFF];
-        planes[pair * 2] = (uint8_t)w;
-        planes[pair * 2 + 1] = (uint8_t)(w >> 8);
+        v |= kSpread.v[w & 0xFF] << (pair * 2);
+        v |= kSpread.v[w >> 8] << (pair * 2 + 1);
     }
-    for (int i = 0; i < 8; ++i) {
-        const int bit = 7 - i;
-        uint8_t v = 0;
-        for (int p = 0; p < bpp; ++p) v |= (uint8_t)(((planes[p] >> bit) & 1) << p);
-        out[i] = v;
-    }
+    return v;
 }
+
+inline void decodeRow(const uint16_t* vram, uint32_t char_word, int row, int bpp, uint8_t out[8]) {
+    const uint64_t v = rowBits(vram, char_word, row, bpp);
+    for (int i = 0; i < 8; ++i) out[i] = (uint8_t)(v >> (i * 8));
+}
+
+// 5-bit color channel at brightness 0-15, widened to 8 bits
+struct Levels {
+    uint8_t v[16][32];
+    constexpr Levels() : v() {
+        for (int b = 0; b < 16; ++b)
+            for (int c = 0; c < 32; ++c) {
+                const int s = c * b / 15;
+                v[b][c] = (uint8_t)((s << 3) | (s >> 2));
+            }
+    }
+};
+constexpr Levels kLevels;
 
 } // namespace
 
@@ -101,8 +126,6 @@ void PPU::reset() {
     mosaic_origin = 1;
 }
 
-// ---------------------------------------------------------------- VRAM / OAM
-
 uint16_t PPU::vramMapped() const {
     const uint16_t a = vram_addr;
     switch ((vmain >> 2) & 3) {
@@ -138,8 +161,6 @@ uint8_t PPU::readOAM() {
     oam_addr = (uint16_t)((oam_addr + 1) & 0x3FF);
     return v;
 }
-
-// ---------------------------------------------------------------- registers
 
 void PPU::write(uint8_t reg, uint8_t v) {
     switch (reg) {
@@ -313,10 +334,15 @@ void PPU::vblankStart() {
     if (!(display & 0x80)) oam_addr = (uint16_t)(oam_base << 1);
 }
 
-// ---------------------------------------------------------------- windows
-
-void PPU::buildWindows() {
+void PPU::buildWindows(int x0, int x1) {
+    const uint8_t used = (uint8_t)(((tmw | tsw) & 0x1F) | ((cgwsel & 0xF0) ? 0x20 : 0));
+    if (!used) return;
+    // which of the two windows covers each pixel, as a 2-bit index
+    uint8_t cover[256];
+    for (int x = x0; x < x1; ++x)
+        cover[x] = (uint8_t)(((x >= wh[0] && x <= wh[1]) ? 2 : 0) | ((x >= wh[2] && x <= wh[3]) ? 1 : 0));
     for (int layer = 0; layer < 6; ++layer) {
+        if (!(used & (1 << layer))) continue;
         uint8_t sel, logic;
         if (layer < 2) { sel = (uint8_t)((w12sel >> (layer * 4)) & 15); logic = (uint8_t)((wbglog >> (layer * 2)) & 3); }
         else if (layer < 4) { sel = (uint8_t)((w34sel >> ((layer - 2) * 4)) & 15); logic = (uint8_t)((wbglog >> (layer * 2)) & 3); }
@@ -325,10 +351,11 @@ void PPU::buildWindows() {
 
         const bool e1 = sel & 2, i1 = sel & 1, e2 = sel & 8, i2 = sel & 4;
         auto& mask = window_mask[layer];
-        if (!e1 && !e2) { mask.fill(0); continue; }
-        for (int x = 0; x < 256; ++x) {
-            const bool in1 = (x >= wh[0] && x <= wh[1]) != i1;
-            const bool in2 = (x >= wh[2] && x <= wh[3]) != i2;
+        if (!e1 && !e2) { std::fill(mask.begin() + x0, mask.begin() + x1, (uint8_t)0); continue; }
+        uint8_t result[4];
+        for (int c = 0; c < 4; ++c) {
+            const bool in1 = ((c & 2) != 0) != i1;
+            const bool in2 = ((c & 1) != 0) != i2;
             bool m;
             if (e1 && !e2) m = in1;
             else if (!e1) m = in2;
@@ -340,12 +367,11 @@ void PPU::buildWindows() {
                 default: m = in1 == in2; break;
                 }
             }
-            mask[x] = m;
+            result[c] = m;
         }
+        for (int x = x0; x < x1; ++x) mask[x] = result[cover[x]];
     }
 }
-
-// ---------------------------------------------------------------- backgrounds
 
 uint16_t PPU::mapEntry(int n, int tx, int ty) const {
     const Background& b = bg[n];
@@ -355,14 +381,15 @@ uint16_t PPU::mapEntry(int n, int tx, int ty) const {
     return vram[addr & 0x7FFF];
 }
 
-void PPU::drawBackground(int n, int bpp, int v, bool hires) {
+void PPU::drawBackground(int n, int bpp, int v, bool hires, int x0, int x1) {
     Layer& out = line[n];
     const Background& b = bg[n];
     const int mode = bgmode & 7;
     const bool big = bgmode & (0x10 << n);
     const int tile_w = (hires || big) ? 16 : 8;
     const int tile_h = big ? 16 : 8;
-    const int width = hires ? 512 : 256;
+    const int first = hires ? x0 * 2 : x0;
+    const int last = hires ? x1 * 2 : x1;
     const bool opt = (mode == 2 || mode == 4 || mode == 6) && n < 2;
     const bool direct = bpp == 8 && (cgwsel & 1);
     const int pal_base = (mode == 0) ? n * 32 : 0;
@@ -375,11 +402,53 @@ void PPU::drawBackground(int n, int bpp, int v, bool hires) {
     // hi-res interlace walks the background two lines at a time, one field per frame
     if (hires && (setini & 0x01)) y = (y << 1) | (field ? 1 : 0);
 
+    if (!opt) {
+        const int shift_w = tile_w == 16 ? 4 : 3;
+        const int shift_h = tile_h == 16 ? 4 : 3;
+        const int px0 = hires ? b.hofs * 2 : b.hofs;
+        const int py = b.vofs + y;
+        const int ty = py >> shift_h;
+        const int words_per_char = bpp * 4;
+        uint8_t row[16];
+        for (int x = first; x < last;) {
+            const int px = px0 + x;
+            const int in_tile = px & (tile_w - 1);
+            const int span = std::min(tile_w - in_tile, last - x);
+            const uint16_t entry = mapEntry(n, px >> shift_w, ty);
+            int fy = py & (tile_h - 1);
+            if (entry & 0x8000) fy = tile_h - 1 - fy;
+            const int tile = entry & 0x3FF;
+            const bool flip = entry & 0x4000;
+            uint64_t any = 0;
+            for (int half = 0; half < tile_w / 8; ++half) {
+                const int hx = flip ? (tile_w / 8 - 1 - half) : half;
+                const int ch = (tile + hx + ((fy >> 3) << 4)) & 0x3FF;
+                const uint64_t bits = rowBits(vram.data(), b.char_base + (uint32_t)ch * words_per_char, fy & 7, bpp);
+                any |= bits;
+                for (int i = 0; i < 8; ++i) row[half * 8 + i] = (uint8_t)(bits >> ((flip ? 7 - i : i) * 8));
+            }
+            if (!any) {                     // a see-through row: nothing to draw
+                x += span;
+                continue;
+            }
+            const uint8_t pal = (entry >> 10) & 7;
+            const uint8_t prio = (uint8_t)(((entry >> 13) & 1) + 1);
+            const uint16_t* colors = cgram.data() + (bpp == 8 ? 0 : bpp == 4 ? pal * 16 : pal_base + pal * 4);
+            for (int i = 0; i < span; ++i) {
+                const uint8_t idx = row[in_tile + i];
+                if (!idx) continue;
+                out.color[x + i] = direct ? directColor(idx, pal) : colors[idx];
+                out.prio[x + i] = prio;
+            }
+            x += span;
+        }
+    }
+
     int last_key = -1;
     uint8_t row[16];
     uint16_t entry = 0;
 
-    for (int x = 0; x < width; ++x) {
+    for (int x = first; opt && x < last; ++x) {
         int hofs = b.hofs, vofs = b.vofs;
         if (opt) {
             const int lx = hires ? (x >> 1) : x;
@@ -434,7 +503,7 @@ void PPU::drawBackground(int n, int bpp, int v, bool hires) {
 
     if (mosaic & (1 << n)) {
         const int size = ((mosaic >> 4) + 1) * (hires ? 2 : 1);
-        for (int x = 0; x < width; ++x) {
+        for (int x = first; x < last; ++x) {
             const int src = x - x % size;
             out.color[x] = out.color[src];
             out.prio[x] = out.prio[src];
@@ -442,7 +511,7 @@ void PPU::drawBackground(int n, int bpp, int v, bool hires) {
     }
 }
 
-void PPU::drawMode7(int v) {
+void PPU::drawMode7(int v, int x0, int x1) {
     const bool ext = setini & 0x40;
     int y = v;
     if (mosaic & 1) {
@@ -452,15 +521,15 @@ void PPU::drawMode7(int v) {
     const int over = m7sel >> 6;
     const int sy = (m7sel & 2) ? 255 - y : y;
     const int a = m7reg[0], b = m7reg[1], c = m7reg[2], d = m7reg[3];
-    const int x0 = m7reg[4], y0 = m7reg[5];
-    const int dx = clip10(m7hofs - x0);
-    const int dy = clip10(m7vofs - y0);
+    const int cx = m7reg[4], cy = m7reg[5];
+    const int dx = clip10(m7hofs - cx);
+    const int dy = clip10(m7vofs - cy);
     // the hardware drops the low 6 bits of each product when it sets up a line
-    const int origin_x = ((a * dx) & ~63) + ((b * dy) & ~63) + ((b * sy) & ~63) + x0 * 256;
-    const int origin_y = ((c * dx) & ~63) + ((d * dy) & ~63) + ((d * sy) & ~63) + y0 * 256;
+    const int origin_x = ((a * dx) & ~63) + ((b * dy) & ~63) + ((b * sy) & ~63) + cx * 256;
+    const int origin_y = ((c * dx) & ~63) + ((d * dy) & ~63) + ((d * sy) & ~63) + cy * 256;
     const bool direct = cgwsel & 1;
 
-    for (int x = 0; x < 256; ++x) {
+    for (int x = x0; x < x1; ++x) {
         const int sx = (m7sel & 1) ? 255 - x : x;
         const int tx = (origin_x + a * sx) >> 8;
         const int ty = (origin_y + c * sx) >> 8;
@@ -483,7 +552,7 @@ void PPU::drawMode7(int v) {
         const int size = (mosaic >> 4) + 1;
         for (int layer = 0; layer < 2; ++layer) {
             if (!(mosaic & (1 << layer))) continue;
-            for (int x = 0; x < 256; ++x) {
+            for (int x = x0; x < x1; ++x) {
                 const int src = x - x % size;
                 line[layer].color[x] = line[layer].color[src];
                 line[layer].prio[x] = line[layer].prio[src];
@@ -492,9 +561,7 @@ void PPU::drawMode7(int v) {
     }
 }
 
-// ---------------------------------------------------------------- sprites
-
-void PPU::drawSprites(int v) {
+void PPU::drawSprites(int v, bool draw) {
     Layer& out = line[4];
     const int row = v - 1;
     const int size_sel = obsel >> 5;
@@ -548,6 +615,7 @@ void PPU::drawSprites(int v) {
                 stat_time_over = true;
                 return;
             }
+            if (!draw) continue;
             const int src_col = (attr & 0x40) ? (w / 8 - 1 - col) : col;
             // columns wrap inside the low nibble, rows inside the 16-row table
             const int t = (tile & 0x100) | ((((tile >> 4) + (dy >> 3)) & 0x0F) << 4) | ((tile + src_col) & 0x0F);
@@ -567,126 +635,186 @@ void PPU::drawSprites(int v) {
     }
 }
 
-// ---------------------------------------------------------------- composition
+namespace {
+const DepthTable& depthFor(uint8_t bgmode, uint8_t setini) {
+    switch (bgmode & 7) {
+    case 0: return kMode0;
+    case 1: return (bgmode & 0x08) ? kMode1Hi : kMode1;
+    case 6: return kMode6;
+    case 7: return (setini & 0x40) ? kMode7Ext : kMode7;
+    default: return kMode2;
+    }
+}
+} // namespace
 
 int PPU::zOrder(int layer, int prio) const {
-    const DepthTable* t;
-    switch (bgmode & 7) {
-    case 0: t = &kMode0; break;
-    case 1: t = (bgmode & 0x08) ? &kMode1Hi : &kMode1; break;
-    case 6: t = &kMode6; break;
-    case 7: t = (setini & 0x40) ? &kMode7Ext : &kMode7; break;
-    default: t = &kMode2; break;
-    }
-    return t->depth[layer][prio & 3];
+    return depthFor(bgmode, setini).depth[layer][prio & 3];
 }
 
 uint16_t PPU::blend(uint16_t a, uint16_t b, bool subtract, bool half) const {
-    int out = 0;
-    for (int shift = 0; shift < 15; shift += 5) {
-        const int ca = (a >> shift) & 31, cb = (b >> shift) & 31;
-        int c = subtract ? std::max(0, ca - cb) : ca + cb;
-        if (half) c >>= 1;
-        out |= std::min(c, 31) << shift;
+    int r = a & 31, g = (a >> 5) & 31, bl = (a >> 10) & 31;
+    const int r2 = b & 31, g2 = (b >> 5) & 31, b2 = (b >> 10) & 31;
+    if (subtract) {
+        r = std::max(0, r - r2); g = std::max(0, g - g2); bl = std::max(0, bl - b2);
+    } else {
+        r += r2; g += g2; bl += b2;
     }
-    return (uint16_t)out;
+    if (half) { r >>= 1; g >>= 1; bl >>= 1; }
+    return (uint16_t)(std::min(r, 31) | (std::min(g, 31) << 5) | (std::min(bl, 31) << 10));
 }
 
-void PPU::compose(int v, bool hires, bool pseudo) {
+void PPU::compose(int v, bool hires, bool pseudo, int x0, int x1) {
     const int row = v - 1;
     uint32_t* dst = &framebuffer[(std::size_t)row * kWidth];
+    uint32_t* raw = &rawbuffer[(std::size_t)row * kWidth];
     const int bright = display & 15;
-    const auto shade = [bright](uint16_t c) -> uint32_t {
-        if (bright == 15) return toARGB(c);
-        // brightness 0 is fully black on hardware
-        const int r = (c & 31) * bright / 15;
-        const int g = ((c >> 5) & 31) * bright / 15;
-        const int b = ((c >> 10) & 31) * bright / 15;
-        return toARGB((uint16_t)(r | (g << 5) | (b << 10)));
+    const uint32_t level = (uint32_t)bright << 16;
+    const uint8_t* lv = kLevels.v[bright];
+    const auto shade = [lv](uint16_t c) -> uint32_t {
+        return 0xFF000000u | ((uint32_t)lv[c & 31] << 16) | ((uint32_t)lv[(c >> 5) & 31] << 8) | lv[(c >> 10) & 31];
     };
+    const DepthTable& depth_of = depthFor(bgmode, setini);
 
-    const uint8_t main_on = tm & user_main, sub_on = ts & user_sub;
-    struct Pick { uint16_t color; int src; bool math_ok; };
-    const auto pick = [&](bool main_screen, int bg_col, int x) -> Pick {
-        const uint8_t on = main_screen ? main_on : sub_on;
-        const uint8_t win = main_screen ? tmw : tsw;
-        Pick best{cgram[0], 5, true};
-        int depth = 0;
-        for (int layer = 0; layer < 5; ++layer) {
-            if (!(on & (1 << layer))) continue;
-            if ((win & (1 << layer)) && window_mask[layer][x]) continue;
-            const int col = layer == 4 ? x : bg_col;
-            const uint8_t p = line[layer].prio[col];
-            if (!p) continue;
-            const int z = zOrder(layer, p - 1);
-            if (z > depth) {
-                depth = z;
-                best = {line[layer].color[col], layer, layer != 4 || line[4].math_ok[col]};
+    // depth by layer and stored priority (0 = transparent)
+    uint8_t ztab[5][5];
+    for (int layer = 0; layer < 5; ++layer) {
+        ztab[layer][0] = 0;
+        for (int p = 1; p < 5; ++p) ztab[layer][p] = depth_of.depth[layer][(p - 1) & 3];
+    }
+    struct Screen { int count = 0; int layer[5]; bool windowed[5]; };
+    const auto screen = [](uint8_t on, uint8_t win) {
+        Screen sc;
+        for (int layer = 0; layer < 5; ++layer)
+            if (on & (1 << layer)) {
+                sc.layer[sc.count] = layer;
+                sc.windowed[sc.count++] = win & (1 << layer);
+            }
+        return sc;
+    };
+    const Screen main_screen_layers = screen(tm & user_main, tmw), sub_screen_layers = screen(ts & user_sub, tsw);
+
+    // front-most pixel of each screen, one layer at a time across the segment
+    struct Front { uint8_t z[256]; uint8_t src[256]; uint8_t math_ok[256]; uint16_t color[256]; };
+    const auto front = [&](const Screen& sc, bool sub_side, Front& f) {
+        for (int x = x0; x < x1; ++x) {
+            f.z[x] = 0;
+            f.src[x] = 5;
+            f.math_ok[x] = 1;
+            f.color[x] = cgram[0];
+        }
+        for (int i = 0; i < sc.count; ++i) {
+            const int layer = sc.layer[i];
+            const uint8_t* zt = ztab[layer];
+            const Layer& l = line[layer];
+            const uint8_t* mask = window_mask[layer].data();
+            const bool windowed = sc.windowed[i];
+            const int step = (hires && layer != 4) ? 2 : 1;
+            const int offset = (hires && layer != 4 && !sub_side) ? 1 : 0;
+            for (int x = x0; x < x1; ++x) {
+                if (windowed && mask[x]) continue;
+                const int col = x * step + offset;
+                const uint8_t z = zt[l.prio[col]];
+                if (z > f.z[x]) {
+                    f.z[x] = z;
+                    f.src[x] = (uint8_t)layer;
+                    f.color[x] = l.color[col];
+                    f.math_ok[x] = layer != 4 || l.math_ok[col];
+                }
             }
         }
-        return best;
     };
 
     const int black_region = (cgwsel >> 6) & 3;
     const int math_region = (cgwsel >> 4) & 3;
     const bool use_sub = cgwsel & 0x02;
+    Front m, sub;
+    front(main_screen_layers, false, m);
+    const bool any_sub = hires || pseudo || (use_sub && (cgadsub & 0x3F));
+    if (any_sub) front(sub_screen_layers, true, sub);
 
-    for (int x = 0; x < 256; ++x) {
-        const int main_col = hires ? x * 2 + 1 : x;
-        const int sub_col = hires ? x * 2 : x;
-        const Pick m = pick(true, main_col, x);
+    for (int x = x0; x < x1; ++x) {
         const bool win = window_mask[5][x];
         const bool force_black = black_region == 3 || (black_region == 1 && !win) || (black_region == 2 && win);
         const bool math_window = math_region == 0 || (math_region == 1 && win) || (math_region == 2 && !win);
 
-        uint16_t color = force_black ? 0 : m.color;
-        const uint8_t layer_bit = (uint8_t)(m.src == 5 ? 0x20 : (1 << m.src));
-        Pick s{0, 5, true};
+        uint16_t color = force_black ? 0 : m.color[x];
+        const uint8_t layer_bit = (uint8_t)(1 << m.src[x]);
         const bool need_sub = hires || pseudo || (use_sub && (cgadsub & layer_bit));
-        if (need_sub) s = pick(false, sub_col, x);
+        const int sub_src = need_sub ? sub.src[x] : 5;
 
-        if (color_math_on && math_window && (cgadsub & layer_bit) && m.math_ok) {
+        if (color_math_on && math_window && (cgadsub & layer_bit) && m.math_ok[x]) {
             bool half = (cgadsub & 0x40) && !force_black;
             uint16_t addend = fixed;
             if (use_sub) {
-                if (s.src == 5) half = false;
-                else addend = s.color;
+                if (sub_src == 5) half = false;
+                else addend = sub.color[x];
             }
             color = blend(color, addend, cgadsub & 0x80, half);
         }
 
         if (hires || pseudo) {
-            dst[x * 2] = shade(s.src == 5 ? cgram[0] : s.color);
+            const uint16_t left = sub_src == 5 ? cgram[0] : sub.color[x];
+            dst[x * 2] = shade(left);
             dst[x * 2 + 1] = shade(color);
+            raw[x * 2] = left | level;
+            raw[x * 2 + 1] = color | level;
         } else {
             const uint32_t c = shade(color);
             dst[x * 2] = c;
             dst[x * 2 + 1] = c;
+            raw[x * 2] = raw[x * 2 + 1] = color | level;
         }
     }
 }
 
-void PPU::renderLine(int v) {
-    if (v < 1 || v > kHeight) return;
+void PPU::lineStart(int v) {
+    line_active = v >= 1 && v <= kHeight;
+    if (!line_active) return;
+    cur_line = v;
+    cur_x = 0;
+    if (render_on) {
+        hires_rows[v - 1] = false;
+        for (auto& l : line) {
+            std::fill(l.prio.begin(), l.prio.end(), (uint8_t)0);
+            std::fill(l.math_ok.begin(), l.math_ok.end(), (uint8_t)0);
+        }
+    }
+    if (!(display & 0x80)) drawSprites(v, render_on);
+}
+
+void PPU::catchUp(int hclock) {
+    if (!line_active) return;
+    const int x = std::clamp((hclock - 84) >> 2, 0, 256);
+    if (x > cur_x) {
+        renderSegment(cur_x, x);
+        cur_x = x;
+    }
+}
+
+void PPU::lineEnd() {
+    if (!line_active) return;
+    if (cur_x < 256) renderSegment(cur_x, 256);
+    cur_x = 256;
+    line_active = false;
+}
+
+void PPU::renderSegment(int x0, int x1) {
+    if (!render_on) return;
+    const int v = cur_line;
     const int row = v - 1;
-    uint32_t* dst = &framebuffer[(std::size_t)row * kWidth];
     if (display & 0x80) {
-        std::fill(dst, dst + kWidth, 0xFF000000u);
-        hires_rows[row] = false;
+        std::fill(&framebuffer[(std::size_t)row * kWidth + x0 * 2], &framebuffer[(std::size_t)row * kWidth + x1 * 2], 0xFF000000u);
+        std::fill(&rawbuffer[(std::size_t)row * kWidth + x0 * 2], &rawbuffer[(std::size_t)row * kWidth + x1 * 2], 0u);
         return;
     }
 
     const int mode = bgmode & 7;
     const bool hires = mode == 5 || mode == 6;
     const bool pseudo = !hires && (setini & 0x08);
-    for (auto& l : line) {
-        std::fill(l.prio.begin(), l.prio.end(), (uint8_t)0);
-        std::fill(l.math_ok.begin(), l.math_ok.end(), (uint8_t)0);
-    }
-    buildWindows();
+    buildWindows(x0, x1);
 
     const uint8_t want = (uint8_t)((tm & user_main) | (ts & user_sub));
-    const auto layer = [&](int n, int bpp) { if (want & (1 << n)) drawBackground(n, bpp, v, hires); };
+    const auto layer = [&](int n, int bpp) { if (want & (1 << n)) drawBackground(n, bpp, v, hires, x0, x1); };
     switch (mode) {
     case 0: layer(0, 2); layer(1, 2); layer(2, 2); layer(3, 2); break;
     case 1: layer(0, 4); layer(1, 4); layer(2, 2); break;
@@ -695,11 +823,22 @@ void PPU::renderLine(int v) {
     case 4: layer(0, 8); layer(1, 2); break;
     case 5: layer(0, 4); layer(1, 2); break;
     case 6: layer(0, 4); break;
-    default: if (want & 0x03) drawMode7(v); break;
+    default: if (want & 0x03) drawMode7(v, x0, x1); break;
     }
-    if (want & 0x10) drawSprites(v);
 
-    compose(v, hires, pseudo);
-    hires_rows[row] = hires || pseudo;
-    if (hires || pseudo) frame_hires = true;
+    compose(v, hires, pseudo, x0, x1);
+    if (hires || pseudo) {
+        hires_rows[row] = true;
+        frame_hires = true;
+    }
+}
+
+void PPU::serialize(State& s) {
+    s.tag("PPU ");
+    s.all(vram, cgram, oam, display, obsel, oam_base, oam_addr, oam_rotate, oam_latch, bgmode, mosaic, bg,
+          scroll_prev, hscroll_prev, vmain, vram_addr, vram_prefetch, m7sel, m7reg, m7hofs, m7vofs, m7_latch,
+          cgram_addr, cgram_high, cgram_latch, w12sel, w34sel, wobjsel, wh, wbglog, wobjlog, tm, ts, tmw, tsw,
+          cgwsel, cgadsub, fixed, setini, mpy, ppu1_bus, ppu2_bus);
+    s.all(latched_h, latched_v, counter_latched, hcount_high, vcount_high, in_vblank, pal_mode, field,
+          stat_time_over, stat_range_over, mosaic_origin, cur_line, cur_x, line_active, line);
 }

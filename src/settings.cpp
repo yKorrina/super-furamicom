@@ -27,11 +27,15 @@ const std::array<HotkeyInfo, HotCount>& hotkeyTable() {
     static const std::array<HotkeyInfo, HotCount> table = {{
         {"Pause", "pause", SDL_SCANCODE_P},
         {"Fast forward (hold)", "fast_forward", SDL_SCANCODE_TAB},
+        {"Rewind (hold)", "rewind", SDL_SCANCODE_R},
         {"Reset", "reset", SDL_SCANCODE_F2},
+        {"Save state", "save_state", SDL_SCANCODE_F5},
+        {"Load state", "load_state", SDL_SCANCODE_F7},
+        {"Next state slot", "next_slot", SDL_SCANCODE_F6},
         {"Screenshot", "screenshot", SDL_SCANCODE_F12},
         {"Fullscreen", "fullscreen", SDL_SCANCODE_F11},
-        {"Visualizer", "visualizer", SDL_SCANCODE_F5},
-        {"Manipulator", "manipulator", SDL_SCANCODE_F6},
+        {"Visualizer", "visualizer", SDL_SCANCODE_F9},
+        {"Manipulator", "manipulator", SDL_SCANCODE_F10},
     }};
     return table;
 }
@@ -88,6 +92,7 @@ bool Settings::importOld(const std::string& folder) {
 }
 
 bool Settings::load(const std::string& path) {
+    std::array<bool, HotCount> seen{};
     std::ifstream in(path);
     if (!in) return false;
     std::string line;
@@ -103,10 +108,16 @@ bool Settings::load(const std::string& path) {
         const int n = std::atoi(v.c_str());
 
         if (k == "theme") theme = v;
-        else if (k == "ui_scale") ui_scale = std::clamp(n, 1, 3);
+        else if (k == "ui_scale") ui_scale = n <= 3 ? (n <= 1 ? 0 : n * 100) : std::clamp(n, 100, 300);
+        else if (k == "show_advanced") show_advanced = asBool(v);
+        else if (k == "video_out") video_out = std::clamp(n, 0, 3);
+        else if (k == "rewind") rewind = asBool(v);
+        else if (k == "rewind_seconds") rewind_seconds = std::clamp(n, 5, 300);
+        else if (k == "state_slot") state_slot = std::clamp(n, 1, 9);
         else if (k == "aspect") aspect = std::clamp(n, 0, 2);
         else if (k == "integer_scale") integer_scale = asBool(v);
-        else if (k == "smooth") smooth = asBool(v);
+        else if (k == "smooth") filter = asBool(v) ? 2 : 0;
+        else if (k == "filter") filter = std::clamp(n, 0, 2);
         else if (k == "vsync") vsync = asBool(v);
         else if (k == "fullscreen") fullscreen = asBool(v);
         else if (k == "show_fps") show_fps = asBool(v);
@@ -115,7 +126,9 @@ bool Settings::load(const std::string& path) {
         else if (k == "window_h") window_h = std::clamp(n, 240, 8000);
         else if (k == "audio") audio = asBool(v);
         else if (k == "volume") volume = std::clamp(n, 0, 100);
-        else if (k == "latency_ms") latency_ms = std::clamp(n, 16, 250);
+        else if (k == "audio_buffer_ms") audio_ms = std::clamp(n, 16, 128);
+        else if (k == "frame_delay") frame_delay = asBool(v);
+        else if (k == "run_ahead") run_ahead = std::clamp(n, 0, 2);
         else if (k == "interpolation") interpolation = asBool(v);
         else if (k == "echo") echo = asBool(v);
         else if (k == "region") region = std::clamp(n, 0, 2);
@@ -129,6 +142,8 @@ bool Settings::load(const std::string& path) {
         else if (k == "visualizer") visualizer = asBool(v);
         else if (k == "manipulator") manipulator = asBool(v);
         else if (k == "gamepads") gamepads = asBool(v);
+        else if (k == "port1") port1 = std::clamp(n, 0, 2);
+        else if (k == "port2") port2 = std::clamp(n, 0, 4);
         else if (k == "rom_folder") rom_folders.push_back(v);
         else if (k == "recent") { if (recent.size() < 10) recent.push_back(v); }
         else if (k == "screenshot_folder") screenshot_folder = v;
@@ -137,8 +152,21 @@ bool Settings::load(const std::string& path) {
                 if (k == std::string("key_") + buttonTable()[i].key) keys[i] = SDL_GetScancodeFromName(v.c_str());
         } else if (k.rfind("hotkey_", 0) == 0) {
             for (int i = 0; i < HotCount; ++i)
-                if (k == std::string("hotkey_") + hotkeyTable()[i].key) hotkeys[i] = SDL_GetScancodeFromName(v.c_str());
+                if (k == std::string("hotkey_") + hotkeyTable()[i].key) {
+                    hotkeys[i] = SDL_GetScancodeFromName(v.c_str());
+                    seen[i] = true;
+                }
         }
+    }
+    // older files had the tool windows on F5/F6, where the save states are now
+    if (!seen[HotSaveState] && hotkeys[HotVisualizer] == SDL_SCANCODE_F5 && hotkeys[HotManipulator] == SDL_SCANCODE_F6) {
+        hotkeys[HotVisualizer] = SDL_SCANCODE_F9;
+        hotkeys[HotManipulator] = SDL_SCANCODE_F10;
+    }
+    for (int i = 0; i < HotCount; ++i) {
+        if (seen[i]) continue;
+        for (int j = 0; j < HotCount; ++j)
+            if (j != i && seen[j] && hotkeys[j] == hotkeys[i]) hotkeys[i] = SDL_SCANCODE_UNKNOWN;
     }
     for (int i = 0; i < kButtonCount; ++i)
         if (keys[i] == SDL_SCANCODE_UNKNOWN) keys[i] = buttonTable()[i].fallback;
@@ -149,17 +177,21 @@ bool Settings::save(const std::string& path) const {
     std::ofstream out(path, std::ios::trunc);
     if (!out) return false;
     out << "# Super Furamicom settings\n";
-    out << "theme=" << theme << "\nui_scale=" << ui_scale << "\n\n";
-    out << "aspect=" << aspect << "\ninteger_scale=" << integer_scale << "\nsmooth=" << smooth
-        << "\nvsync=" << vsync << "\nfullscreen=" << fullscreen << "\nshow_fps=" << show_fps
+    out << "theme=" << theme << "\nui_scale=" << ui_scale << "\nshow_advanced=" << show_advanced
+        << "\nvideo_out=" << video_out << "\n\n";
+    out << "aspect=" << aspect << "\ninteger_scale=" << integer_scale << "\nfilter=" << filter
+        << "\nvsync=" << vsync << "\nframe_delay=" << frame_delay << "\nrun_ahead=" << run_ahead
+        << "\nfullscreen=" << fullscreen << "\nshow_fps=" << show_fps
         << "\nmenu_in_game=" << menu_in_game << "\nwindow_w=" << window_w << "\nwindow_h=" << window_h << "\n\n";
-    out << "audio=" << audio << "\nvolume=" << volume << "\nlatency_ms=" << latency_ms
+    out << "audio=" << audio << "\nvolume=" << volume << "\naudio_buffer_ms=" << audio_ms
         << "\ninterpolation=" << interpolation << "\necho=" << echo << "\n\n";
     out << "region=" << region << "\nsprite_limit=" << sprite_limit << "\nsuperfx_speed=" << superfx_speed
         << "\nfast_forward=" << fast_forward << "\npause_unfocused=" << pause_unfocused
         << "\nsave_interval=" << save_interval << "\npower_on_ram=" << power_on_ram
-        << "\nallow_opposite=" << allow_opposite << "\n\n";
-    out << "visualizer=" << visualizer << "\nmanipulator=" << manipulator << "\ngamepads=" << gamepads << "\n\n";
+        << "\nallow_opposite=" << allow_opposite << "\nrewind=" << rewind << "\nrewind_seconds=" << rewind_seconds
+        << "\nstate_slot=" << state_slot << "\n\n";
+    out << "visualizer=" << visualizer << "\nmanipulator=" << manipulator << "\ngamepads=" << gamepads
+        << "\nport1=" << port1 << "\nport2=" << port2 << "\n\n";
     for (int i = 0; i < kButtonCount; ++i)
         out << "key_" << buttonTable()[i].key << "=" << SDL_GetScancodeName(keys[i]) << "\n";
     for (int i = 0; i < HotCount; ++i)
@@ -181,9 +213,6 @@ uint16_t padFromKeyboard(const uint8_t* state, const Settings& s) {
     uint16_t pad = 0;
     for (int i = 0; i < kButtonCount; ++i)
         if (s.keys[i] != SDL_SCANCODE_UNKNOWN && state[s.keys[i]]) pad |= buttonTable()[i].mask;
-    // a real pad can't hold opposite directions; some games crash if it does
-    if ((pad & PadUp) && (pad & PadDown)) pad &= (uint16_t)~(PadUp | PadDown);
-    if ((pad & PadLeft) && (pad & PadRight)) pad &= (uint16_t)~(PadLeft | PadRight);
     return pad;
 }
 

@@ -7,6 +7,8 @@
 #include <fstream>
 #include <string>
 
+class State;
+
 // Whatever a 65816 core is wired to. The S-CPU uses the main Bus, the SA-1
 // coprocessor plugs in its own memory map.
 class CPUBus {
@@ -20,6 +22,9 @@ public:
 
     // Master clocks taken by one access to `address`.
     virtual int accessClocks(uint32_t address) const { (void)address; return 8; }
+
+    // Time passing inside an instruction, reported just before each access.
+    virtual void cycle(int clocks) { (void)clocks; }
 };
 
 class CPU {
@@ -31,6 +36,7 @@ public:
 
     void connectBus(CPUBus* b) { bus = b; }
     void reset();
+    void serialize(State& s);
 
     // Runs one instruction (or one interrupt entry, or one idle slot while
     // waiting). Returns the number of master clocks that took.
@@ -100,7 +106,6 @@ private:
     uint32_t ea = 0;
     bool wrap_bank = false;
 
-    // Tracing / debugging
     std::ofstream log_file;
     uint64_t instruction_count = 0;
     uint64_t max_trace_lines = 0;
@@ -113,10 +118,10 @@ private:
     std::size_t history_pos = 0;
     bool history_filled = false;
 
-    // Bus helpers
     uint8_t rd(uint32_t address);
     void wr(uint32_t address, uint8_t value);
-    void idle() { clocks += io_clocks; }
+    void tick(int c) { clocks += c; bus->cycle(c); }
+    void idle() { tick(io_clocks); }
     uint8_t fetch();
     uint16_t fetch16();
 
@@ -131,7 +136,6 @@ private:
     uint8_t pullN();
     void clampStack();
 
-    // Direct page helpers
     uint16_t dpIndexed(uint8_t offset, uint16_t index) const;
     uint16_t dpNext(uint16_t address) const;
     void dpPenalty() { if (D & 0xFF) idle(); }

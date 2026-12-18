@@ -1,5 +1,5 @@
 // Live views of what the console is doing: CPU, video, audio, memory and
-// cartridge chips. Opens as its own window (F5).
+// cartridge chips. Opens as its own window (F9).
 
 #pragma once
 
