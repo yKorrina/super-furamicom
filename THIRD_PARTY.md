@@ -27,8 +27,14 @@ freely, subject to the following restrictions:
 
 ## DejaVu fonts
 
-The small bitmap fonts in `src/font_data.inc` were rendered from DejaVu Sans,
-DejaVu Sans Bold and DejaVu Sans Mono by `tools/make_font.py`. DejaVu changes
+The interface draws text with the fonts already installed on the system
+(Segoe UI, Tahoma and Consolas on Windows; DejaVu, Liberation or Noto on
+Linux), read by the program's own TrueType renderer. No font files are
+shipped.
+
+If no usable system font is found, it falls back to the small bitmap fonts in
+`src/font_data.inc`, rendered from DejaVu Sans, DejaVu Sans Bold and DejaVu
+Sans Mono by `tools/make_font.py`. DejaVu changes
 are in the public domain; the glyphs come from Bitstream Vera, under this
 license:
 
@@ -82,7 +88,11 @@ Inc., respectively.
 Two small tables in the source are data from the console itself rather than
 code: the 64-byte SPC700 boot ROM (`src/apu.cpp`) and the S-DSP's 512-entry
 interpolation table (`src/dsp.cpp`). Every SNES emulator needs them, and they
-are widely documented.
+are widely documented. The S-DD1 decompressor's state tables (`src/sdd1.cpp`)
+are the chip's own constants, taken from nocash's fullsnes documentation.
+
+The firmware of the NEC DSP chips and the Seta ST010/ST011 is not included.
+It belongs to the chips' makers; see the README for where to put it.
 
 ## Test vectors
 

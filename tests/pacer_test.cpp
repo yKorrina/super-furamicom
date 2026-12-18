@@ -1,0 +1,146 @@
+// Frame pacing and audio rate control against simulated clocks.
+
+#include "apu.hpp"
+#include "audioout.hpp"
+#include "pacer.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+void expect(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", what);
+        ++failures;
+    }
+}
+
+struct Result {
+    bool video = false;
+    double fps = 0.0;
+    int missed = 0;
+    double delay = 0.0;
+};
+
+// display at `hz`; present waits for the next refresh when `blocking` and
+// returns up to `jitter` seconds late, like a busy OS waking the thread
+Result simulate(double hz, bool blocking, double work, double seconds, double jitter = 0.0) {
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<double> late(0.0, jitter);
+    Pacer p;
+    p.setGameRate(60.0988);
+    p.setDisplay(hz, true);
+    double now = 0.0;
+    p.restart(now);
+    const double period = 1.0 / hz;
+    int frames = 0, missed = 0;
+    double last_refresh = 0.0;
+    while (now < seconds) {
+        now += p.waitTime(now);
+        const int n = p.framesDue(now);
+        const double start = now;
+        now += work * n + 0.0002;
+        p.workDone(now - start);
+        if (now > 2.0) frames += n;
+        if (blocking) {
+            const double next = std::ceil(now / period + 1e-9) * period;
+            if (next - last_refresh > period * 1.5 && last_refresh > 0 && now > 2.0) ++missed;
+            last_refresh = next;
+            now = next + late(rng);
+        }
+        p.presented(now);
+        if (!blocking && p.waitTime(now) <= 0 && n == 0) now += 0.0005;
+    }
+    return {p.videoSync(), frames / (seconds - 2.0), missed, p.frameDelay()};
+}
+
+void pacing() {
+    const Result a = simulate(60.0, true, 0.003, 20.0);
+    expect(a.video, "60 Hz with vsync runs in step with the display");
+    expect(std::abs(a.fps - 60.0) < 0.2, "60 Hz: one frame per refresh");
+    expect(a.missed == 0, "60 Hz: no missed refreshes");
+    expect(a.delay > 0.008, "60 Hz: frame delay opens up");
+
+    const Result b = simulate(120.0, true, 0.003, 10.0);
+    expect(b.video, "120 Hz runs every other refresh");
+    expect(std::abs(b.fps - 60.0) < 0.2, "120 Hz: 60 frames a second");
+
+    const Result c = simulate(144.0, true, 0.003, 10.0);
+    expect(!c.video, "144 Hz falls back to the clock");
+    expect(std::abs(c.fps - 60.0988) < 0.3, "144 Hz: game speed kept");
+
+    const Result d = simulate(60.0, false, 0.003, 10.0);
+    expect(!d.video, "vsync that doesn't block is noticed");
+    expect(std::abs(d.fps - 60.0988) < 0.3, "no vsync: game speed kept");
+
+    const Result e = simulate(60.0, true, 0.015, 10.0);
+    expect(e.delay < 0.002, "slow frames leave no room for delay");
+
+    const Result f = simulate(60.0, true, 0.003, 20.0, 0.0015);
+    expect(f.video && f.missed == 0, "wake-up jitter doesn't cost refreshes");
+    expect(f.delay > 0.007, "frame delay holds up under jitter");
+}
+
+void audio() {
+    APU apu;
+    AudioOut out;
+    out.configure(48000, 1024);
+    std::vector<int16_t> buf(256 * 2);
+    // the emulator runs 0.25% slower than real time, like a 59.94 Hz display
+    const double produce_per_block = 256.0 * 32000.0 / 48000.0 * 0.9975;
+    double owed = 0.0;
+    std::size_t low = 1u << 30, high = 0;
+    for (int block = 0; block < 6000; ++block) {
+        owed += produce_per_block;
+        const int64_t clocks = (int64_t)(owed * 21477272.0 / 32000.0);
+        owed -= clocks * 32000.0 / 21477272.0;
+        apu.addMasterClocks(clocks);
+        apu.sync();
+        out.render(apu, buf.data(), 256, 100);
+        if (block > 3000) {
+            const std::size_t q = apu.bufferedFrames();
+            low = std::min(low, q);
+            high = std::max(high, q);
+        }
+    }
+    expect(out.underruns() == 0, "audio: no underruns once filled");
+    expect(out.depthMs() == 32, "audio: depth stays put without underruns");
+    expect(low > 700 && high < 1400, "audio: queue settles near its target");
+    expect(std::abs(out.rate() - 0.9975) < 0.001, "audio: rate settles on the clock ratio");
+}
+
+void audioStall() {
+    APU apu;
+    AudioOut out;
+    out.configure(48000, 1024);
+    std::vector<int16_t> buf(256 * 2);
+    double owed = 0.0;
+    for (int block = 0; block < 3000; ++block) {
+        // the emulator stops for a moment now and then
+        const bool stalled = block >= 1000 && block < 1040;
+        if (!stalled) owed += 256.0 * 32000.0 / 48000.0;
+        const int64_t clocks = (int64_t)(owed * 21477272.0 / 32000.0);
+        owed -= clocks * 32000.0 / 21477272.0;
+        apu.addMasterClocks(clocks);
+        apu.sync();
+        out.render(apu, buf.data(), 256, 100);
+    }
+    expect(out.underruns() >= 1, "audio: a stall runs the queue dry");
+    expect(out.depthMs() > 32, "audio: the queue gets deeper after running dry");
+}
+
+} // namespace
+
+int main() {
+    pacing();
+    audio();
+    audioStall();
+    if (failures) return 1;
+    std::printf("pacer_test: ok\n");
+    return 0;
+}

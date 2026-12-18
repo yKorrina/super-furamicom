@@ -1,0 +1,106 @@
+// Run-ahead must not change what the game does: after the same input the real
+// frames, and every sample of sound, are the same as without it.
+
+#include "../src/runahead.hpp"
+#include "../src/system.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace {
+
+std::vector<uint8_t> makeRom() {
+    std::vector<uint8_t> rom(0x8000, 0xEA);
+    auto put = [&](uint32_t offset, std::initializer_list<int> bytes) {
+        for (int b : bytes) rom[offset++] = (uint8_t)b;
+    };
+    const char title[] = "RUN AHEAD TEST       ";
+    for (int i = 0; i < 21; ++i) rom[0x7FC0 + i] = (uint8_t)title[i];
+    put(0x7FD5, {0x20, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00});
+    put(0x7FEA, {0x40, 0x80});                         // NMI
+    put(0x7FFC, {0x00, 0x80});                         // reset
+    put(0x0000, {
+        0x78, 0x18, 0xFB, 0xE2, 0x30,                  // SEI CLC XCE SEP #$30
+        0xA9, 0x81, 0x8D, 0x00, 0x42,                  // NMI and joypad reading on
+        0xA9, 0x0F, 0x8D, 0x00, 0x21,                  // screen on
+        0xCB,                                          // loop: WAI
+        0xAD, 0x12, 0x42, 0x29, 0x01, 0xD0, 0xF9,      // wait for the joypad read
+        0xAD, 0x18, 0x42, 0x18, 0x65, 0x10, 0x85, 0x10,// $10 += pad low
+        0xAD, 0x19, 0x42, 0x45, 0x11, 0x2A, 0x85, 0x11,// $11 = rol($11 ^ pad high)
+        0x9C, 0x21, 0x21,                              // backdrop color from both
+        0xA5, 0x10, 0x8D, 0x22, 0x21,
+        0xA5, 0x11, 0x8D, 0x22, 0x21,
+        0x80, 0xD9,                                    // BRA loop
+    });
+    put(0x0040, {0xAD, 0x10, 0x42, 0x40});             // NMI: LDA $4210, RTI
+    return rom;
+}
+
+struct Run {
+    std::vector<uint32_t> ram;       // $10/$11 after each real frame
+    std::size_t samples = 0;
+    int reruns = 0;
+};
+
+Run play(int ahead) {
+    System sys;
+    sys.cart = std::make_unique<Cartridge>();
+    std::string error;
+    sys.cart->loadFromMemory(makeRom(), error);
+    sys.bus.attach(sys.cart.get());
+    sys.powerCycle();
+
+    RunAhead ra;
+    Run r;
+    std::mt19937 rng(5);
+    uint16_t pad = 0;
+    int hold = 0;
+    std::vector<int16_t> out(4096 * 2);
+    for (int f = 0; f < 600; ++f) {
+        if (--hold <= 0) {
+            hold = 1 + (int)(rng() % 20);
+            pad = (uint16_t)(rng() & 0xFFF0);
+        }
+        ra.frame(sys, ahead, pad, 0);
+        r.samples += sys.apu.takeSamples(out.data(), 4096);
+        if (ra.active()) {
+            System real;
+            real.cart = std::make_unique<Cartridge>();
+            real.cart->loadFromMemory(makeRom(), error);
+            real.bus.attach(real.cart.get());
+            real.loadState(ra.realState(), error);
+            r.ram.push_back(real.bus.wramData()[0x10] | (real.bus.wramData()[0x11] << 8));
+        } else {
+            r.ram.push_back(sys.bus.wramData()[0x10] | (sys.bus.wramData()[0x11] << 8));
+        }
+    }
+    ra.settle(sys);
+    sys.apu.setCapture(nullptr);   // flushes what's still staged
+    r.samples += sys.apu.takeSamples(out.data(), 4096);
+    r.reruns = ra.reruns();
+    return r;
+}
+
+} // namespace
+
+int main() {
+    const Run plain = play(0), one = play(1), two = play(2);
+    int failures = 0;
+    if (one.ram != plain.ram || two.ram != plain.ram) {
+        std::printf("FAIL: the real frames differ with run-ahead\n");
+        ++failures;
+    }
+    if (one.samples != plain.samples || two.samples != plain.samples) {
+        std::printf("FAIL: sound %zu / %zu / %zu samples\n", plain.samples, one.samples, two.samples);
+        ++failures;
+    }
+    if (one.reruns == 0 || one.reruns > 200) {
+        std::printf("FAIL: %d reruns in 600 frames\n", one.reruns);
+        ++failures;
+    }
+    if (failures) return 1;
+    std::printf("runahead_test: ok (%d of 600 frames run again)\n", one.reruns);
+    return 0;
+}

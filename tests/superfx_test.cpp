@@ -20,6 +20,7 @@ struct Rig {
         for (int b : bytes) rom[(pc++ - 0x8000) & 0xFFFF] = (uint8_t)b;
     }
     void go(uint16_t start = 0x8000, int64_t clocks = 2000000) {
+        gsu.writeIO(0x303A, (uint8_t)(gsu.getSCMR() | 0x18));   // give the GSU the ROM and RAM buses
         gsu.writeIO(0x3034, 0x00);
         gsu.writeIO(0x301E, (uint8_t)start);
         gsu.writeIO(0x301F, (uint8_t)(start >> 8));
@@ -189,7 +190,23 @@ static void longJump() {
     CHECK(t.R(3) == 1 && !t.gsu.running(), "LJMP landed: R3=%d", t.R(3));
 }
 
+static void waitsForTheBus() {
+    Rig t;
+    t.emit({0xF1, 0x34, 0x12});           // IWT R1,#$1234
+    t.emit({0x00, 0x01});                 // STOP NOP
+    t.gsu.writeIO(0x303A, 0x00);          // the S-CPU keeps the ROM bus
+    t.gsu.writeIO(0x3034, 0x00);
+    t.gsu.writeIO(0x301E, 0x00);
+    t.gsu.writeIO(0x301F, 0x80);
+    t.gsu.run(100000);
+    CHECK(t.gsu.running() && t.R(1) == 0, "ran without the ROM bus: R1=%04X", t.R(1));
+    t.gsu.writeIO(0x303A, 0x10);          // hand it over
+    t.gsu.run(100000);
+    CHECK(!t.gsu.running() && t.R(1) == 0x1234, "didn't continue after RON: R1=%04X", t.R(1));
+}
+
 int main() {
+    waitsForTheBus();
     basicFlowAndDelaySlot();
     loopLinkJump();
     ramAccess();
