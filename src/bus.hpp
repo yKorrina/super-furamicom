@@ -110,6 +110,7 @@ private:
     bool nmi_flag = false;         // $4210 bit 7
     bool irq_flag = false;         // $4211 bit 7
     bool nmi_edge = false;
+    bool nmi_poll_pending = false;
 
     // math unit
     uint8_t mul_a = 0xFF;

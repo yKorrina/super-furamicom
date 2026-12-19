@@ -1,6 +1,8 @@
 #include "../src/system.hpp"
+#include "../src/state.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 static int testHiddenSpriteTiles() {
@@ -88,6 +90,46 @@ static int testNMIEarlyEnable() {
         if (count != 1) {
             std::printf("FAIL: enabling NMI at VBlank clock %d ran the handler %u times\n", clock, count);
             ++failures;
+        }
+    }
+    return failures;
+}
+
+static int testNMIVBlankState() {
+    int failures = 0;
+    for (bool legacy : {true, false}) {
+        for (int clock : {0, 2, 4}) {
+            System sys;
+            if (!loadNMITestROM(sys)) return 1;
+            sys.cpu.step(); // LDA #$80
+            sys.cpu.step(); // STA $4200
+            while (!sys.bus.frameDone()) sys.bus.advance(1);
+            sys.bus.advance(legacy ? 6 : clock);
+            auto saved = sys.saveState();
+            if (legacy) {
+                // Before delayed polling, these same flag and edge values were saved at clock zero.
+                State processors;
+                sys.cpu.serialize(processors);
+                sys.ppu.serialize(processors);
+                sys.apu.serialize(processors);
+                const size_t busOffset = 3 * sizeof(uint32_t) + processors.data().size();
+                const size_t hOffset = 3 * sizeof(uint32_t) + 0x20000 + sizeof(uint8_t);
+                std::memcpy(saved.data() + busOffset + hOffset, &clock, sizeof clock);
+            }
+            sys.bus.advance(6);
+            std::string error;
+            if (!sys.loadState(saved, error) || sys.bus.hClock() != clock) {
+                std::printf("FAIL: restoring NMI state at clock %d: %s\n", clock, error.c_str());
+                ++failures;
+                continue;
+            }
+            sys.runFrame();
+            const unsigned count = sys.bus.peek(0x10);
+            if (count != 1) {
+                std::printf("FAIL: %s NMI state at VBlank clock %d ran the handler %u times\n",
+                            legacy ? "legacy" : "new", clock, count);
+                ++failures;
+            }
         }
     }
     return failures;
@@ -200,6 +242,7 @@ int main() {
     failures += testHiddenSpriteTiles();
     failures += testNMIEdges();
     failures += testNMIEarlyEnable();
+    failures += testNMIVBlankState();
     for (int row = 20; row < 200; row += 30) {
         const uint32_t* line = sys.ppu.frame() + row * PPU::kWidth;
         int red = 0, blue = 0;
