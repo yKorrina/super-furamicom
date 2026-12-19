@@ -125,6 +125,8 @@ private:
     uint8_t hdma_enable = 0;
     std::array<DMAChannel, 8> channels{};
     uint8_t dma_pending = 0;
+    bool dma_transferring = false;
+    int hdma_request = 0;
 
     // controller ports
     std::array<ControllerPort, 2> ports;
@@ -147,6 +149,7 @@ private:
     uint8_t readCart(uint32_t address);
 
     void runDMA(uint8_t mask);
+    void serviceDMAHDMA();
     void hdmaInit();
     void hdmaLine();
     void hdmaReload(int n);
