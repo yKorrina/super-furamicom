@@ -313,6 +313,48 @@ static int testIndirectHDMATerminator() {
     return failures;
 }
 
+static int testMemorySpeedAndRefresh() {
+    PPU ppu;
+    APU apu;
+    Bus bus(ppu, apu);
+    int failures = 0;
+    const struct { uint32_t address; int slow, fast; } timings[] = {
+        {0x001FFF, 8, 8}, {0x002000, 6, 6}, {0x003FFF, 6, 6},
+        {0x004000, 12, 12}, {0x0041FF, 12, 12}, {0x004200, 6, 6},
+        {0x005FFF, 6, 6}, {0x006000, 8, 8}, {0x007FFF, 8, 8}, {0x008000, 8, 8},
+        {0x400000, 8, 8}, {0x7E8000, 8, 8}, {0x7FFFFF, 8, 8},
+        {0x804016, 12, 12}, {0x80420D, 6, 6}, {0x807FFF, 8, 8}, {0x808000, 8, 6},
+        {0xBFFFFF, 8, 6}, {0xC00000, 8, 6}, {0xFFFFFF, 8, 6},
+    };
+    for (int memsel : {0, 1, 0xFE}) {
+        bus.write(0x80420D, (uint8_t)memsel);
+        for (const auto& timing : timings) {
+            const int expected = (memsel & 1) ? timing.fast : timing.slow;
+            const int actual = bus.accessClocks(timing.address);
+            if (actual != expected) {
+                std::printf("FAIL: MEMSEL %02X at $%06X: %d clocks, expected %d\n",
+                            memsel, timing.address, actual, expected);
+                ++failures;
+            }
+        }
+    }
+    for (int line : {0, 1, 2, 3}) {
+        const int start = (line & 1) ? 534 : 538;
+        bus.advance(start - 1);
+        const int before = bus.hClock();
+        bus.advance(1);
+        const int after = bus.hClock();
+        bus.advance(600 - start - 40);
+        if (before != start - 1 || after != start + 40 || bus.hClock() != 600) {
+            std::printf("FAIL: WRAM refresh line %d: H %d/%d/%d, expected %d/%d/600\n",
+                        line, before, after, bus.hClock(), start - 1, start + 40);
+            ++failures;
+        }
+        bus.advance(1364 - bus.hClock());
+    }
+    return failures;
+}
+
 static int testHDMASetupPosition() {
     int failures = 0;
     for (int frame : {0, 1}) {
@@ -378,6 +420,7 @@ int main() {
     failures += testNMIEarlyEnable();
     failures += testNMIVBlankState();
     failures += testTimeupReadHold();
+    failures += testMemorySpeedAndRefresh();
     for (int row = 20; row < 200; row += 30) {
         const uint32_t* line = sys.ppu.frame() + row * PPU::kWidth;
         int red = 0, blue = 0;
