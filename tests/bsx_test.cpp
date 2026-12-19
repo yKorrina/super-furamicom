@@ -7,6 +7,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace {
@@ -56,6 +58,11 @@ std::vector<uint8_t> makeFlash() {
     flash[0x7FDA] = 0x33;
     flash[0x0000] = 0x42;
     return flash;
+}
+
+bool writeImage(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
+    std::ofstream out(path, std::ios::binary);
+    return bool(out.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)data.size()));
 }
 
 } // namespace
@@ -153,6 +160,40 @@ int main() {
         for (int i = 0; i < 18; ++i) sys->cart->readB(0x92, pkt[i]);
         expect(pkt[10] == sec0, "BS-X save state restores emulated clock");
         (void)b;
+    }
+
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = "bsx-pack-fingerprint-test";
+        std::error_code ec;
+        if (!fs::create_directory(dir, ec)) {
+            std::puts("FAIL: create BS-X pack fingerprint fixtures directory");
+            return 1;
+        }
+        auto first = makeFlash(), second = first;
+        second[0] ^= 0x80;
+        const auto a = dir / "first.bs", b = dir / "second.bs";
+        if (writeImage(dir / "bios.sfc", makeBios()) && writeImage(a, first) && writeImage(b, second)) {
+            auto sys = std::make_unique<System>();
+            std::string error;
+            if (sys->load(a.string(), error)) {
+                const auto saved = sys->saveState();
+                const auto fingerprint = sys->romCRC();
+                expect(sys->loadState(saved, error), "the same pack accepts its save state");
+                if (sys->load(b.string(), error)) {
+                    expect(sys->romCRC() != fingerprint, "equal-sized packs have distinct game fingerprints");
+                    expect(!sys->loadState(saved, error) && error == "The save state belongs to a different game.",
+                           "a different pack rejects the save state");
+                } else {
+                    expect(false, "load second BS-X pack fixture");
+                }
+            } else {
+                expect(false, "load first BS-X pack fixture");
+            }
+        } else {
+            expect(false, "write BS-X pack fixtures");
+        }
+        fs::remove_all(dir, ec);
     }
 
     if (failures) return 1;

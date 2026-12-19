@@ -59,7 +59,7 @@ bool System::load(const std::string& path, std::string& error) {
     const std::size_t slash = path.find_last_of("/\\");
     base_path = dot != std::string::npos && (slash == std::string::npos || dot > slash) ? path.substr(0, dot) : path;
     save_path = findSave(path);
-    rom_crc = crc32(cart->romData()) ^ crc32(cart->slotData());
+    rom_crc = crc32(cart->romData()) ^ crc32(cart->slotData()) ^ crc32(cart->bsxPackData());
     if (cart->hasBattery()) cart->loadSave(save_path);
     saved_copy = cart->saveRAM();
     saved_clock = cart->clockOffset();
