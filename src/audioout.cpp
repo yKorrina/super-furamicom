@@ -4,11 +4,17 @@
 #include <algorithm>
 #include <cstring>
 
+namespace {
+int framesToMs(int frames) {
+    return (frames * 1000 + APU::kSampleRate / 2) / APU::kSampleRate;
+}
+}
+
 void AudioOut::configure(int rate, int target_frames) {
     out_rate = std::max(8000, rate);
     step = (double)APU::kSampleRate / (double)out_rate;
     target = base_target = std::max(256, target_frames);
-    depth_ms = target * 1000 / APU::kSampleRate;
+    depth_ms = framesToMs(target);
     calm_frames = 0;
     restart_flag = true;
 }
@@ -59,7 +65,7 @@ void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
         target = std::max(base_target, target - 256);
         calm_frames = 0;
     }
-    depth_ms = target * 1000 / APU::kSampleRate;
+    depth_ms = framesToMs(target);
 
     std::size_t next = 0;
     for (std::size_t i = 0; i < frames; ++i) {

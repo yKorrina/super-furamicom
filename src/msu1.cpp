@@ -7,7 +7,7 @@
 namespace {
 constexpr uint32_t kCacheSize = 64 * 1024;
 constexpr uint32_t kChunkFrames = 4096;
-constexpr double kStep = 44100.0 / 32000.0;
+constexpr double kStep = 44100.0 / APU::kSampleRate;
 }
 
 bool MSU1::presentFor(const std::string& b) {
