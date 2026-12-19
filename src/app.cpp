@@ -136,8 +136,8 @@ int App::run(const Options& options) {
 #endif
     bool was_active = false;
     while (running) {
-        const bool active = canRun();
-        pumpEvents(!active);
+        pumpEvents(!canRun());
+        if (!running) break;
         if (display_changed) {
             display_changed = false;
             pacer.setDisplay(displayRefresh(), settings.vsync);
@@ -169,18 +169,24 @@ int App::run(const Options& options) {
             }
         }
 #endif
-        if (active != was_active) audio_out.restart();
+        bool active = canRun();
         if (active && !was_active) pacer.restart(seconds());
-        was_active = active;
 
-        double work_start = 0.0;
         if (active) {
             // start the frame as late as is safe, then read the freshest input
             const double wait = pacer.waitTime(seconds());
             if (wait > 0.0) {
                 sleepFor(wait);
                 pumpEvents(false);
+                if (!running) break;
+                active = canRun();
             }
+        }
+        if (active != was_active) audio_out.restart();
+        was_active = active;
+
+        double work_start = 0.0;
+        if (active) {
             work_start = seconds();
             emulate(pacer.framesDue(work_start));
         }
