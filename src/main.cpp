@@ -338,6 +338,12 @@ int main(int argc, char** argv) {
         else if (!a.empty() && a[0] == '-') { std::fprintf(stderr, "unknown option %s (try --help)\n", a.c_str()); return 2; }
         else options.rom = a;
     }
+    std::string base;
+    if (char* p = SDL_GetBasePath()) {
+        base = p;
+        SDL_free(p);
+    }
+    Cartridge::setFirmwareFolders({base, base + "firmware/"});
     if (headless >= 0) {
         if (options.rom.empty()) { std::fprintf(stderr, "--headless needs a ROM\n"); return 2; }
         h.rom = options.rom;
