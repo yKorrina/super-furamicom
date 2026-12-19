@@ -226,6 +226,17 @@ void Bus::writeA(uint32_t address, uint8_t value) {
     write(address, value);
 }
 
+void Bus::transferDMA(uint32_t address, uint8_t reg, bool to_a) {
+    const bool conflict = reg == 0x80 &&
+                          ((address & 0xFE0000) == 0x7E0000 || (address & 0x40E000) == 0);
+    if (to_a) {
+        writeA(address, conflict ? mdr : readB(reg));
+    } else {
+        const uint8_t value = readA(address);
+        if (!conflict) writeB(reg, value);
+    }
+}
+
 uint8_t Bus::readIO(uint16_t a) {
     if (a == 0x4016) return (uint8_t)((mdr & 0xFC) | ports[0].clock(wrio & 0x40));
     if (a == 0x4017) return (uint8_t)((mdr & 0xE0) | 0x1C | ports[1].clock(wrio & 0x80));
@@ -365,8 +376,7 @@ void Bus::runDMA(uint8_t mask) {
             if (!(dma_pending & (1 << n))) break;
             const uint8_t reg = (uint8_t)(c.bbus + kPattern[mode][i & 3]);
             const uint32_t addr = ((uint32_t)c.a_bank << 16) | c.a_addr;
-            if (to_a) writeA(addr, readB(reg));
-            else writeB(reg, readA(addr));
+            transferDMA(addr, reg, to_a);
             if (!fixed) c.a_addr = (uint16_t)(c.a_addr + step);
             --c.count;
             ++i;
@@ -417,8 +427,7 @@ void Bus::hdmaLine() {
                 const uint8_t reg = (uint8_t)(c.bbus + kPattern[mode][i]);
                 const uint32_t addr = indirect ? (((uint32_t)c.indirect_bank << 16) | c.count++)
                                                : (((uint32_t)c.a_bank << 16) | c.table++);
-                if (c.control & 0x80) writeA(addr, readB(reg));
-                else writeB(reg, readA(addr));
+                transferDMA(addr, reg, c.control & 0x80);
                 stall += 8;
             }
         }

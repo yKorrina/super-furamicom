@@ -137,6 +137,7 @@ private:
     void writeB(uint8_t reg, uint8_t value);
     uint8_t readA(uint32_t address);
     void writeA(uint32_t address, uint8_t value);
+    void transferDMA(uint32_t address, uint8_t reg, bool to_a);
     uint8_t readCart(uint32_t address);
 
     void runDMA(uint8_t mask);
