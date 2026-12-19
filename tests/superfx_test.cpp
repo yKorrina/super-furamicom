@@ -48,6 +48,20 @@ static void basicFlowAndDelaySlot() {
     CHECK(!t.gsu.irqLine(), "reading $3031 should drop IRQ");
 }
 
+static void stopIRQMask() {
+    for (bool masked : {false, true}) {
+        Rig t;
+        t.emit({0x00, 0x01});
+        t.gsu.writeIO(0x3037, masked ? 0x80 : 0);
+        t.go();
+        CHECK(!t.gsu.running(), "STOP did not halt (IRQ masked = %d)", masked);
+        CHECK(t.gsu.irqLine() == !masked, "STOP IRQ line wrong (IRQ masked = %d)", masked);
+        const uint8_t status = t.gsu.readIO(0x3031);
+        CHECK(!!(status & 0x80) == !masked, "STOP status %02x (IRQ masked = %d)", status, masked);
+        CHECK(!(t.gsu.readIO(0x3031) & 0x80) && !t.gsu.irqLine(), "STOP IRQ did not acknowledge");
+    }
+}
+
 static void loopLinkJump() {
     Rig t;
     t.emit({0xAC, 0x0A});                 // IBT R12,#10
@@ -208,6 +222,7 @@ static void waitsForTheBus() {
 int main() {
     waitsForTheBus();
     basicFlowAndDelaySlot();
+    stopIRQMask();
     loopLinkJump();
     ramAccess();
     romBuffer();
