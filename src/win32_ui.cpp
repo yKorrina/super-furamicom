@@ -398,7 +398,8 @@ LRESULT CALLBACK App::Win32Ui::dialogProc(HWND hwnd, UINT event, WPARAM wp, LPAR
         RemoveWindowSubclass(hwnd, dialogProc, 0);
         break;
     case WM_COMMAND:
-        if (HIWORD(wp) == EN_SETFOCUS && lp && ui.app.dialog == Dialog::Setup && ui.app.setup_page == 1) {
+        if (HIWORD(wp) == EN_SETFOCUS && lp && (GetKeyState(VK_LBUTTON) & 0x8000) != 0 &&
+            ui.app.dialog == Dialog::Setup && ui.app.setup_page == 1) {
             const HWND control = reinterpret_cast<HWND>(lp);
             if (control == ui.setup_have || control == ui.setup_new) {
                 ui.app.setup_choice = control == ui.setup_have ? 0 : 1;

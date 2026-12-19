@@ -298,11 +298,10 @@ with tempfile.TemporaryDirectory() as test:
         folder_fields = setup_folder_fields(wizard, "Finish")
         set_text(folder_fields[0], "")
         eventually(lambda: not u.IsWindowEnabled(finish))
-        u.SendMessageW(wizard, 0x28, folder_fields[1], 1)  # WM_NEXTDLGCTL
-        eventually(lambda: u.IsWindowEnabled(finish))
-        assert u.SendMessageW(child(wizard, "Make a new folder"), 0xF0, 0, 0) == 1
-        u.SendMessageW(wizard, 0x28, folder_fields[0], 1)
-        eventually(lambda: not u.IsWindowEnabled(finish))
+        u.SendMessageW(wizard, 0x28, folder_fields[0], 1)  # WM_NEXTDLGCTL
+        press(folder_fields[0], 0x09)  # Tab to the new-folder field without changing the choice
+        eventually(lambda: keyboard_focus(wizard) == folder_fields[1])
+        assert not u.IsWindowEnabled(finish)
         assert u.SendMessageW(child(wizard, "Use a folder I already have"), 0xF0, 0, 0) == 1
         set_text(folder_fields[0], str(fixture / "missing"))
         eventually(lambda: child(wizard, "Folder not found."))
