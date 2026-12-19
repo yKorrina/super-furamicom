@@ -281,13 +281,21 @@ with tempfile.TemporaryDirectory() as test:
             assert child(wizard, "Welcome to Super Furamicom")
             return wizard
 
+        def setup_folder_fields(wizard, next_label):
+            def ready():
+                if not (child(wizard, "Where are your games?") and child(wizard, next_label)):
+                    return None
+                fields = [h for h in enumerate_windows(wizard) if get_class(h) == "Edit"]
+                return fields if len(fields) == 2 else None
+            return eventually(ready)
+
         wizard = open_setup()
         quick = child(wizard, "Quick setup (recommended)", "Button")
         assert u.SendMessageW(quick, 0xF0, 0, 0) == 1  # BM_GETCHECK
         press(quick, 0x0D)
         finish = eventually(lambda: child(wizard, "Finish"))
         eventually(lambda: child(wizard, "1 game found."))
-        folder_fields = [h for h in enumerate_windows(wizard) if get_class(h) == "Edit"]
+        folder_fields = setup_folder_fields(wizard, "Finish")
         set_text(folder_fields[0], "")
         eventually(lambda: not u.IsWindowEnabled(finish))
         u.SendMessageW(wizard, 0x28, folder_fields[1], 1)  # WM_NEXTDLGCTL
@@ -303,8 +311,7 @@ with tempfile.TemporaryDirectory() as test:
         click(child(wizard, "< Back"))
         click(eventually(lambda: child(wizard, "Custom setup")))
         click(child(wizard, "Next >"))
-        eventually(lambda: child(wizard, "Use a folder I already have"))
-        folder_fields = [h for h in enumerate_windows(wizard) if get_class(h) == "Edit"]
+        folder_fields = setup_folder_fields(wizard, "Next >")
         set_text(folder_fields[0], str(roms))
         click(child(wizard, "Next >"))
         eventually(lambda: child(wizard, "Picture") and child(wizard, "Video signal:"))
@@ -328,8 +335,7 @@ with tempfile.TemporaryDirectory() as test:
 
         wizard = open_setup()
         click(child(wizard, "Next >"))
-        eventually(lambda: child(wizard, "Where are your games?"))
-        folder_fields = [h for h in enumerate_windows(wizard) if get_class(h) == "Edit"]
+        folder_fields = setup_folder_fields(wizard, "Finish")
         set_text(folder_fields[1], str(ini / "Games"))
         click(child(wizard, "Finish"))
         error = dialog("Setup")
@@ -339,8 +345,7 @@ with tempfile.TemporaryDirectory() as test:
 
         wizard = open_setup()
         click(child(wizard, "Next >"))
-        eventually(lambda: child(wizard, "Where are your games?"))
-        folder_fields = [h for h in enumerate_windows(wizard) if get_class(h) == "Edit"]
+        folder_fields = setup_folder_fields(wizard, "Finish")
         new_folder = fixture / "New Games"
         set_text(folder_fields[1], str(new_folder))
         click(child(wizard, "Finish"))
