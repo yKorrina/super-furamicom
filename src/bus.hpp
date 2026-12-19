@@ -129,6 +129,7 @@ private:
     std::array<ControllerPort, 2> ports;
     std::array<uint16_t, 4> auto_read{};   // JOY1, JOY2, JOY3, JOY4
     bool strobe = false;
+    void setJoyLatch(bool auto_latch);
     int autoJoyClock() const;
     void autoJoyStep(int phase);
     void scopeCheck();

@@ -118,12 +118,42 @@ void testAutoJoyRewind() {
            "auto-joy: in-flight checkpoint does not discard rewind history");
 }
 
+void testAutoJoyLatchWindow() {
+    System sys;
+    Bus& bus = sys.bus;
+    const auto reach = [&](int clock) {
+        while (bus.vLine() < 225 || bus.hClock() < clock) bus.advance(1);
+    };
+    bus.setPads(0x8000, 0);
+    bus.write(0x4200, 1);
+    reach(350);
+    bus.write(0x4200, 0);
+    expect(readBits(bus, 0, 2) == 2, "auto-joy: clearing enable releases the automatic latch immediately");
+    bus.write(0x4016, 0);
+    expect(readBits(bus, 0, 1) == 0, "auto-joy: $4016 cannot reassert the disabled automatic latch");
+    reach(360);
+    bus.write(0x4200, 1);
+    expect(readBits(bus, 0, 2) == 3, "auto-joy: re-enabling within the latch window latches again");
+    reach(428);
+    expect(readBits(bus, 0, 2) == 2, "auto-joy: the second divider edge releases the latch");
+
+    bus.reset();
+    bus.setPads(0, 0);
+    strobe(bus);
+    bus.setPads(0x8000, 0);
+    reach(350);
+    bus.write(0x4200, 1);
+    expect(!(bus.read(0x4212) & 1) && readBits(bus, 0, 2) == 0,
+           "auto-joy: enabling after a disabled start does not start a poll");
+}
+
 } // namespace
 
 int main() {
     testCounterLatch();
     testAutoJoyTiming();
     testAutoJoyRewind();
+    testAutoJoyLatchWindow();
     System sys;
     Bus& bus = sys.bus;
     bus.reset();

@@ -300,9 +300,7 @@ uint8_t Bus::readIO(uint16_t a) {
 void Bus::writeIO(uint16_t a, uint8_t value) {
     if (a == 0x4016) {
         strobe = value & 1;
-        const bool latch = strobe || (autojoy_active && autoJoyClock() < kAutoJoyTick);
-        ports[0].strobe(latch);
-        ports[1].strobe(latch);
+        setJoyLatch((irq_control & 1) && autojoy_active && autoJoyClock() < kAutoJoyTick);
         return;
     }
     if (a >= 0x4300 && a < 0x4380) {
@@ -328,6 +326,7 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
     case 0x4200: {
         const bool nmi_was = irq_control & 0x80;
         irq_control = value;
+        if (autojoy_active && autoJoyClock() < kAutoJoyTick) setJoyLatch(value & 1);
         event_at = 0;
         if (!(value & 0x30)) {
             irq_flag = false;
@@ -601,6 +600,11 @@ void Bus::serializeAutoJoy(State& s) {
     }
 }
 
+void Bus::setJoyLatch(bool auto_latch) {
+    ports[0].strobe(strobe || auto_latch);
+    ports[1].strobe(strobe || auto_latch);
+}
+
 int Bus::autoJoyClock() const {
     const int vblank_line = visible_lines + 1;
     const int phase = (int)((((frames - in_vblank) * lines_per_frame + vblank_line) * kLineClocks) & 255);
@@ -612,12 +616,10 @@ void Bus::autoJoyStep(int phase) {
     if (phase == 0) {
         if (!(irq_control & 1)) return;
         autojoy_active = true;
-        ports[0].strobe(true);
-        ports[1].strobe(true);
+        setJoyLatch(true);
         auto_read = {};
     } else if (phase == 1) {
-        ports[0].strobe(strobe);
-        ports[1].strobe(strobe);
+        setJoyLatch(false);
     } else if (!(irq_control & 1)) {
         autojoy_active = false;
     } else if (!(phase & 1)) {
