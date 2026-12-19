@@ -135,7 +135,6 @@ struct App::WindowMotion {
             KillTimer(hwnd, timer_id);
             if (app.drag_advanced) {
                 app.pacer.restart(seconds());
-                app.display_changed = true;
                 app.drag_advanced = false;
             }
             break;
@@ -243,9 +242,10 @@ int App::run(const Options& options) {
         bool active = canRun();
         if (active && !was_active) pacer.restart(seconds());
 
+        double wait = 0.0;
         if (active) {
             // start the frame as late as is safe, then read the freshest input
-            const double wait = pacer.waitTime(seconds());
+            wait = pacer.waitTime(seconds());
             if (wait > 0.0) {
                 sleepFor(wait);
                 pumpEvents(false);
@@ -264,10 +264,12 @@ int App::run(const Options& options) {
         if (mouse_captured && dialog != Dialog::None) captureMouse(false);
         draw();
         updateCursor();
-        if (active) pacer.workDone(seconds() - work_start);
+        if (active && pacer.videoSync()) SDL_RenderFlush(renderer);
+        const double submitted = active ? seconds() : 0.0;
+        if (active) pacer.workDone(submitted - work_start);
         present();
         if (active) {
-            pacer.presented(seconds());
+            pacer.presented(seconds(), submitted, wait);
             watchSpeed();
         }
 #ifdef SF_DEV_HOOKS
@@ -981,7 +983,7 @@ void App::pumpEvents(bool wait) {
             if (e.window.event == SDL_WINDOWEVENT_CLOSE) running = false;
             if (e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED && settings.ui_scale == 0) applySettings();
             if (e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED || e.window.event == SDL_WINDOWEVENT_RESTORED ||
-                e.window.event == SDL_WINDOWEVENT_SHOWN || e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
+                e.window.event == SDL_WINDOWEVENT_SHOWN)
                 display_changed = true;
             break;
         case SDL_DROPFILE: {
