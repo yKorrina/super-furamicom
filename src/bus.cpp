@@ -15,6 +15,8 @@ constexpr int kRefreshPoint = 538;     // DRAM refresh steals 40 clocks here
 constexpr int kRenderPoint = 1100;
 constexpr int kHDMAPoint = 1104;
 constexpr int kVIRQPoint = 10;
+constexpr int kNMIFlagPoint = 2;
+constexpr int kNMIEdgePoint = kNMIFlagPoint + 4;
 constexpr int kIRQHoldClocks = 4;
 
 // B-bus register offsets touched by each DMA transfer mode
@@ -68,6 +70,7 @@ void Bus::resetRegisters() {
     irq_control = 0;
     htime = vtime = 0x1FF;
     nmi_flag = irq_flag = nmi_edge = false;
+    nmi_poll_pending = false;
     irq_hold_until = 0;
     mul_a = 0xFF;
     dividend = 0xFFFF;
@@ -263,7 +266,7 @@ uint8_t Bus::readIO(uint16_t a) {
     switch (a) {
     case 0x4210: {
         const uint8_t value = (uint8_t)((nmi_flag ? 0x80 : 0) | (mdr & 0x70) | 0x02);
-        nmi_flag = false;
+        if (!nmi_poll_pending) nmi_flag = false;
         return value;
     }
     case 0x4211: {
@@ -328,7 +331,7 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
             irq_flag = false;
             irq_hold_until = 0;
         }
-        if (!nmi_was && (value & 0x80) && nmi_flag) nmi_edge = true;   // enabling NMI mid-VBlank fires it
+        if (!nmi_was && (value & 0x80) && nmi_flag && !nmi_poll_pending) nmi_edge = true;
         break;
     }
     case 0x4201:
@@ -404,14 +407,7 @@ void Bus::hdmaInit() {
         if (!(hdma_enable & (1 << n))) continue;
         DMAChannel& c = channels[n];
         c.table = c.a_addr;
-        c.line = readA(((uint32_t)c.a_bank << 16) | c.table++);
-        if (c.control & 0x40) {
-            const uint8_t lo = readA(((uint32_t)c.a_bank << 16) | c.table++);
-            c.count = (uint16_t)(lo | (readA(((uint32_t)c.a_bank << 16) | c.table++) << 8));
-            stall += 16;
-        }
-        c.finished = c.line == 0;
-        c.do_transfer = true;
+        hdmaReload(n);
         stall += 8;
     }
 }
@@ -438,18 +434,31 @@ void Bus::hdmaLine() {
         }
         --c.line;
         c.do_transfer = c.line & 0x80;
-        if ((c.line & 0x7F) == 0) {
-            c.line = readA(((uint32_t)c.a_bank << 16) | c.table++);
-            if (indirect) {
-                const uint8_t lo = readA(((uint32_t)c.a_bank << 16) | c.table++);
-                c.count = (uint16_t)(lo | (readA(((uint32_t)c.a_bank << 16) | c.table++) << 8));
-                stall += 16;
-            }
-            c.finished = c.line == 0;
-            c.do_transfer = true;
-        }
+        if ((c.line & 0x7F) == 0) hdmaReload(n);
     }
     if (any) stall += 18;
+}
+
+void Bus::hdmaReload(int n) {
+    DMAChannel& c = channels[n];
+    const uint32_t bank = (uint32_t)c.a_bank << 16;
+    c.line = readA(bank | c.table++);
+    c.finished = c.line == 0;
+    c.do_transfer = true;
+    if (!(c.control & 0x40)) return;
+
+    const uint8_t first = readA(bank | c.table++);
+    stall += 8;
+    if (c.finished) {
+        int next = n + 1;
+        while (next < 8 && (!(hdma_enable & (1 << next)) || channels[next].finished)) ++next;
+        if (next == 8) {
+            c.count = (uint16_t)(first << 8);
+            return;
+        }
+    }
+    c.count = (uint16_t)(first | (readA(bank | c.table++) << 8));
+    stall += 8;
 }
 
 int Bus::irqPoint() const {
@@ -466,8 +475,7 @@ bool Bus::irqLine() const {
 
 void Bus::startVBlank() {
     in_vblank = true;
-    nmi_flag = true;
-    if (irq_control & 0x80) nmi_edge = true;
+    nmi_poll_pending = true;
     ppu.vblankStart();
     frame_ready = true;
     ++frames;
@@ -495,6 +503,13 @@ void Bus::handleEvent(int point) {
         }
     }
     switch (point) {
+    case kNMIFlagPoint:
+        nmi_flag = true;
+        break;
+    case kNMIEdgePoint:
+        nmi_poll_pending = false;
+        if (irq_control & 0x80) nmi_edge = true;
+        break;
     case kRefreshPoint:
         stall += 40;
         break;
@@ -527,6 +542,10 @@ void Bus::handleEvent(int point) {
 int Bus::nextEvent() const {
     int next = kLineClocks;
     const auto consider = [&](int p) { if (p > h && p < next) next = p; };
+    if (nmi_poll_pending) {
+        consider(kNMIFlagPoint);
+        consider(kNMIEdgePoint);
+    }
     consider(kRefreshPoint);
     consider(kRenderPoint);
     consider(kHDMAPoint);
@@ -558,9 +577,10 @@ void Bus::serialize(State& s) {
     s.all(wram_addr, mdr, h, v, lines_per_frame, visible_lines, stall, frames, frame_ready, in_vblank);
     s.all(irq_control, htime, vtime, nmi_flag, irq_flag, nmi_edge, mul_a, dividend, quotient, product);
     std::array<uint16_t, 2> joy12 = {auto_read[0], auto_read[1]};
-    uint16_t hold = h < irq_hold_until ? irq_hold_until : 0, reserved = 0;
-    s.all(wrio, fast_rom, hdma_enable, dma_pending, channels, hold, reserved, joy12, strobe);
+    uint16_t hold = h < irq_hold_until ? irq_hold_until : 0, nmi_poll = nmi_poll_pending;
+    s.all(wrio, fast_rom, hdma_enable, dma_pending, channels, hold, nmi_poll, joy12, strobe);
     irq_hold_until = hold;
+    nmi_poll_pending = nmi_poll != 0;
     auto_read[0] = joy12[0];
     auto_read[1] = joy12[1];
     event_at = 0;

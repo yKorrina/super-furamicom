@@ -111,6 +111,7 @@ private:
     bool irq_flag = false;         // $4211 bit 7
     uint16_t irq_hold_until = 0;    // h-clock when TIMEUP can acknowledge it
     bool nmi_edge = false;
+    bool nmi_poll_pending = false;
 
     // math unit
     uint8_t mul_a = 0xFF;
@@ -144,6 +145,7 @@ private:
     void runDMA(uint8_t mask);
     void hdmaInit();
     void hdmaLine();
+    void hdmaReload(int n);
     void startVBlank();
     void startFrame();
     int irqPoint() const;
