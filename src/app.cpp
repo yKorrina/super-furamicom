@@ -330,14 +330,16 @@ void App::shortenSwapQueue() {
 }
 
 void App::watchSpeed() {
-    // run-ahead doubles the work per frame; drop it if this PC can't keep up
+    // input changes make run-ahead redo frames; drop it if this PC can't keep up
     if (run_ahead_now == 0) return;
     const double budget = 1.0 / sys.frameRate();
     if (pacer.workPeak() > budget * 0.8) {
         if (++slow_frames > 180) {
             --run_ahead_now;
             slow_frames = 0;
-            notify(run_ahead_now ? "Run-ahead lowered to 1 frame to keep full speed" : "Run-ahead turned off to keep full speed");
+            notify(run_ahead_now ? "Run-ahead lowered to " + std::to_string(run_ahead_now) +
+                                   (run_ahead_now == 1 ? " frame" : " frames") + " to keep full speed"
+                                 : "Run-ahead turned off to keep full speed");
         }
     } else {
         slow_frames = 0;
@@ -1832,7 +1834,7 @@ void App::optionsPage(int page, const Rect& p) {
         if (adv) {
             beginAdvanced();
             combo("set.signal", "Video signal:", edit.video_out, {"RGB", "Component", "S-Video", "Composite"});
-            combo("set.ahead", "Run-ahead:", edit.run_ahead, {"Off", "1 frame", "2 frames"});
+            combo("set.ahead", "Run-ahead:", edit.run_ahead, {"Off", "1 frame", "2 frames", "3 frames", "4 frames"});
             check("set.delay", "Frame delay", edit.frame_delay);
             check("set.vsync", "Vertical sync", edit.vsync);
             check("set.int", "Integer scaling", edit.integer_scale);

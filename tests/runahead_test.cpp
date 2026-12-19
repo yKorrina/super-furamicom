@@ -41,6 +41,7 @@ std::vector<uint8_t> makeRom() {
 struct Run {
     std::vector<uint32_t> ram;       // $10/$11 after each real frame
     std::size_t samples = 0;
+    std::vector<int16_t> sound;
     int reruns = 0;
 };
 
@@ -58,13 +59,18 @@ Run play(int ahead) {
     uint16_t pad = 0;
     int hold = 0;
     std::vector<int16_t> out(4096 * 2);
+    const auto takeSound = [&] {
+        const std::size_t samples = sys.apu.takeSamples(out.data(), 4096);
+        r.samples += samples;
+        r.sound.insert(r.sound.end(), out.begin(), out.begin() + samples * 2);
+    };
     for (int f = 0; f < 600; ++f) {
         if (--hold <= 0) {
             hold = 1 + (int)(rng() % 20);
             pad = (uint16_t)(rng() & 0xFFF0);
         }
         ra.frame(sys, ahead, pad, 0);
-        r.samples += sys.apu.takeSamples(out.data(), 4096);
+        takeSound();
         if (ra.active()) {
             System real;
             real.cart = std::make_unique<Cartridge>();
@@ -78,7 +84,7 @@ Run play(int ahead) {
     }
     ra.settle(sys);
     sys.apu.setCapture(nullptr);   // flushes what's still staged
-    r.samples += sys.apu.takeSamples(out.data(), 4096);
+    takeSound();
     r.reruns = ra.reruns();
     return r;
 }
@@ -87,6 +93,7 @@ Run play(int ahead) {
 
 int main() {
     const Run plain = play(0), one = play(1), two = play(2);
+    const Run three = play(3), four = play(4);
     int failures = 0;
     if (one.ram != plain.ram || two.ram != plain.ram) {
         std::printf("FAIL: the real frames differ with run-ahead\n");
@@ -98,6 +105,15 @@ int main() {
     }
     if (one.reruns == 0 || one.reruns > 200) {
         std::printf("FAIL: %d reruns in 600 frames\n", one.reruns);
+        ++failures;
+    }
+    if (three.ram != plain.ram || four.ram != plain.ram) {
+        std::printf("FAIL: the real frames differ with 3 or 4 frames of run-ahead\n");
+        ++failures;
+    }
+    if (one.sound != plain.sound || two.sound != plain.sound ||
+        three.sound != plain.sound || four.sound != plain.sound) {
+        std::printf("FAIL: audio samples differ with run-ahead\n");
         ++failures;
     }
     if (failures) return 1;
