@@ -630,12 +630,13 @@ void PPU::drawSprites(int v, bool draw, int x0) {
 
         for (int col = 0; col < w / 8; ++col) {
             const int sx0 = x + col * 8;
-            if (sx0 <= -8 || sx0 >= 256) continue;
+            const bool offscreen = sx0 <= -8 || sx0 >= 256;
+            if (offscreen && x != -256) continue;
             if (++tiles > tile_limit) {
                 stat_time_over = true;
                 return;
             }
-            if (!draw) continue;
+            if (!draw || offscreen) continue;
             const int src_col = (attr & 0x40) ? (w / 8 - 1 - col) : col;
             // columns wrap inside the low nibble, rows inside the 16-row table
             const int t = (tile & 0x100) | ((((tile >> 4) + (dy >> 3)) & 0x0F) << 4) | ((tile + src_col) & 0x0F);
