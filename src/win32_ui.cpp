@@ -10,6 +10,7 @@
 #include <commctrl.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 
 std::wstring utf8ToWide(const std::string& text) {
@@ -38,11 +39,70 @@ void setText(HWND control, const std::string& text) {
 
 constexpr wchar_t kLibraryClass[] = L"SuperFuramicomLibrary";
 
+SDL_Scancode keyScancode(WPARAM key, LPARAM state) {
+    if (key == VK_PAUSE) return SDL_SCANCODE_PAUSE;
+    if (key == VK_SNAPSHOT) return SDL_SCANCODE_PRINTSCREEN;
+    const bool extended = (state & (1L << 24)) != 0;
+    const auto scan = static_cast<unsigned>((state >> 16) & 0xff);
+    if (extended) {
+        switch (scan) {
+        case 0x1c: return SDL_SCANCODE_KP_ENTER;
+        case 0x1d: return SDL_SCANCODE_RCTRL;
+        case 0x35: return SDL_SCANCODE_KP_DIVIDE;
+        case 0x38: return SDL_SCANCODE_RALT;
+        case 0x47: return SDL_SCANCODE_HOME;
+        case 0x48: return SDL_SCANCODE_UP;
+        case 0x49: return SDL_SCANCODE_PAGEUP;
+        case 0x4b: return SDL_SCANCODE_LEFT;
+        case 0x4d: return SDL_SCANCODE_RIGHT;
+        case 0x4f: return SDL_SCANCODE_END;
+        case 0x50: return SDL_SCANCODE_DOWN;
+        case 0x51: return SDL_SCANCODE_PAGEDOWN;
+        case 0x52: return SDL_SCANCODE_INSERT;
+        case 0x53: return SDL_SCANCODE_DELETE;
+        case 0x5b: return SDL_SCANCODE_LGUI;
+        case 0x5c: return SDL_SCANCODE_RGUI;
+        case 0x5d: return SDL_SCANCODE_APPLICATION;
+        default: return SDL_SCANCODE_UNKNOWN;
+        }
+    }
+    static constexpr SDL_Scancode keys[] = {
+        SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_ESCAPE, SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4,
+        SDL_SCANCODE_5, SDL_SCANCODE_6, SDL_SCANCODE_7, SDL_SCANCODE_8, SDL_SCANCODE_9, SDL_SCANCODE_0,
+        SDL_SCANCODE_MINUS, SDL_SCANCODE_EQUALS, SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_TAB,
+        SDL_SCANCODE_Q, SDL_SCANCODE_W, SDL_SCANCODE_E, SDL_SCANCODE_R, SDL_SCANCODE_T, SDL_SCANCODE_Y,
+        SDL_SCANCODE_U, SDL_SCANCODE_I, SDL_SCANCODE_O, SDL_SCANCODE_P, SDL_SCANCODE_LEFTBRACKET,
+        SDL_SCANCODE_RIGHTBRACKET, SDL_SCANCODE_RETURN, SDL_SCANCODE_LCTRL,
+        SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D, SDL_SCANCODE_F, SDL_SCANCODE_G, SDL_SCANCODE_H,
+        SDL_SCANCODE_J, SDL_SCANCODE_K, SDL_SCANCODE_L, SDL_SCANCODE_SEMICOLON, SDL_SCANCODE_APOSTROPHE,
+        SDL_SCANCODE_GRAVE, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_BACKSLASH,
+        SDL_SCANCODE_Z, SDL_SCANCODE_X, SDL_SCANCODE_C, SDL_SCANCODE_V, SDL_SCANCODE_B, SDL_SCANCODE_N,
+        SDL_SCANCODE_M, SDL_SCANCODE_COMMA, SDL_SCANCODE_PERIOD, SDL_SCANCODE_SLASH, SDL_SCANCODE_RSHIFT,
+        SDL_SCANCODE_KP_MULTIPLY, SDL_SCANCODE_LALT, SDL_SCANCODE_SPACE, SDL_SCANCODE_CAPSLOCK,
+        SDL_SCANCODE_F1, SDL_SCANCODE_F2, SDL_SCANCODE_F3, SDL_SCANCODE_F4, SDL_SCANCODE_F5,
+        SDL_SCANCODE_F6, SDL_SCANCODE_F7, SDL_SCANCODE_F8, SDL_SCANCODE_F9, SDL_SCANCODE_F10,
+        SDL_SCANCODE_NUMLOCKCLEAR, SDL_SCANCODE_SCROLLLOCK, SDL_SCANCODE_KP_7, SDL_SCANCODE_KP_8,
+        SDL_SCANCODE_KP_9, SDL_SCANCODE_KP_MINUS, SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_5,
+        SDL_SCANCODE_KP_6, SDL_SCANCODE_KP_PLUS, SDL_SCANCODE_KP_1, SDL_SCANCODE_KP_2,
+        SDL_SCANCODE_KP_3, SDL_SCANCODE_KP_0, SDL_SCANCODE_KP_PERIOD, SDL_SCANCODE_UNKNOWN,
+        SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_NONUSBACKSLASH, SDL_SCANCODE_F11, SDL_SCANCODE_F12,
+    };
+    if (key >= VK_F13 && key <= VK_F24) return static_cast<SDL_Scancode>(SDL_SCANCODE_F13 + key - VK_F13);
+    return scan < sizeof keys / sizeof *keys ? keys[scan] : SDL_SCANCODE_UNKNOWN;
+}
+
 } // namespace
 
 App::Win32Ui::Win32Ui(App& app) : app(app) {}
 
+thread_local App::Win32Ui* App::Win32Ui::message_hook_owner = nullptr;
+
 App::Win32Ui::~Win32Ui() {
+    closeDialogWindow();
+    if (message_hook) {
+        UnhookWindowsHookEx(message_hook);
+        message_hook_owner = nullptr;
+    }
     if (window) {
         RemoveWindowSubclass(window, windowProc, 0);
         setMenuVisible(false);
@@ -127,7 +187,11 @@ bool App::Win32Ui::init(HWND hwnd) {
         refreshMenu(popup);
     }
     updateFonts();
-    return SetWindowSubclass(window, windowProc, 0, reinterpret_cast<DWORD_PTR>(this)) != FALSE;
+    if (!SetWindowSubclass(window, windowProc, 0, reinterpret_cast<DWORD_PTR>(this))) return false;
+    message_hook = SetWindowsHookExW(WH_GETMESSAGE, dialogMessages, nullptr, GetCurrentThreadId());
+    if (!message_hook) return false;
+    message_hook_owner = this;
+    return true;
 }
 
 HWND App::Win32Ui::control(const wchar_t* type, const wchar_t* title, DWORD style, int id) {
@@ -153,6 +217,9 @@ void App::Win32Ui::updateFonts() {
     for (HWND child = GetWindow(library, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(
             child == empty_title || child == game_title ? next_bold : next_regular), TRUE);
+    if (dialog_window)
+        for (HWND child = GetWindow(dialog_window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+            SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(next_regular), TRUE);
     if (regular) DeleteObject(regular);
     if (bold) DeleteObject(bold);
     regular = next_regular;
@@ -216,10 +283,20 @@ bool App::Win32Ui::sync() {
         ShowWindow(library, show ? SW_SHOWNA : SW_HIDE);
         if (show && GetFocus() == window) SetFocus(app.games.empty() ? find : list);
     }
+    syncDialog();
     return visible;
 }
 
 void App::Win32Ui::dispatch() {
+    while (app.running && open_dialog == app.dialog && !pending_dialog.empty()) {
+        const int id = pending_dialog.front();
+        pending_dialog.pop_front();
+        const auto it = dialog_actions.find(id);
+        if (it != dialog_actions.end()) {
+            auto action = it->second;
+            action();
+        }
+    }
     while (app.running && !pending.empty()) {
         const int id = pending.front();
         pending.pop_front();
@@ -244,8 +321,605 @@ void App::Win32Ui::dispatch() {
     }
 }
 
-void App::Win32Ui::message(const std::string& title, const std::string& text) {
-    MessageBoxW(window, utf8ToWide(text).c_str(), utf8ToWide(title).c_str(), MB_OK | MB_ICONINFORMATION);
+bool App::Win32Ui::hasModelessDialog() const {
+    switch (app.dialog) {
+    case Dialog::Pause:
+    case Dialog::Netplay:
+    case Dialog::Settings:
+    case Dialog::About:
+    case Dialog::Message: return true;
+    default: return false;
+    }
+}
+
+LRESULT CALLBACK App::Win32Ui::dialogMessages(int code, WPARAM wp, LPARAM lp) {
+    const auto result = CallNextHookEx(nullptr, code, wp, lp);
+    if (code != HC_ACTION || wp != PM_REMOVE || !message_hook_owner) return result;
+    auto& ui = *message_hook_owner;
+    auto& msg = *reinterpret_cast<MSG*>(lp);
+    const HWND dialog = ui.dialog_window;
+    if (!dialog || (msg.hwnd != dialog && !IsChild(dialog, msg.hwnd)) ||
+        msg.message < WM_KEYFIRST || msg.message > WM_KEYLAST) return result;
+    if (ui.active_binding >= 0 && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
+        if (!(msg.lParam & (1L << 30))) {
+            const auto sc = keyScancode(msg.wParam, msg.lParam);
+            if (msg.wParam == VK_ESCAPE || sc != SDL_SCANCODE_UNKNOWN) {
+                if (msg.wParam != VK_ESCAPE) {
+                    if (ui.active_binding >= 100) ui.app.edit.hotkeys[ui.active_binding - 100] = sc;
+                    else ui.app.edit.keys[ui.active_binding] = sc;
+                }
+                ui.active_binding = -1;
+                ui.refreshDialog();
+            }
+        }
+        msg.message = WM_NULL;
+    } else if (IsDialogMessageW(dialog, &msg)) {
+        msg.message = WM_NULL;
+    }
+    return result;
+}
+
+LRESULT CALLBACK App::Win32Ui::dialogProc(HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+    auto& ui = *reinterpret_cast<Win32Ui*>(data);
+    switch (event) {
+    case WM_CLOSE:
+        ui.pending_dialog.push_back(IDCANCEL);
+        return 0;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, dialogProc, 0);
+        break;
+    case WM_COMMAND:
+        if (const auto it = ui.dialog_changes.find(reinterpret_cast<HWND>(lp)); it != ui.dialog_changes.end()) {
+            if (HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == EN_CHANGE) {
+                auto change = it->second;
+                change();
+            }
+        } else if (HIWORD(wp) == BN_CLICKED) {
+            ui.pending_dialog.push_back(LOWORD(wp));
+        }
+        return 0;
+    case WM_HSCROLL:
+        if (const auto it = ui.sliders.find(reinterpret_cast<HWND>(lp)); it != ui.sliders.end()) it->second();
+        return 0;
+    case WM_NOTIFY: {
+        const auto& notice = *reinterpret_cast<NMHDR*>(lp);
+        if (notice.hwndFrom == ui.tabs && notice.code == TCN_SELCHANGE)
+            ui.pending_dialog.push_back(3);
+        return 0;
+    }
+    }
+    return DefSubclassProc(hwnd, event, wp, lp);
+}
+
+void App::Win32Ui::closeDialogWindow() {
+    if (dialog_window) DestroyWindow(dialog_window);
+    dialog_window = tabs = net_port = net_address = net_status = folder_list = nullptr;
+    dialog_actions.clear();
+    dialog_changes.clear();
+    sliders.clear();
+    pending_dialog.clear();
+    page_controls.clear();
+    binding_buttons.clear();
+    active_binding = -1;
+    open_dialog = Dialog::None;
+}
+
+void App::Win32Ui::syncDialog() {
+    if (open_dialog == app.dialog && (open_dialog != Dialog::Message ||
+        (dialog_title == app.message_title && dialog_text == app.message_text))) {
+        if (dialog_window) refreshDialog();
+        return;
+    }
+    closeDialogWindow();
+    if (!hasModelessDialog()) return;
+
+    int width = 480, height = 340;
+    const auto kind = app.dialog;
+    switch (kind) {
+    case Dialog::Pause: dialog_title = "Paused"; width = 280; height = 334; break;
+    case Dialog::Netplay: dialog_title = "Netplay"; width = 520; height = 300; break;
+    case Dialog::Settings: dialog_title = "Settings"; width = 620; height = 530; break;
+    case Dialog::About: dialog_title = "About Super Furamicom"; break;
+    case Dialog::Message:
+        dialog_title = app.message_title; dialog_text = app.message_text;
+        height = 170;
+        break;
+    default: return;
+    }
+    RECT screen{}, owner{};
+    GetWindowRect(window, &owner);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof monitor;
+    if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+        screen = monitor.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &screen, 0);
+    dialog_scale = std::min({std::max(1.0f, app.scale),
+                             (screen.right - screen.left - 24.0f) / width,
+                             (screen.bottom - screen.top - 44.0f) / height});
+    constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | DS_MODALFRAME;
+    constexpr DWORD ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    RECT size{0, 0, dialogPx(width), dialogPx(height)};
+    AdjustWindowRectEx(&size, style, FALSE, ex);
+    const int w = size.right - size.left, h = size.bottom - size.top;
+    const int x = std::clamp<int>((owner.left + owner.right - w) / 2, screen.left,
+                                  std::max(screen.left, screen.right - w));
+    const int y = std::clamp<int>((owner.top + owner.bottom - h) / 2, screen.top,
+                                  std::max(screen.top, screen.bottom - h));
+    dialog_window = CreateWindowExW(ex, L"#32770", utf8ToWide(dialog_title).c_str(), style,
+                                    x, y, w, h, window, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!dialog_window || !SetWindowSubclass(dialog_window, dialogProc, 0, reinterpret_cast<DWORD_PTR>(this))) {
+        closeDialogWindow();
+        app.dialog = Dialog::None;
+        return;
+    }
+    app.trackWindowMotion(dialog_window);
+    open_dialog = kind;
+    next_dialog_id = 100;
+    const auto close = [this] { app.dialog = Dialog::None; };
+    dialog_actions[IDCANCEL] = close;
+    if (kind == Dialog::Pause) buildPause();
+    else if (kind == Dialog::Settings) buildSettings();
+    else if (kind == Dialog::Netplay) buildNetplay();
+    else {
+        const bool about = kind == Dialog::About;
+        const std::string content = about ? App::aboutText() : dialog_text;
+        dialogControl(L"STATIC", content, SS_NOPREFIX | (about ? SS_CENTER : SS_LEFT),
+                      {18, 18, width - 36, height - 70});
+        dialogButton("OK", {(width - 88) / 2, height - 42, 88, 28}, close, true, IDOK);
+    }
+    SendMessageW(dialog_window, DM_SETDEFID, IDOK, 0);
+    refreshDialog();
+    ShowWindow(dialog_window, SW_SHOW);
+    SetFocus(GetNextDlgTabItem(dialog_window, nullptr, FALSE));
+}
+
+int App::Win32Ui::dialogPx(int n) const {
+    return (int)std::lround(n * dialog_scale);
+}
+
+HWND App::Win32Ui::dialogControl(const wchar_t* type, const std::string& title, DWORD style,
+                                ui::Rect r, int id, DWORD ex_style) {
+    HWND child = CreateWindowExW(ex_style, type, utf8ToWide(title).c_str(),
+                                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style,
+                                 dialogPx(r.x), dialogPx(r.y), dialogPx(r.w), dialogPx(r.h),
+                                 dialog_window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                 GetModuleHandleW(nullptr), nullptr);
+    if (regular) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(regular), FALSE);
+    if (building_page) page_controls.push_back(child);
+    return child;
+}
+
+HWND App::Win32Ui::dialogButton(const std::string& text, ui::Rect r, std::function<void()> action,
+                               bool enabled, int id) {
+    if (!id) id = next_dialog_id++;
+    dialog_actions[id] = std::move(action);
+    return dialogControl(L"BUTTON", text, WS_TABSTOP | (id == IDOK ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON) |
+                         (enabled ? 0 : WS_DISABLED), r, id);
+}
+
+void App::Win32Ui::buildPause() {
+    int y = 12;
+    auto button = [&](const char* name, int menu = 0, int id = 0) {
+        const auto hwnd = dialogButton(name, {20, y, 240, 30}, [this, menu] {
+            if ((menu == MLoadState || menu == MReset || menu == MPower) && app.net.active()) return;
+            app.dialog = Dialog::None;
+            if (menu) app.onMenu(menu);
+        }, true, id);
+        y += 35;
+        return hwnd;
+    };
+    button("Resume", 0, IDOK);
+    button("Save State", MSaveState);
+    pause_load = button("Load State", MLoadState);
+    pause_reset = button("Reset", MReset);
+    pause_power = button("Power Cycle", MPower);
+    button("Save Screenshot", MScreenshot);
+    button("Settings...", MSettings);
+    button("Back to Game List", MCloseGame);
+    button("Quit", MExit);
+}
+
+void App::Win32Ui::buildNetplay() {
+    dialogControl(L"STATIC", "Both players need the same game. Player 1 hosts, player 2 joins.",
+                  SS_NOPREFIX, {18, 12, 484, 24});
+    dialogControl(L"BUTTON", "Host (player 1)", BS_GROUPBOX, {12, 38, 496, 76});
+    dialogControl(L"BUTTON", "Join (player 2)", BS_GROUPBOX, {12, 124, 496, 76});
+    dialogControl(L"STATIC", "Port:", SS_CENTERIMAGE, {26, 68, 50, 26});
+    dialogControl(L"STATIC", "Address:", SS_CENTERIMAGE, {26, 154, 64, 26});
+    net_port = dialogControl(L"EDIT", app.net_port, WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER,
+                             {76, 68, 90, 26}, next_dialog_id++, WS_EX_CLIENTEDGE);
+    net_address = dialogControl(L"EDIT", app.net_address, WS_TABSTOP | ES_AUTOHSCROLL,
+                                {96, 154, 200, 26}, next_dialog_id++, WS_EX_CLIENTEDGE);
+    auto read = [](HWND control) {
+        const int len = GetWindowTextLengthW(control);
+        std::wstring text(len + 1, L'\0');
+        GetWindowTextW(control, text.data(), len + 1);
+        return windows_path::wideToUtf8(text.c_str());
+    };
+    dialog_changes[net_port] = [this, read] { app.net_port = read(net_port); };
+    dialog_changes[net_address] = [this, read] { app.net_address = read(net_address); };
+    net_host = dialogButton("Host Game", {358, 67, 136, 28}, [this] {
+        if (app.in_game && !app.net.active()) app.hostNetplay();
+    });
+    net_join = dialogButton("Join Game", {358, 153, 136, 28}, [this] {
+        if (app.in_game && !app.net.active()) app.joinNetplay();
+    });
+    net_status = dialogControl(L"STATIC", "", SS_NOPREFIX, {16, 210, 484, 30});
+    net_status_text.clear();
+    net_disconnect = dialogButton("Disconnect", {12, 258, 120, 28}, [this] { app.net.stop(); });
+    dialogButton("Close", {420, 258, 88, 28}, [this] { app.dialog = Dialog::None; }, true, IDOK);
+}
+
+void App::Win32Ui::buildSettings() {
+    tabs = dialogControl(WC_TABCONTROLW, "", WS_TABSTOP, {12, 12, 596, 468});
+    dialog_actions[3] = [this] {
+        const int page = TabCtrl_GetCurSel(tabs);
+        if (page < 0 || page == app.settings_tab) return;
+        app.settings_tab = page;
+        buildSettingsPage();
+    };
+    const int advanced_id = next_dialog_id++;
+    HWND advanced = dialogControl(L"BUTTON", "Show advanced settings", BS_AUTOCHECKBOX | WS_TABSTOP,
+                                  {16, 491, 220, 28}, advanced_id);
+    SendMessageW(advanced, BM_SETCHECK, app.edit.show_advanced ? BST_CHECKED : BST_UNCHECKED, 0);
+    dialog_actions[advanced_id] = [this, advanced] {
+        app.edit.show_advanced = SendMessageW(advanced, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        updateSettingsTabs();
+    };
+    dialogButton("OK", {328, 491, 88, 28}, [this] {
+        app.commitSettings();
+        app.dialog = Dialog::None;
+    }, true, IDOK);
+    dialogButton("Cancel", {424, 491, 88, 28}, [this] { app.dialog = Dialog::None; }, true, IDCANCEL);
+    dialogButton("Apply", {520, 491, 88, 28}, [this] { app.commitSettings(); });
+    updateSettingsTabs();
+}
+
+void App::Win32Ui::updateSettingsTabs() {
+    static constexpr const wchar_t* captions[] = {L"Video", L"Sound", L"Controls", L"Games", L"Emulation"};
+    const int count = app.edit.show_advanced ? 5 : 4;
+    if (app.settings_tab >= count) app.settings_tab = 0;
+    TabCtrl_DeleteAllItems(tabs);
+    for (int i = 0; i < count; ++i) {
+        TCITEMW item{};
+        item.mask = TCIF_TEXT;
+        item.pszText = const_cast<wchar_t*>(captions[i]);
+        SendMessageW(tabs, TCM_INSERTITEMW, i, reinterpret_cast<LPARAM>(&item));
+    }
+    TabCtrl_SetCurSel(tabs, app.settings_tab);
+    buildSettingsPage();
+}
+
+void App::Win32Ui::buildSettingsPage() {
+    if (std::find(page_controls.begin(), page_controls.end(), GetFocus()) != page_controls.end()) SetFocus(tabs);
+    for (HWND child : page_controls) {
+        dialog_actions.erase(GetDlgCtrlID(child));
+        sliders.erase(child);
+        dialog_changes.erase(child);
+        DestroyWindow(child);
+    }
+    page_controls.clear();
+    binding_buttons.clear();
+    active_binding = -1;
+    folder_list = nullptr;
+    building_page = true;
+    auto& edit = app.edit;
+    int x = 28, y = 52, w = 564, group_y = 0;
+    const auto label = [&](const std::string& caption, ui::Rect r, DWORD style = SS_CENTERIMAGE) {
+        return dialogControl(L"STATIC", caption, style | SS_NOPREFIX, r);
+    };
+    const auto check = [&](const char* caption, bool& value) {
+        const int id = next_dialog_id++;
+        HWND box = dialogControl(L"BUTTON", caption, BS_AUTOCHECKBOX | WS_TABSTOP, {x, y, w, 22}, id);
+        SendMessageW(box, BM_SETCHECK, value ? BST_CHECKED : BST_UNCHECKED, 0);
+        dialog_actions[id] = [box, &value] { value = SendMessageW(box, BM_GETCHECK, 0, 0) == BST_CHECKED; };
+        y += 27;
+    };
+    const auto select = [&](const char* caption, int index, const std::vector<std::string>& names,
+                            std::function<void(int)> change) {
+        const int label_w = std::min(160, w * 2 / 5);
+        label(caption, {x, y, label_w - 3, 24});
+        HWND box = dialogControl(L"COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
+                                 {x + label_w, y, std::min(260, w - label_w), 220}, next_dialog_id++);
+        for (const auto& name : names)
+            SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8ToWide(name).c_str()));
+        SendMessageW(box, CB_SETCURSEL, std::clamp(index, 0, static_cast<int>(names.size()) - 1), 0);
+        const int id = GetDlgCtrlID(box);
+        dialog_changes[box] = [this, id] { pending_dialog.push_back(id); };
+        dialog_actions[id] = [box, change = std::move(change)] {
+            const int item = static_cast<int>(SendMessageW(box, CB_GETCURSEL, 0, 0));
+            if (item >= 0) change(item);
+        };
+        y += 32;
+        return box;
+    };
+    const auto combo = [&](const char* caption, int& value, const std::vector<std::string>& names) {
+        select(caption, value, names, [&value](int i) { value = i; });
+    };
+    const auto pick = [&](const char* caption, int& value, const std::vector<int>& values,
+                          const std::vector<std::string>& names) {
+        const auto it = std::find(values.begin(), values.end(), value);
+        select(caption, it == values.end() ? 0 : static_cast<int>(it - values.begin()), names,
+               [&value, values](int i) { value = values[i]; });
+    };
+    HWND preset = nullptr;
+    const auto slider = [&](const char* caption, int& value, int lo, int hi,
+                            const char* unit = "%", bool crt = false) {
+        const int label_w = std::min(160, w * 2 / 5);
+        const int track_w = std::min(260, w - label_w - 44);
+        label(caption, {x, y, label_w - 4, 26});
+        HWND track = dialogControl(TRACKBAR_CLASSW, "", WS_TABSTOP | TBS_NOTICKS,
+                                   {x + label_w, y, track_w, 26}, next_dialog_id++);
+        HWND readout = label("", {x + label_w + track_w + 3, y, 48, 26});
+        const auto show = [readout, unit](int position) {
+            char formatted[24];
+            if (unit) std::snprintf(formatted, sizeof formatted, "%d%s", position, unit);
+            else std::snprintf(formatted, sizeof formatted, "%d.%02d", position / 100, position % 100);
+            setText(readout, formatted);
+        };
+        SendMessageW(track, TBM_SETRANGEMIN, FALSE, lo);
+        SendMessageW(track, TBM_SETRANGEMAX, FALSE, hi);
+        SendMessageW(track, TBM_SETPOS, TRUE, value);
+        show(value);
+        sliders[track] = [this, track, show, &value, crt, preset] {
+            const int position = static_cast<int>(SendMessageW(track, TBM_GETPOS, 0, 0));
+            if (position == value) return;
+            value = position;
+            show(value);
+            if (crt) {
+                app.edit.crt_preset = 0;
+                SendMessageW(preset, CB_SETCURSEL, 0, 0);
+            }
+        };
+        y += 32;
+    };
+    const auto columns = [&](const auto& left, const auto& right) {
+        const int base_x = x, base_y = y, base_w = w;
+        w = (w - 12) / 2;
+        left();
+        const int left_end = y;
+        x += w + 12;
+        y = base_y;
+        right();
+        y = std::max(y, left_end);
+        x = base_x;
+        w = base_w;
+    };
+    const auto beginAdvanced = [&] {
+        group_y = y + 6;
+        y = group_y + 23;
+        x += 12;
+        w -= 24;
+    };
+    const auto endAdvanced = [&] {
+        x -= 12;
+        w += 24;
+        HWND box = dialogControl(L"BUTTON", "Advanced", BS_GROUPBOX, {x, group_y, w, y - group_y + 4});
+        SetWindowPos(box, tabs, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    };
+
+    switch (app.settings_tab) {
+    case 0: {
+        columns([&] {
+            combo("Shape:", edit.aspect, {"TV (8:7)", "4:3", "Square pixels"});
+            combo("Scaling:", edit.filter, {"Sharp", "Pixelated", "Smooth"});
+            combo("Video signal:", edit.video_out, {"RGB", "Component", "S-Video", "Composite"});
+        }, [&] {
+            std::vector<std::string> names;
+            for (int i = 0; i < ui::themeCount(); ++i) names.push_back(ui::themeAt(i).name);
+            select("Theme:", ui::findTheme(edit.theme), names,
+                   [&edit](int i) { edit.theme = ui::themeAt(i).name; });
+            pick("Interface size:", edit.ui_scale, {0, 100, 125, 150, 175, 200, 250},
+                 {"Automatic", "100%", "125%", "150%", "175%", "200%", "250%"});
+            preset = select("CRT preset:", edit.crt_preset, {"Custom", "Consumer TV", "PVM", "Arcade", "Living Room"},
+                            [this, &edit](int i) { edit.applyCrtPreset(i); buildSettingsPage(); });
+        });
+        const int row = y, column = w / 3;
+        w = column;
+        check("CRT filter", edit.crt);
+        x += column; y = row;
+        check("Fullscreen", edit.fullscreen);
+        x += column; y = row;
+        check("Show frame rate", edit.show_fps);
+        x = 28; w = 564;
+        if (!edit.show_advanced) break;
+        beginAdvanced();
+        select("Options:", app.video_advanced_group, {"Phosphors", "Geometry", "Color", "Signal", "Timing and scaling"},
+               [this](int i) { app.video_advanced_group = i; buildSettingsPage(); });
+        switch (app.video_advanced_group) {
+        case 0:
+            columns([&] {
+                select("Phosphor mask:", edit.crt_mask, {"None", "Aperture Grille", "Slot Mask", "Shadow Mask"},
+                       [this, preset](int i) {
+                           app.edit.crt_mask = i;
+                           app.edit.crt_preset = 0;
+                           SendMessageW(preset, CB_SETCURSEL, 0, 0);
+                       });
+                slider("Scanlines:", edit.crt_scanlines, 0, 100, "%", true);
+            }, [&] {
+                slider("Mask strength:", edit.crt_mask_strength, 0, 100, "%", true);
+                slider("Bloom:", edit.crt_bloom, 0, 100, "%", true);
+            });
+            break;
+        case 1:
+            columns([&] {
+                slider("Curvature:", edit.crt_curvature, 0, 100, "%", true);
+                slider("Vignette:", edit.crt_vignette, 0, 100, "%", true);
+            }, [&] { slider("Convergence:", edit.crt_convergence, 0, 100, "%", true); });
+            break;
+        case 2:
+            columns([&] {
+                slider("Gamma:", edit.crt_gamma, 180, 280, nullptr, true);
+                slider("Brightness:", edit.crt_brightness, -50, 50, "%", true);
+            }, [&] {
+                slider("Contrast:", edit.crt_contrast, 50, 150, "%", true);
+                slider("Saturation:", edit.crt_saturation, 0, 200, "%", true);
+            });
+            break;
+        case 3:
+            columns([&] {
+                slider("Sharpness:", edit.video_sharpness, 0, 100);
+                slider("Hue:", edit.video_hue, -45, 45, " deg");
+                slider("Noise:", edit.crt_noise, 0, 100, "%", true);
+            }, [&] {
+                check("Comb filter (Composite)", edit.video_comb);
+                check("RGB cable rolloff", edit.video_rgb_bw);
+            });
+            break;
+        default:
+            columns([&] {
+                combo("Run-ahead:", edit.run_ahead, {"Off", "1 frame", "2 frames", "3 frames", "4 frames"});
+                check("Frame delay", edit.frame_delay);
+                check("Vertical sync", edit.vsync);
+            }, [&] {
+                check("Integer scaling", edit.integer_scale);
+                check("Menu bar while playing", edit.menu_in_game);
+            });
+            break;
+        }
+        endAdvanced();
+        break;
+    }
+    case 1:
+        check("Sound", edit.audio);
+        slider("Volume:", edit.volume, 0, 100);
+        if (edit.show_advanced) {
+            beginAdvanced();
+            pick("Buffer:", edit.audio_ms, {16, 24, 32, 48, 64, 96},
+                 {"16 ms", "24 ms", "32 ms", "48 ms", "64 ms", "96 ms"});
+            check("Interpolation", edit.interpolation);
+            check("Echo", edit.echo);
+            endAdvanced();
+        }
+        break;
+    case 2: {
+        columns([&] { combo("Port 1:", edit.port1, {"Automatic", "Controller", "Mouse"}); },
+                [&] { combo("Port 2:", edit.port2, {"Automatic", "Controller", "Mouse", "Super Scope", "Multitap"}); });
+        const int col_w = (w - 12) / 2;
+        const auto keyGrid = [&](const auto& table, int base, int label_w) {
+            for (int i = 0; i < static_cast<int>(table.size()); ++i) {
+                const int cx = x + (i % 2) * (col_w + 12), cy = y + (i / 2) * 27;
+                label(table[i].name, {cx, cy, label_w, 24});
+                HWND button = dialogButton("", {cx + label_w + 2, cy, col_w - label_w - 6, 24}, [this, index = base + i] {
+                    active_binding = index;
+                    refreshDialog();
+                });
+                binding_buttons.emplace_back(base + i, button);
+            }
+            y += static_cast<int>((table.size() + 1) / 2) * 27;
+        };
+        keyGrid(buttonTable(), 0, 70);
+        y += 6;
+        dialogControl(L"STATIC", "", SS_ETCHEDHORZ, {x, y, w, 2});
+        y += 7;
+        keyGrid(hotkeyTable(), 100, 140);
+        y += 6;
+        dialogButton("Default Keys", {x + w - 130, y, 130, 26}, [this, &edit] {
+            const Settings fresh;
+            edit.keys = fresh.keys;
+            edit.hotkeys = fresh.hotkeys;
+            active_binding = -1;
+            refreshDialog();
+        });
+        w -= 140;
+        check("Use game controllers", edit.gamepads);
+        refreshDialog();
+        break;
+    }
+    case 3: {
+        label("ROM folders:", {x, y, w, 20});
+        y += 24;
+        const int list_h = edit.show_advanced ? 120 : 170;
+        folder_list = dialogControl(WC_LISTVIEWW, "", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
+                                    LVS_NOSORTHEADER | WS_TABSTOP, {x, y, w - 110, list_h}, next_dialog_id++, WS_EX_CLIENTEDGE);
+        SendMessageW(folder_list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        LVCOLUMNW column{};
+        column.mask = LVCF_TEXT | LVCF_WIDTH;
+        column.pszText = const_cast<wchar_t*>(L"Folder");
+        column.cx = dialogPx(w - 130);
+        SendMessageW(folder_list, LVM_INSERTCOLUMNW, 0, reinterpret_cast<LPARAM>(&column));
+        for (int i = 0; i < static_cast<int>(edit.rom_folders.size()); ++i) {
+            auto name = utf8ToWide(edit.rom_folders[i]);
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = i;
+            item.pszText = name.data();
+            SendMessageW(folder_list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
+        }
+        if (!edit.rom_folders.empty()) {
+            folder_sel = std::clamp(folder_sel, 0, static_cast<int>(edit.rom_folders.size()) - 1);
+            ListView_SetItemState(folder_list, folder_sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        }
+        dialogButton("Add...", {x + w - 100, y, 100, 28}, [this, &edit] {
+            std::string path;
+            if (!app.nativePickFolder(path)) return;
+            edit.rom_folders.push_back(path);
+            folder_sel = static_cast<int>(edit.rom_folders.size()) - 1;
+            buildSettingsPage();
+        });
+        dialogButton("Remove", {x + w - 100, y + 34, 100, 28}, [this, &edit] {
+            const int index = ListView_GetNextItem(folder_list, -1, LVNI_SELECTED);
+            if (index < 0 || index >= static_cast<int>(edit.rom_folders.size())) return;
+            edit.rom_folders.erase(edit.rom_folders.begin() + index);
+            folder_sel = index;
+            buildSettingsPage();
+        }, !edit.rom_folders.empty());
+        dialogButton("Open", {x + w - 100, y + 68, 100, 28}, [this, &edit] {
+            const int index = ListView_GetNextItem(folder_list, -1, LVNI_SELECTED);
+            if (index >= 0 && index < static_cast<int>(edit.rom_folders.size())) app.openFolder(edit.rom_folders[index]);
+        }, !edit.rom_folders.empty());
+        y += list_h + 12;
+        pick("Fast forward:", edit.fast_forward, {2, 3, 4, 5, 6, 8}, {"2x", "3x", "4x", "5x", "6x", "8x"});
+        check("Rewind", edit.rewind);
+        check("Pause in the background", edit.pause_unfocused);
+        if (edit.show_advanced) {
+            beginAdvanced();
+            pick("Rewind length:", edit.rewind_seconds, {10, 30, 60, 120},
+                 {"10 seconds", "30 seconds", "1 minute", "2 minutes"});
+            pick("Write saves every:", edit.save_interval, {5, 10, 30, 60},
+                 {"5 seconds", "10 seconds", "30 seconds", "60 seconds"});
+            endAdvanced();
+        }
+        break;
+    }
+    case 4:
+        combo("Region:", edit.region, {"Automatic", "NTSC (60 Hz)", "PAL (50 Hz)"});
+        pick("SuperFX speed:", edit.superfx_speed, {100, 150, 200, 300, 400}, {"100%", "150%", "200%", "300%", "400%"});
+        combo("RAM at power on:", edit.power_on_ram, {"Console pattern", "Zeros", "Random"});
+        check("Sprite limit", edit.sprite_limit);
+        check("Allow left+right and up+down", edit.allow_opposite);
+        check("Open the Visualizer with each game", edit.visualizer);
+        check("Open the Manipulator with each game", edit.manipulator);
+        break;
+    }
+    for (auto it = page_controls.rbegin(); it != page_controls.rend(); ++it)
+        SetWindowPos(*it, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(tabs, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    building_page = false;
+}
+
+void App::Win32Ui::refreshDialog() {
+    if (open_dialog == Dialog::Pause) {
+        for (auto button : {pause_load, pause_reset, pause_power}) EnableWindow(button, !app.net.active());
+    } else if (open_dialog == Dialog::Netplay) {
+        const bool active = app.net.active();
+        EnableWindow(net_host, app.in_game && !active);
+        EnableWindow(net_join, app.in_game && !active);
+        EnableWindow(net_disconnect, active);
+        const std::string status = !app.in_game ? "Start the game first." : active ? app.net.status() : "Not connected.";
+        if (status != net_status_text) {
+            setText(net_status, status);
+            net_status_text = status;
+        }
+    } else if (open_dialog == Dialog::Settings) {
+        for (const auto& [index, button] : binding_buttons) {
+            const auto sc = index < 100 ? app.edit.keys[index] : app.edit.hotkeys[index - 100];
+            const auto text = index == active_binding ? "press a key..." : SDL_GetScancodeName(sc);
+            wchar_t current[64]{};
+            GetWindowTextW(button, current, 64);
+            if (utf8ToWide(text) != current) setText(button, text);
+        }
+    }
 }
 
 void App::Win32Ui::refreshRows(bool update_filter) {
@@ -481,6 +1155,10 @@ LRESULT CALLBACK App::Win32Ui::inputProc(HWND hwnd, UINT event, WPARAM wp, LPARA
     auto& ui = *reinterpret_cast<Win32Ui*>(data);
     const bool search_control = hwnd == ui.find || hwnd == ui.list;
     if (event == WM_KEYDOWN || event == WM_SYSKEYDOWN) {
+        if (hwnd == ui.find && event == WM_KEYDOWN && wp == VK_RETURN) {
+            if (!(lp & (1L << 30))) ui.pending.push_back(MPlay);
+            return 0;
+        }
         const bool control = GetKeyState(VK_CONTROL) < 0;
         if (control && wp == 'O') {
             if (!(lp & (1L << 30))) ui.pending.push_back(MOpenRom);
@@ -507,6 +1185,7 @@ LRESULT CALLBACK App::Win32Ui::inputProc(HWND hwnd, UINT event, WPARAM wp, LPARA
         }
     }
     if (event == WM_CHAR) {
+        if (hwnd == ui.find && wp == VK_RETURN) return 0;
         if (wp == VK_TAB || (wp == 15 && GetKeyState(VK_CONTROL) < 0) ||
             (wp == VK_ESCAPE && search_control)) return 0;
         if (hwnd == ui.list && (wp == VK_BACK || wp >= L' ') &&
