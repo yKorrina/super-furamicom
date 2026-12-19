@@ -427,13 +427,12 @@ void Bus::hdmaInit() {
 
 void Bus::hdmaLine() {
     if (!hdma_enable) return;
-    bool any = false;
+    uint8_t active = 0;
     for (int n = 0; n < 8; ++n) {
         DMAChannel& c = channels[n];
         if (!(hdma_enable & (1 << n)) || c.finished) continue;
         dma_pending &= (uint8_t)~(1 << n);
-        any = true;
-        stall += 8;
+        active |= (uint8_t)(1 << n);
         const bool indirect = c.control & 0x40;
         if (c.do_transfer) {
             const int mode = c.control & 7;
@@ -445,11 +444,16 @@ void Bus::hdmaLine() {
                 stall += 8;
             }
         }
+    }
+    for (int n = 0; n < 8; ++n) {
+        if (!(active & (1 << n))) continue;
+        DMAChannel& c = channels[n];
+        stall += 8;
         --c.line;
         c.do_transfer = c.line & 0x80;
         if ((c.line & 0x7F) == 0) hdmaReload(n);
     }
-    if (any) stall += 18;
+    if (active) stall += 18;
 }
 
 void Bus::hdmaReload(int n) {

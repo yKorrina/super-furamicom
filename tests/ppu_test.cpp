@@ -313,6 +313,45 @@ static int testIndirectHDMATerminator() {
     return failures;
 }
 
+static int testHDMAChannelOrder() {
+    int failures = 0;
+    for (uint8_t dest : {2, 3}) {
+        PPU ppu;
+        APU apu;
+        Bus bus(ppu, apu);
+        bus.write(0x7E1000, 1);
+        bus.write(0x7E1001, 0x0F);
+        bus.write(0x7E1002, 2);
+        bus.write(0x7E1003, 0x55);
+        bus.write(0x4300, 0);
+        bus.write(0x4301, 0);
+        bus.write(0x4302, 0);
+        bus.write(0x4303, 0x10);
+        bus.write(0x4304, 0x7E);
+
+        bus.write(0x7E1100, 1);
+        bus.write(0x7E1101, dest);
+        bus.write(0x7E1102, 0x10);
+        bus.write(0x7E1103, 0);
+        bus.write(0x4310, 0xC0);
+        bus.write(0x4311, 0x34);
+        bus.write(0x4312, 0);
+        bus.write(0x4313, 0x11);
+        bus.write(0x4314, 0x7E);
+        bus.write(0x4317, 0x7E);
+        bus.write(0x420C, 3);
+
+        while (bus.hClock() < 1104) bus.advance(1);
+        const uint8_t line = dest == 2 ? 0 : 2;
+        if (bus.peek(0x7E1000 + dest) != 0 || bus.dma(0).line != line || bus.dma(0).finished != (line == 0)) {
+            std::printf("FAIL: HDMA reload after channel 1 writes $7E100%u: NTRL %02X, expected %02X\n",
+                        (unsigned)dest, bus.dma(0).line, line);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 static int testMemorySpeedAndRefresh() {
     PPU ppu;
     APU apu;
@@ -414,6 +453,7 @@ int main() {
 
     int failures = testWRAMPortDMA();
     failures += testIndirectHDMATerminator();
+    failures += testHDMAChannelOrder();
     failures += testHDMASetupPosition();
     failures += testHiddenSpriteTiles();
     failures += testNMIEdges();
