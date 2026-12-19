@@ -4,8 +4,12 @@
 #include "../src/runahead.hpp"
 #include "../src/system.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <vector>
 
@@ -41,6 +45,7 @@ std::vector<uint8_t> makeRom() {
 struct Run {
     std::vector<uint32_t> ram;       // $10/$11 after each real frame
     std::size_t samples = 0;
+    std::vector<int16_t> sound;
     int reruns = 0;
 };
 
@@ -58,13 +63,18 @@ Run play(int ahead) {
     uint16_t pad = 0;
     int hold = 0;
     std::vector<int16_t> out(4096 * 2);
+    const auto takeSound = [&] {
+        const std::size_t samples = sys.apu.takeSamples(out.data(), 4096);
+        r.samples += samples;
+        r.sound.insert(r.sound.end(), out.begin(), out.begin() + samples * 2);
+    };
     for (int f = 0; f < 600; ++f) {
         if (--hold <= 0) {
             hold = 1 + (int)(rng() % 20);
             pad = (uint16_t)(rng() & 0xFFF0);
         }
         ra.frame(sys, ahead, pad, 0);
-        r.samples += sys.apu.takeSamples(out.data(), 4096);
+        takeSound();
         if (ra.active()) {
             System real;
             real.cart = std::make_unique<Cartridge>();
@@ -78,15 +88,74 @@ Run play(int ahead) {
     }
     ra.settle(sys);
     sys.apu.setCapture(nullptr);   // flushes what's still staged
-    r.samples += sys.apu.takeSamples(out.data(), 4096);
+    takeSound();
     r.reruns = ra.reruns();
     return r;
+}
+
+bool batterySaveUsesRealFrame() {
+    namespace fs = std::filesystem;
+    const std::string name = "furamicom-runahead-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path dir = fs::temp_directory_path() / name;
+    if (!fs::create_directory(dir)) return false;
+    struct Cleanup {
+        const fs::path& dir;
+        ~Cleanup() { std::error_code error; fs::remove_all(dir, error); }
+    } cleanup{dir};
+    const auto rom_path = (dir / (name + ".sfc")).string();
+    auto rom = makeRom();
+    rom[0x7FD6] = 0x02; // ROM + RAM + battery
+    rom[0x7FD8] = 1;    // 2 KiB SRAM
+    const uint8_t nmi[] = {0xAD, 0x10, 0x42, 0xAF, 0, 0, 0x70, 0x1A, 0x8F, 0, 0, 0x70, 0x40};
+    std::copy(nmi, nmi + sizeof nmi, rom.begin() + 0x40); // increment $700000 on NMI
+    {
+        std::ofstream out(rom_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(rom.data()), rom.size());
+        if (!out) return false;
+    }
+    if (!std::ofstream(dir / (name + ".msu"), std::ios::binary)) return false;
+
+    System sys;
+    std::string error;
+    if (!sys.load(rom_path, error) || !sys.cart->hasBattery() || !sys.cart->msu1()) return false;
+    RunAhead ra;
+    const auto savedByte = [&] { return std::ifstream(sys.savePath(), std::ios::binary).get(); };
+    const auto msuStatus = [&] {
+        uint8_t status = 0;
+        return sys.cart->read(0x002000, status) ? int(status) : -1;
+    };
+    ra.frame(sys, 0, 0, 0);
+    ra.frame(sys, 2, 0, 0);
+    const auto speculative = sys.cart->saveRAM()[0];
+    const auto shown = sys.saveState();
+    const int before = msuStatus();
+    const bool flushed = ra.flushSave(sys);
+    const int after = msuStatus();
+    std::printf("MSU-1 status before/after battery flush: %02X/%02X\n", unsigned(before), unsigned(after));
+    if (!flushed || before != 0x01 || after != before ||
+        ra.flushSave(sys) || !ra.active() || shown != sys.saveState()) return false;
+    const int saved = savedByte();
+    ra.frame(sys, 2, 0, 0);
+    ra.settle(sys);
+    const auto real = (uint8_t)(sys.cart->saveRAM()[0] - 1);
+    std::printf("battery save: real %u, speculative %u, saved %d\n", unsigned(real), unsigned(speculative), saved);
+    if (real == speculative || saved != real || !sys.flushSave() || savedByte() != sys.cart->saveRAM()[0])
+        return false;
+    const auto unselected = sys.saveState();
+    if (!sys.cart->write(0x002005, 0) || msuStatus() != 0x09) return false;
+    const auto missing_track_zero = sys.saveState();
+    sys.restoreState(unselected);
+    if (msuStatus() != 0x01) return false;
+    sys.restoreState(missing_track_zero);
+    return msuStatus() == 0x09;
 }
 
 } // namespace
 
 int main() {
     const Run plain = play(0), one = play(1), two = play(2);
+    const Run three = play(3), four = play(4);
     int failures = 0;
     if (one.ram != plain.ram || two.ram != plain.ram) {
         std::printf("FAIL: the real frames differ with run-ahead\n");
@@ -98,6 +167,19 @@ int main() {
     }
     if (one.reruns == 0 || one.reruns > 200) {
         std::printf("FAIL: %d reruns in 600 frames\n", one.reruns);
+        ++failures;
+    }
+    if (three.ram != plain.ram || four.ram != plain.ram) {
+        std::printf("FAIL: the real frames differ with 3 or 4 frames of run-ahead\n");
+        ++failures;
+    }
+    if (one.sound != plain.sound || two.sound != plain.sound ||
+        three.sound != plain.sound || four.sound != plain.sound) {
+        std::printf("FAIL: audio samples differ with run-ahead\n");
+        ++failures;
+    }
+    if (!batterySaveUsesRealFrame()) {
+        std::printf("FAIL: battery saves must contain real-frame SRAM\n");
         ++failures;
     }
     if (failures) return 1;

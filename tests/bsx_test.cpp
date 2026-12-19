@@ -128,7 +128,10 @@ static void testFlashPersistence() {
         command(0x20, 0xD0);
         expect(sys->cart->flashData()[0x10] == 0xFF, "speculative sector erase changes the live pack");
         ahead.flushSave(*sys);
-        expect(read(sidecar) == saved && sys->cart->flashData() == saved, "speculative erase does not reach disk");
+        expect(read(sidecar) == saved, "speculative erase does not reach disk");
+        expect(ahead.active() && sys->cart->flashData()[0x10] == 0xFF, "flushing keeps the displayed speculative state");
+        ahead.settle(*sys);
+        expect(sys->cart->flashData() == saved, "settling restores the committed flash");
         command(0x20, 0xD0);
         expect(ahead.flushSave(*sys), "committed erase replaces the existing sidecar");
         if (!sys->load(pack.string(), error)) {

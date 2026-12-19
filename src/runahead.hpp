@@ -1,4 +1,4 @@
-// Run-ahead: show the picture from a frame or two after the one the game is
+// Run-ahead: show the picture from a few frames after the one the game is
 // really on, worked out with the buttons held right now. Most games react to
 // a press a frame or two after reading it; this way the reaction is on screen
 // the very next frame.
@@ -28,10 +28,10 @@ public:
     bool active() const { return valid; }
     // state of the real frame (only while active)
     const std::vector<uint8_t>& realState() const { return real; }
+    bool flushSave(System& sys) const;
 
     // put the console back on the real frame and stop running ahead
     void settle(System& sys);
-    bool flushSave(System& sys);
     // something replaced the console's state (load, reset): start over
     void forget();
     void powerCycle(System& sys);

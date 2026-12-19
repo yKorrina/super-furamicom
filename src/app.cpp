@@ -135,7 +135,6 @@ struct App::WindowMotion {
             KillTimer(hwnd, timer_id);
             if (app.drag_advanced) {
                 app.pacer.restart(seconds());
-                app.display_changed = true;
                 app.drag_advanced = false;
             }
             break;
@@ -243,9 +242,10 @@ int App::run(const Options& options) {
         bool active = canRun();
         if (active && !was_active) pacer.restart(seconds());
 
+        double wait = 0.0;
         if (active) {
             // start the frame as late as is safe, then read the freshest input
-            const double wait = pacer.waitTime(seconds());
+            wait = pacer.waitTime(seconds());
             if (wait > 0.0) {
                 sleepFor(wait);
                 pumpEvents(false);
@@ -264,10 +264,12 @@ int App::run(const Options& options) {
         if (mouse_captured && dialog != Dialog::None) captureMouse(false);
         draw();
         updateCursor();
-        if (active) pacer.workDone(seconds() - work_start);
+        if (active && pacer.videoSync()) SDL_RenderFlush(renderer);
+        const double submitted = active ? seconds() : 0.0;
+        if (active) pacer.workDone(submitted - work_start);
         present();
         if (active) {
-            pacer.presented(seconds());
+            pacer.presented(seconds(), submitted, wait);
             watchSpeed();
         }
 #ifdef SF_DEV_HOOKS
@@ -333,14 +335,16 @@ void App::shortenSwapQueue() {
 }
 
 void App::watchSpeed() {
-    // run-ahead doubles the work per frame; drop it if this PC can't keep up
+    // input changes make run-ahead redo frames; drop it if this PC can't keep up
     if (run_ahead_now == 0) return;
     const double budget = 1.0 / sys.frameRate();
     if (pacer.workPeak() > budget * 0.8) {
         if (++slow_frames > 180) {
             --run_ahead_now;
             slow_frames = 0;
-            notify(run_ahead_now ? "Run-ahead lowered to 1 frame to keep full speed" : "Run-ahead turned off to keep full speed");
+            notify(run_ahead_now ? "Run-ahead lowered to " + std::to_string(run_ahead_now) +
+                                   (run_ahead_now == 1 ? " frame" : " frames") + " to keep full speed"
+                                 : "Run-ahead turned off to keep full speed");
         }
     } else {
         slow_frames = 0;
@@ -648,7 +652,8 @@ void App::stopGame() {
     if (!in_game) return;
     captureMouse(false);
     net.stop();
-    ahead.flushSave(sys);
+    ahead.settle(sys);
+    sys.flushSave();
     in_game = false;
     sys.apu.clearAudio();
     SDL_SetWindowTitle(window, "Super Furamicom");
@@ -980,7 +985,7 @@ void App::pumpEvents(bool wait) {
             if (e.window.event == SDL_WINDOWEVENT_CLOSE) running = false;
             if (e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED && settings.ui_scale == 0) applySettings();
             if (e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED || e.window.event == SDL_WINDOWEVENT_RESTORED ||
-                e.window.event == SDL_WINDOWEVENT_SHOWN || e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
+                e.window.event == SDL_WINDOWEVENT_SHOWN)
                 display_changed = true;
             break;
         case SDL_DROPFILE: {
@@ -1834,7 +1839,7 @@ void App::optionsPage(int page, const Rect& p) {
         if (adv) {
             beginAdvanced();
             combo("set.signal", "Video signal:", edit.video_out, {"RGB", "Component", "S-Video", "Composite"});
-            combo("set.ahead", "Run-ahead:", edit.run_ahead, {"Off", "1 frame", "2 frames"});
+            combo("set.ahead", "Run-ahead:", edit.run_ahead, {"Off", "1 frame", "2 frames", "3 frames", "4 frames"});
             check("set.delay", "Frame delay", edit.frame_delay);
             check("set.vsync", "Vertical sync", edit.vsync);
             check("set.int", "Integer scaling", edit.integer_scale);
