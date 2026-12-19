@@ -7,6 +7,8 @@
 
 namespace clock_util {
 
+constexpr int64_t kMasterClockHz = 21477272;
+
 inline int64_t daysFromCivil(int64_t y, int m, int d) {
     y -= m <= 2;
     const int64_t era = (y >= 0 ? y : y - 399) / 400;

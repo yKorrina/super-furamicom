@@ -110,6 +110,7 @@ public:
     const NecDSP* necDSP() const { return nec.get(); }
     const std::vector<uint8_t>& romData() const { return rom; }
     const std::vector<uint8_t>& slotData() const { return slot_a; }
+    const std::vector<uint8_t>& bsxPackData() const { return bsx_flash; }
 
 private:
     std::vector<uint8_t> rom;

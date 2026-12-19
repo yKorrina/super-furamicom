@@ -59,6 +59,7 @@ private:
     std::string flash_save_path;
     std::string base_path;
     uint32_t rom_crc = 0;
+    uint32_t legacy_rom_crc = 0;
     RegionChoice region_choice = RegionChoice::Auto;
     std::vector<uint8_t> saved_copy;
     std::vector<uint8_t> saved_flash;

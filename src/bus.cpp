@@ -165,7 +165,7 @@ uint8_t Bus::peek(uint32_t address) {
 uint8_t Bus::readB(uint8_t reg) {
     if (reg < 0x40) {
         if (reg == 0x37) {                                 // SLHV: latch the counters
-            ppu.latchCounters((uint16_t)(h >> 2), (uint16_t)v);
+            if (wrio & 0x80) ppu.latchCounters((uint16_t)(h >> 2), (uint16_t)v);
             return mdr;
         }
         return ppu.read(reg, mdr);
