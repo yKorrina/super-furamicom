@@ -105,6 +105,7 @@ int main() {
     expect(load.finished() && first == second && first == std::string(kPlain + 20), "state mid-stream");
 
     // the data port: plain stepping, stepping by $4816, and pointer + adjust
+    chip.write(0x004834, 0x01);
     chip.write(0x004811, 0x10);
     chip.write(0x004812, 0x00);
     chip.write(0x004813, 0x10);
@@ -154,6 +155,32 @@ int main() {
     chip.write(0x004830, 0x80);
     chip.write(0x306001, 0x42);
     expect(rd(chip, 0x006001) == 0x42 && sram[1] == 0x42, "SRAM on");
+
+    {
+        std::vector<uint8_t> image(0x400000, 0);
+        image[0x100000] = 0x11;
+        image[0x200000] = 0x22;
+        image[0x300000] = 0x33;
+        SPC7110 mapper(image, sram, false);
+        mapper.write(0x004831, 0x01);
+        expect(rd(mapper, 0xD00000) == 0x11, "1 MiB data window at reset");
+        mapper.write(0x004834, 0x01);
+        expect(rd(mapper, 0xD00000) == 0x22, "2 MiB data window exposes the second megabyte");
+
+        mapper.write(0x004834, 0x02);
+        mapper.write(0x004831, 0x03);
+        expect(rd(mapper, 0xD00000) == 0x33, "3 MiB data ROM mirrors its last megabyte in a 4 MiB window");
+        mapper.write(0x004831, 0x04);
+        expect(rd(mapper, 0xD00000) == 0x00, "4 MiB data window does not select addresses with bit 22 set");
+        mapper.write(0x004834, 0x03);
+        expect(rd(mapper, 0xD00000) == 0x11, "8 MiB data window selects addresses with bit 22 set");
+
+        mapper.write(0x004834, 0x00);
+        mapper.write(0x004811, 0x00);
+        mapper.write(0x004812, 0x00);
+        mapper.write(0x004813, 0x10);
+        expect(rd(mapper, 0x004810) == 0x11, "data port uses the same size window");
+    }
 
     // RTC: write a date, read it back
     RTC4513* clock = chip.rtc();
