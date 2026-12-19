@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "crt.hpp"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -54,6 +56,24 @@ struct Settings {
     bool menu_in_game = true;
     int window_w = 960, window_h = 720;
     int video_out = 0;              // 0 RGB, 1 component, 2 S-Video, 3 composite
+    bool crt = false;
+    int crt_preset = 1;              // Custom, Consumer TV, PVM, Arcade, Living Room
+    int crt_mask = 2;                // None, Aperture Grille, Slot Mask, Shadow Mask
+    int crt_scanlines = 45;
+    int crt_mask_strength = 25;
+    int crt_bloom = 20;
+    int crt_curvature = 12;
+    int crt_vignette = 18;
+    int crt_convergence = 0;
+    int crt_gamma = 240;             // hundredths
+    int crt_brightness = 0;
+    int crt_contrast = 100;
+    int crt_saturation = 100;
+    int crt_noise = 0;
+    int video_sharpness = 50;
+    int video_hue = 0;               // degrees
+    bool video_comb = true;
+    bool video_rgb_bw = false;
     bool frame_delay = true;        // start each frame as late as is safe before the refresh
     int run_ahead = 1;              // frames
 
@@ -94,6 +114,8 @@ struct Settings {
     std::string screenshot_folder = "screenshots";
 
     Settings();
+    crt::Params crtParams() const;
+    void applyCrtPreset(int preset);
     bool load(const std::string& path);
     // Reads controls.cfg / launcher.cfg from older builds, if they are in
     // `folder`. Used once, when there is no furamicom.ini yet.
