@@ -67,7 +67,7 @@ struct Levels {
     constexpr Levels() : v() {
         for (int b = 0; b < 16; ++b)
             for (int c = 0; c < 32; ++c) {
-                const int s = c * b / 15;
+                const int s = (c * b + 7) / 15;
                 v[b][c] = (uint8_t)((s << 3) | (s >> 2));
             }
     }
