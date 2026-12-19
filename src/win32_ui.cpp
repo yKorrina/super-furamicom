@@ -480,6 +480,18 @@ LRESULT CALLBACK App::Win32Ui::libraryProc(HWND hwnd, UINT event, WPARAM wp, LPA
 LRESULT CALLBACK App::Win32Ui::inputProc(HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
     auto& ui = *reinterpret_cast<Win32Ui*>(data);
     const bool search_control = hwnd == ui.find || hwnd == ui.list;
+    if (event == WM_KEYDOWN || event == WM_SYSKEYDOWN) {
+        const bool control = GetKeyState(VK_CONTROL) < 0;
+        if (control && wp == 'O') {
+            if (!(lp & (1L << 30))) ui.pending.push_back(MOpenRom);
+            return 0;
+        }
+        if (hwnd == ui.find && !control && GetKeyState(VK_MENU) >= 0) {
+            const UINT character = MapVirtualKeyW(static_cast<UINT>(wp), MAPVK_VK_TO_CHAR) & 0x7fffffff;
+            if (wp == VK_BACK || (character >= L' ' && character != 0x7f))
+                return DefSubclassProc(hwnd, event, wp, lp);
+        }
+    }
     if (event == WM_KEYDOWN || event == WM_KEYUP || event == WM_SYSKEYDOWN || event == WM_SYSKEYUP)
         SendMessageW(ui.window, event, wp, lp);
     if (event == WM_SYSKEYDOWN || event == WM_SYSKEYUP || (event == WM_SYSCHAR && wp == VK_RETURN))

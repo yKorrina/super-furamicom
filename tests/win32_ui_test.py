@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory() as test:
     roms.mkdir()
     binary = shutil.copy2(app, fixture)
     (fixture / "furamicom.ini").write_text(
-        f"audio=0\nui_scale=100\nrom_folder={roms}\nwindow_w=1000\nwindow_h=640\n",
+        f"audio=0\nui_scale=100\nrom_folder={roms}\nwindow_w=1000\nwindow_h=640\nhotkey_visualizer=O\n",
         encoding="utf-8",
     )
     game = roms / "Broken Game.sfc"
@@ -131,12 +131,19 @@ with tempfile.TemporaryDirectory() as test:
         eventually(lambda: not u.GetWindowLongW(main, -16) & 0x00C00000)
         press(edit, 0x7A)
         eventually(lambda: u.GetWindowLongW(main, -16) & 0x00C00000)
-        for key, title in ((0x78, "Visualizer"), (0x79, "Manipulator")):
+        for key, title in ((ord("O"), "Visualizer"), (0x79, "Manipulator")):
             press(listing, key)
             tool = eventually(lambda: next((h for h in owned(proc.pid) if get_title(h) == title), None))
             u.PostMessageW(tool, 0x10, 0, 0)
             eventually(lambda: tool not in owned(proc.pid))
         print("fullscreen and tool shortcuts work from native library controls")
+
+        set_text(edit, "broken")
+        eventually(lambda: u.SendMessageW(listing, 0x1004, 0, 0) == 1)
+        press(edit, ord("O"))
+        eventually(lambda: u.SendMessageW(listing, 0x1004, 0, 0) == 0)
+        assert all(get_title(h) != "Visualizer" for h in owned(proc.pid))
+        print("typing a remapped letter in Find only changes the search")
 
         about_menu = u.GetSubMenu(menu, 4)
         u.PostMessageW(main, 0x111, u.GetMenuItemID(about_menu, 1), 0)
