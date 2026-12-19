@@ -137,7 +137,7 @@ bool Manipulator::drawPerf(System& sys, Settings& settings, const PerfStats& per
         ctx.label({px, y, label, 24}, caption);
         const Rect field{px + label, y, pw - label, 24};
         if (!enabled) {
-            ctx.label(field, items[index], -1, ui::FontId::Regular, false);
+            if (index >= 0) ctx.label(field, items[index], -1, ui::FontId::Regular, false);
             return -1;
         }
         return ctx.combo(ui::id(id), field, index, items) ? index : -1;
@@ -146,10 +146,13 @@ bool Manipulator::drawPerf(System& sys, Settings& settings, const PerfStats& per
     const bool can_ahead = !netplay && !hasFreezes();
     const int run = pick("man.ahead", "Run-ahead:", pacing.y + 48, ahead, can_ahead ? std::clamp(settings.run_ahead, 0, 4) : 0, can_ahead);
     if (run >= 0) { settings.run_ahead = run; changed = true; }
-    std::vector<std::string> speeds = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
-    if (settings.fast_forward > 8) speeds.push_back(std::to_string(settings.fast_forward) + "x");
-    const int fast = pick("man.fast", "Fast-forward:", pacing.y + 77, speeds, std::clamp(settings.fast_forward - 2, 0, 7), !netplay);
-    if (fast >= 0 && fast < 7) { settings.fast_forward = fast + 2; changed = true; }
+    static constexpr int multipliers[] = {2, 3, 4, 5, 6, 8};
+    static const std::vector<std::string> speeds = {"2x", "3x", "4x", "5x", "6x", "8x"};
+    int speed = -1;
+    for (int i = 0; i < (int)speeds.size(); ++i)
+        if (multipliers[i] == settings.fast_forward) speed = i;
+    const int fast = pick("man.fast", "Fast-forward:", pacing.y + 77, speeds, speed, !netplay);
+    if (fast >= 0) { settings.fast_forward = multipliers[fast]; changed = true; }
 
     const Rect live{a.x, a.y + overlays.h + 12, a.w, 90};
     ctx.groupBox(live, "Live frame timings");
