@@ -140,6 +140,10 @@ uint16_t PPU::vramMapped() const {
     }
 }
 
+void PPU::prefetchVRAM() {
+    vram_prefetch = vramAccessible() ? vram[vramMapped()] : 0;
+}
+
 void PPU::vramIncrement(bool high) {
     if (high != (bool)(vmain & 0x80)) return;
     static const uint16_t step[4] = {1, 32, 128, 128};
@@ -223,18 +227,18 @@ void PPU::write(uint8_t reg, uint8_t v) {
     case 0x15: vmain = v; break;
     case 0x16:
         vram_addr = (uint16_t)((vram_addr & 0xFF00) | v);
-        vram_prefetch = vram[vramMapped()];
+        prefetchVRAM();
         break;
     case 0x17:
         vram_addr = (uint16_t)((vram_addr & 0x00FF) | (v << 8));
-        vram_prefetch = vram[vramMapped()];
+        prefetchVRAM();
         break;
     case 0x18:
-        if (vramWritable()) { uint16_t& w = vram[vramMapped()]; w = (uint16_t)((w & 0xFF00) | v); }
+        if (vramAccessible()) { uint16_t& w = vram[vramMapped()]; w = (uint16_t)((w & 0xFF00) | v); }
         vramIncrement(false);
         break;
     case 0x19:
-        if (vramWritable()) { uint16_t& w = vram[vramMapped()]; w = (uint16_t)((w & 0x00FF) | (v << 8)); }
+        if (vramAccessible()) { uint16_t& w = vram[vramMapped()]; w = (uint16_t)((w & 0x00FF) | (v << 8)); }
         vramIncrement(true);
         break;
     case 0x1A: m7sel = v; break;
@@ -291,12 +295,12 @@ uint8_t PPU::read(uint8_t reg, uint8_t open_bus) {
     case 0x38: return ppu1_bus = readOAM();
     case 0x39: {
         const uint8_t v = (uint8_t)vram_prefetch;
-        if (!(vmain & 0x80)) { vram_prefetch = vram[vramMapped()]; vramIncrement(false); }
+        if (!(vmain & 0x80)) { prefetchVRAM(); vramIncrement(false); }
         return ppu1_bus = v;
     }
     case 0x3A: {
         const uint8_t v = (uint8_t)(vram_prefetch >> 8);
-        if (vmain & 0x80) { vram_prefetch = vram[vramMapped()]; vramIncrement(true); }
+        if (vmain & 0x80) { prefetchVRAM(); vramIncrement(true); }
         return ppu1_bus = v;
     }
     case 0x3B: {
