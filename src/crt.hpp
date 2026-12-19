@@ -32,7 +32,7 @@ struct Point { float x, y; };
 
 // Destination to source, both in normalized screen coordinates [-1, 1].
 constexpr Point warp(float x, float y, float curvature) {
-    const float bend = 0.24f * curvature;
+    const float bend = 0.12f * curvature;
     return {x * (1.0f + bend * y * y), y * (1.0f + bend * x * x)};
 }
 

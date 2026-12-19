@@ -155,7 +155,7 @@ void optics() {
     const auto aim = crt::warp(0.5f, -0.75f, 1.0f);
     const auto corner = crt::warp(0.95f, 0.95f, 1.0f);
     expect(flat_point.x == 0.5f && flat_point.y == -0.75f, "flat pointer coordinates map unchanged");
-    expect(std::abs(aim.x - 0.5675f) < 0.0001f && std::abs(aim.y + 0.795f) < 0.0001f,
+    expect(std::abs(aim.x - 0.53375f) < 0.0001f && std::abs(aim.y + 0.7725f) < 0.0001f,
            "pointer maps to the same source coordinates as barrel distortion");
     expect(corner.x > 1.0f && corner.y > 1.0f, "curved borders map beyond the active picture");
 

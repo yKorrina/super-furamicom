@@ -2002,6 +2002,8 @@ void App::optionsPage(int page, const Rect& p) {
                  {"Automatic", "100%", "125%", "150%", "175%", "200%", "250%"});
             if (combo("set.crt_preset", "CRT preset:", edit.crt_preset, {"Custom", "Consumer TV", "PVM", "Arcade", "Living Room"}))
                 edit.applyCrtPreset(edit.crt_preset);
+            if (slider("set.crt_curvature", "Curvature:", edit.crt_curvature, 0, 100))
+                edit.crt_preset = 0;
         });
         const int row = y, column = w / 3;
         w = column;
@@ -2029,7 +2031,6 @@ void App::optionsPage(int page, const Rect& p) {
                 break;
             case 1:
                 columns([&] {
-                    custom |= slider("set.crt_curvature", "Curvature:", edit.crt_curvature, 0, 100);
                     custom |= slider("set.crt_vignette", "Vignette:", edit.crt_vignette, 0, 100);
                 }, [&] {
                     custom |= slider("set.crt_convergence", "Convergence:", edit.crt_convergence, 0, 100);
