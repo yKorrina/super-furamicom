@@ -3,6 +3,48 @@
 #include <cstdio>
 #include <vector>
 
+static int testTimeupReadHold() {
+    System sys;
+    Bus& bus = sys.bus;
+    int failures = 0;
+    const auto expect = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::printf("FAIL: %s\n", what);
+            ++failures;
+        }
+    };
+    bus.write(0x4207, 2);
+    bus.write(0x4208, 0);
+    bus.write(0x4200, 0x10);
+    bus.advance(21);
+    expect(!bus.irqLine() && !(bus.read(0x4211) & 0x80), "TIMEUP is clear before the H IRQ");
+    bus.advance(1);
+    bus.write(0x000000, 0x35);
+    expect(bus.read(0x4211) == 0xB5, "TIMEUP reports the IRQ and CPU open bus");
+    expect(bus.irqLine(), "TIMEUP read at the IRQ edge leaves IRQ asserted");
+    bus.write(0x4207, 4);
+    const auto saved = sys.saveState();
+    bus.advance(4);
+    bus.read(0x4211);
+    sys.restoreState(saved);
+    bus.advance(3);
+    expect((bus.read(0x4211) & 0x80) && bus.irqLine(), "TIMEUP still holds after timer rewrite and state restore");
+    bus.advance(1);
+    expect((bus.read(0x4211) & 0x80) && !bus.irqLine(), "TIMEUP clears four clocks after the edge");
+    expect(!(bus.read(0x4211) & 0x80), "TIMEUP stays clear after acknowledgement");
+
+    bus.reset();
+    bus.write(0x4207, 337 & 0xFF);
+    bus.write(0x4208, 1);
+    bus.write(0x4200, 0x10);
+    while (bus.hClock() < 1362) bus.advance(1);
+    bus.advance(3);
+    expect((bus.read(0x4211) & 0x80) && bus.irqLine(), "TIMEUP hold survives the scanline boundary");
+    bus.advance(1);
+    expect((bus.read(0x4211) & 0x80) && !bus.irqLine(), "TIMEUP hold expires on the next scanline");
+    return failures;
+}
+
 static int testHiddenSpriteTiles() {
     int failures = 0;
     for (int hidden_x : {256, 257}) {
@@ -112,6 +154,7 @@ int main() {
 
     int failures = testWRAMPortDMA();
     failures += testHiddenSpriteTiles();
+    failures += testTimeupReadHold();
     for (int row = 20; row < 200; row += 30) {
         const uint32_t* line = sys.ppu.frame() + row * PPU::kWidth;
         int red = 0, blue = 0;
