@@ -296,11 +296,18 @@ bool App::canRun() const {
     if (!in_game) return false;
     if (net.active()) return true;
 #ifdef _WIN32
-    if (native_ui && native_ui->hasModelessDialog())
-        return !user_paused && dialog != Dialog::Pause;
-#endif
+    const bool modeless = native_ui && native_ui->hasModelessDialog();
+    if (user_paused || (modeless ? dialog == Dialog::Pause : dialog != Dialog::None || ctx.popupOpen()))
+        return false;
+    if (!settings.pause_unfocused) return true;
+    DWORD foreground_process = 0;
+    if (HWND foreground = GetForegroundWindow())
+        GetWindowThreadProcessId(foreground, &foreground_process);
+    return foreground_process == GetCurrentProcessId();
+#else
     return !user_paused && dialog == Dialog::None && !ctx.popupOpen() &&
            (!settings.pause_unfocused || SDL_GetKeyboardFocus() == window || vis.isOpen() || man.isOpen());
+#endif
 }
 
 double App::displayRefresh() const {
