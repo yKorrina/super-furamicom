@@ -568,6 +568,57 @@ static int testHDMADuringDMAAlignment() {
     return failures;
 }
 
+static int testHDMADuringQueuedDMA() {
+    int failures = 0;
+    for (bool setup : {false, true}) {
+        for (bool survivor : {false, true}) {
+            PPU ppu;
+            APU apu;
+            Bus bus(ppu, apu);
+            bus.write(0x2121, 0);
+            bus.write(0x2122, 0x34);
+            bus.write(0x2122, 0x12);
+            bus.write(0x2121, 0);
+            bus.write(0x1000, 0x82);
+            bus.write(0x1001, 0xEE);
+            bus.write(0x7E2010, 0xEE);
+            bus.write(0x7E2011, 0xEE);
+            for (unsigned ch : {0x4300u, 0x4310u}) {
+                bus.write(ch, 0x80);
+                bus.write(ch + 1, 0x3B);
+                bus.write(ch + 4, 0x7E);
+                bus.write(ch + 5, 1);
+                bus.write(ch + 6, 0);
+            }
+            bus.write(0x4302, 0);
+            bus.write(0x4303, 0x10);
+            bus.write(0x4312, 0x11);
+            bus.write(0x4313, 0x20);
+            bus.write(0x420C, 1);
+            if (setup) {
+                bus.advance(8);
+            } else {
+                while (bus.hClock() < 1100) bus.advance(1);
+                bus.write(0x4302, 0x10);
+                bus.write(0x4303, 0x20);
+            }
+            bus.cpuWrite(0x420B, survivor ? 3 : 1);
+            bus.cycle(6);
+            const int before = bus.hClock();
+            bus.cycle(8);
+            if (bus.dma(0).count != 1 || bus.peek(setup ? 0x1000 : 0x7E2010) != (setup ? 0x82 : 0xEE) ||
+                bus.peek(0x1001) != (setup ? 0xEE : 0x34) ||
+                bus.dma(1).count != !survivor || bus.peek(0x7E2011) != (survivor ? (setup ? 0x34 : 0x12) : 0xEE) ||
+                (!survivor && bus.hClock() != before + 8)) {
+                std::printf("FAIL: HDMA during queued DMA (setup=%d survivor=%d): DAS0=%04X DAS1=%04X H=%d->%d\n",
+                            setup, survivor, bus.dma(0).count, bus.dma(1).count, before, bus.hClock());
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 static int testHDMARequestDuringDMA() {
     int failures = 0;
     for (uint16_t count : {1, 7}) {
@@ -706,6 +757,7 @@ int main() {
     failures += testIndirectHDMATerminator();
     failures += testHDMAChannelOrder();
     failures += testHDMADuringDMAAlignment();
+    failures += testHDMADuringQueuedDMA();
     failures += testHDMARequestDuringDMA();
     failures += testHDMASetupPosition();
     failures += testHiddenSpriteTiles();

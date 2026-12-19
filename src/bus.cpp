@@ -538,13 +538,19 @@ int Bus::serviceDMAHDMA(bool during_dma_startup) {
     return advance(clocks);
 }
 
+void Bus::cancelDMA(uint8_t mask) {
+    dma_pending &= (uint8_t)~mask;
+    cpu_dma_request &= (uint8_t)~mask;
+    if (!cpu_dma_request) cpu_dma_armed = false;
+}
+
 void Bus::hdmaInit(bool bus_owned) {
     for (auto& c : channels) {
         c.finished = false;
         c.do_transfer = false;
     }
     if (!hdma_enable) return;
-    dma_pending &= (uint8_t)~hdma_enable;
+    cancelDMA(hdma_enable);
     stall += bus_owned ? 8 : 18;
     for (int n = 0; n < 8; ++n) {
         if (!(hdma_enable & (1 << n))) continue;
@@ -561,7 +567,7 @@ void Bus::hdmaLine(bool bus_owned) {
     for (int n = 0; n < 8; ++n) {
         DMAChannel& c = channels[n];
         if (!(hdma_enable & (1 << n)) || c.finished) continue;
-        dma_pending &= (uint8_t)~(1 << n);
+        cancelDMA((uint8_t)(1 << n));
         active |= (uint8_t)(1 << n);
         const bool indirect = c.control & 0x40;
         if (c.do_transfer) {
