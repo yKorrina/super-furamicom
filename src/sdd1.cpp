@@ -47,17 +47,23 @@ bool SDD1::writeIO(uint16_t a, uint8_t v) {
     case 0: enable1 = v; break;
     case 1: enable2 = v; break;
     case 2: case 3: spare[a & 1] = v; break;
-    default: bank[a & 3] = v & 0x0F; break;
+    default: bank[a & 3] = v & 0x8F; break;
     }
     return true;
 }
 
 uint8_t SDD1::mapped(uint32_t address) const {
-    const std::size_t offset = (std::size_t)bank[(address >> 20) & 3] * 0x100000 + (address & 0xFFFFF);
+    const std::size_t offset = (std::size_t)(bank[(address >> 20) & 3] & 0x0F) * 0x100000 + (address & 0xFFFFF);
     return rom[mirrorOffset(offset, rom.size())];
 }
 
 uint8_t SDD1::romRead(uint32_t address) {
+    if (!(address & 0x400000)) {
+        unsigned rom_bank = (address >> 16) & 0x3F;
+        if (bank[address & 0x800000 ? 3 : 1] & 0x80) rom_bank &= 0x1F;
+        const std::size_t offset = rom_bank * 0x8000 + (address & 0x7FFF);
+        return rom[mirrorOffset(offset, rom.size())];
+    }
     if (active) return nextByte();
     return mapped(address);
 }

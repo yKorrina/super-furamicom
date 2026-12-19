@@ -193,6 +193,21 @@ void tuning() {
     }
 }
 
+void cachedSampling() {
+    crt::Filter filter;
+    auto p = crt::presetParams(crt::Preset::ConsumerTV);
+    const std::vector<uint32_t> src{black, white, gray, white, gray, black};
+    const auto warm = draw(filter, src, 3, 2, 53, 13, p, true, 1);
+    const auto even = draw(filter, src, 3, 2, 53, 13, p, true, 0);
+    expect(warm != even && warm == draw(filter, src, 3, 2, 53, 13, p, true, 1),
+           "alternating cached fields reproduce each field at a non-block-aligned width");
+    p.convergence = 1.0f;
+    const auto changed = draw(filter, src, 2, 3, 53, 13, p, true, 1);
+    crt::Filter fresh;
+    expect(changed != warm && changed == draw(fresh, src, 2, 3, 53, 13, p, true, 1),
+           "changing source dimensions or convergence invalidates cached sampling");
+}
+
 void benchmark() {
     crt::Filter filter;
     std::vector<uint32_t> src(512 * 224);
@@ -217,6 +232,7 @@ int main() {
     masks();
     optics();
     tuning();
+    cachedSampling();
     benchmark();
     if (failures == 0) std::puts("CRT tests passed");
     return failures != 0;

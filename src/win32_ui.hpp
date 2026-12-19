@@ -4,6 +4,8 @@
 
 #include <windows.h>
 #include <deque>
+#include <functional>
+#include <map>
 
 std::wstring utf8ToWide(const std::string& text);
 
@@ -15,7 +17,7 @@ struct App::Win32Ui {
     bool sync();
     void dispatch();
     void invalidateLibrary() { rows_dirty = true; }
-    void message(const std::string& title, const std::string& text);
+    bool hasModelessDialog() const;
 
 private:
     enum ControlId { Find = 2000, List, EmptyFirst, EmptySecond };
@@ -31,6 +33,21 @@ private:
     void refreshStatus();
     void layout();
     void updateFonts();
+    static LRESULT CALLBACK dialogProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    static LRESULT CALLBACK dialogMessages(int, WPARAM, LPARAM);
+    void syncDialog();
+    void closeDialogWindow();
+    void buildPause();
+    void buildNetplay();
+    void buildSettings();
+    void buildSettingsPage();
+    void updateSettingsTabs();
+    void refreshDialog();
+    HWND dialogControl(const wchar_t* type, const std::string& title, DWORD style,
+                       ui::Rect r, int id = 0, DWORD ex_style = 0);
+    HWND dialogButton(const std::string& text, ui::Rect r, std::function<void()> action,
+                      bool enabled = true, int id = 0);
+    int dialogPx(int n) const;
 
     App& app;
     HWND window = nullptr, library = nullptr;
@@ -51,4 +68,22 @@ private:
     float layout_scale = 0;
     bool rows_dirty = true, updating = false;
     bool attached = false, visible = false;
+
+    static thread_local Win32Ui* message_hook_owner;
+    HHOOK message_hook = nullptr;
+    HWND dialog_window = nullptr, tabs = nullptr;
+    HWND net_port = nullptr, net_address = nullptr, net_host = nullptr, net_join = nullptr;
+    HWND net_disconnect = nullptr, net_status = nullptr, folder_list = nullptr;
+    HWND pause_load = nullptr, pause_reset = nullptr, pause_power = nullptr;
+    std::vector<HWND> page_controls;
+    std::map<int, std::function<void()>> dialog_actions;
+    std::map<HWND, std::function<void()>> sliders;
+    std::map<HWND, std::function<void()>> dialog_changes;
+    std::deque<int> pending_dialog;
+    std::vector<std::pair<int, HWND>> binding_buttons;
+    int active_binding = -1, next_dialog_id = 100, folder_sel = 0;
+    bool building_page = false;
+    float dialog_scale = 1.0f;
+    Dialog open_dialog = Dialog::None;
+    std::string dialog_title, dialog_text, net_status_text;
 };

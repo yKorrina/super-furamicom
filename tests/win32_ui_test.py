@@ -3,6 +3,7 @@ import ctypes.wintypes as w
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ for name, result, args in (
     ("GetWindowLongW", w.LONG, [w.HWND, c.c_int]),
     ("MapVirtualKeyW", w.UINT, [w.UINT, w.UINT]),
     ("GetMenu", w.HMENU, [w.HWND]),
+    ("GetWindow", w.HWND, [w.HWND, w.UINT]),
     ("GetSubMenu", w.HMENU, [w.HMENU, c.c_int]),
     ("GetMenuItemID", w.UINT, [w.HMENU, c.c_int]),
     ("GetMenuState", w.UINT, [w.HMENU, w.UINT, w.UINT]),
@@ -40,6 +42,21 @@ def get_title(hwnd):
     text = c.create_unicode_buffer(256)
     u.GetWindowTextW(hwnd, text, len(text))
     return text.value
+
+def child(parent, title=None, cls=None):
+    return next((h for h in enumerate_windows(parent)
+                 if u.IsWindowVisible(h) and (title is None or get_title(h) == title)
+                 and (cls is None or get_class(h) == cls)), None)
+
+def click(hwnd):
+    assert hwnd
+    u.SendMessageW(hwnd, 0xF5, 0, 0)  # BM_CLICK
+
+def is_above(hwnd, other):
+    while other := u.GetWindow(other, 3):  # GW_HWNDPREV
+        if other == hwnd:
+            return True
+    return False
 
 def enumerate_windows(parent=None):
     windows = []
@@ -68,10 +85,22 @@ def set_text(hwnd, text):
     data = c.create_unicode_buffer(text)
     u.SendMessageW(hwnd, 0xC, 0, c.addressof(data))
 
-def press(hwnd, key):
-    scan = u.MapVirtualKeyW(key, 0) << 16
+def press(hwnd, key, extended=False):
+    scan = (u.MapVirtualKeyW(key, 0) << 16) | (int(extended) << 24)
     u.PostMessageW(hwnd, 0x100, key, scan | 1)
     u.PostMessageW(hwnd, 0x101, key, scan | 0xC0000001)
+
+def make_game(path):
+    rom = bytearray(0x8000)
+    # Enable vblank NMI, then wait. Each frame produces the same short CPU trace.
+    program = bytes.fromhex("78 A9 80 8D 00 42 CB 80 FD")
+    handler = bytes.fromhex("AD 10 42 EA EA EA 40")
+    rom[:len(program)] = program
+    rom[0x40:0x40 + len(handler)] = handler
+    rom[0x7FC0:0x7FD5] = b"NATIVE DIALOG TEST   "
+    rom[0x7FD5:0x7FDC] = bytes.fromhex("20 00 08 00 01 00 00")
+    rom[0x7FFA:0x7FFE] = bytes.fromhex("40 80 00 80")
+    path.write_bytes(rom)
 
 app = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory() as test:
@@ -145,12 +174,75 @@ with tempfile.TemporaryDirectory() as test:
         assert all(get_title(h) != "Visualizer" for h in owned(proc.pid))
         print("typing a remapped letter in Find only changes the search")
 
+        def dialog(title, previous=None):
+            hwnd = eventually(lambda: next((h for h in owned(proc.pid) if h != previous and get_title(h) == title), None))
+            assert get_class(hwnd) == "#32770" and u.GetWindow(hwnd, 4) == main  # GW_OWNER
+            assert u.IsWindowEnabled(main)
+            return hwnd
+
+        settings_button = next(h for h in controls if get_title(h) == "Settings...")
+        click(settings_button)
+        settings = dialog("Settings")
+        advanced = child(settings, "Show advanced settings")
+        tabs = child(settings, cls="SysTabControl32")
+        assert u.SendMessageW(tabs, 0x1304, 0, 0) == 4  # TCM_GETITEMCOUNT
+        click(advanced)
+        eventually(lambda: u.SendMessageW(tabs, 0x1304, 0, 0) == 5 and child(settings, "Advanced"))
+        press(tabs, 0x27)  # Right selects Sound
+        track = eventually(lambda: child(settings, cls="msctls_trackbar32") if child(settings, "Volume:") else None)
+        eventually(lambda: is_above(track, tabs))
+        assert u.SendMessageW(track, 0x401, 0, 0) == 0  # TBM_GETRANGEMIN
+        assert u.SendMessageW(track, 0x402, 0, 0) == 100  # TBM_GETRANGEMAX
+        press(track, 0x27)
+        eventually(lambda: child(settings, "81%"))
+        click(child(settings, "Apply"))
+        ini = fixture / "furamicom.ini"
+        eventually(lambda: "volume=81" in ini.read_text(encoding="utf-8"))
+        assert settings in owned(proc.pid)
+        click(advanced)
+        eventually(lambda: u.SendMessageW(tabs, 0x1304, 0, 0) == 4 and not child(settings, "Advanced"))
+        click(child(settings, "Cancel"))
+        eventually(lambda: settings not in owned(proc.pid) and u.IsWindowVisible(settings_button))
+        click(settings_button)
+        settings = dialog("Settings")
+        tabs = child(settings, cls="SysTabControl32")
+        assert u.SendMessageW(tabs, 0x1304, 0, 0) == 5  # Cancel kept the value last applied
+        press(tabs, 0x27)  # Sound to Controls
+        eventually(lambda: child(settings, "Default Keys"))
+        key = next(h for h in enumerate_windows(settings) if get_class(h) == "Button" and get_title(h) == "X")
+        click(key)
+        eventually(lambda: get_title(key) == "press a key...")
+        press(key, 0x90, extended=True)
+        eventually(lambda: get_title(key).lower() == "numlock")
+        press(tabs, 0x1B)
+        eventually(lambda: settings not in owned(proc.pid))
+        print("modeless Settings switches tabs, updates volume, applies changes and cancels unapplied edits")
+
+        tools_menu = u.GetSubMenu(menu, 3)
+        u.SendMessageW(main, 0x117, tools_menu, 3)
+        u.PostMessageW(main, 0x111, u.GetMenuItemID(tools_menu, 4), 0)
+        netplay = dialog("Netplay")
+        assert child(netplay, "Host (player 1)") and child(netplay, "Join (player 2)")
+        assert child(netplay, "Start the game first.")
+        for name in ("Host Game", "Join Game", "Disconnect"):
+            assert not u.IsWindowEnabled(child(netplay, name))
+        click(child(netplay, "Close"))
+        eventually(lambda: netplay not in owned(proc.pid))
+        print("modeless Netplay opens without a game, disables unavailable actions and closes")
+
         about_menu = u.GetSubMenu(menu, 4)
         u.PostMessageW(main, 0x111, u.GetMenuItemID(about_menu, 1), 0)
         about = eventually(lambda: next((h for h in owned(proc.pid) if get_title(h) == "About Super Furamicom"), None))
         assert get_class(about) == "#32770"
         u.PostMessageW(about, 0x10, 0, 0)
         eventually(lambda: about not in owned(proc.pid))
+        set_text(edit, "broken")
+        eventually(lambda: u.IsWindowEnabled(play))
+        press(edit, 0x0D)
+        error = dialog("Couldn't start the game")
+        click(child(error, "OK"))
+        eventually(lambda: error not in owned(proc.pid))
+        print("Enter in Find launches the selected search result")
         game.unlink()
         file_menu = u.GetSubMenu(menu, 0)
         u.PostMessageW(main, 0x111, u.GetMenuItemID(file_menu, 2), 0)
@@ -162,6 +254,69 @@ with tempfile.TemporaryDirectory() as test:
         assert exit_code == 0, hex(exit_code)
         saved = (fixture / "furamicom.ini").read_text(encoding="utf-8").splitlines()
         assert "window_w=1000" in saved and "window_h=640" in saved
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    # Use a generated program, not a retail ROM. A short trace per vblank makes
+    # frame progress observable without relying on screen capture or FPS text.
+    game = fixture / "Dialog Test.sfc"
+    trace = fixture / "frames.trace"
+    make_game(game)
+    ini.write_text("audio=0\nui_scale=100\nvsync=0\n", encoding="utf-8")
+    proc = subprocess.Popen([str(binary), "--trace", str(trace), str(game)],
+                            env={**os.environ, "PATH": str(app.parent) + os.pathsep + os.environ["PATH"]})
+    try:
+        main = eventually(lambda: next((h for h in owned(proc.pid) if get_title(h).startswith("Super Furamicom - ")), None))
+        menu = eventually(lambda: u.GetMenu(main))
+        tools_menu = u.GetSubMenu(menu, 3)
+        about_menu = u.GetSubMenu(menu, 4)
+        def assert_advancing():
+            # CPU tracing uses buffered writes. Measuring over two seconds
+            # absorbs a flush's worth of variation without masking the old stall.
+            before = trace.stat().st_size if trace.exists() else 0
+            time.sleep(2)
+            assert trace.exists()
+            progress = trace.stat().st_size - before
+            assert progress > 30000, f"emulation stalled with a dialog open: {progress} trace bytes in 2 seconds"
+
+        u.PostMessageW(main, 0x111, u.GetMenuItemID(tools_menu, 0), 0)
+        settings = dialog("Settings")
+        assert_advancing()
+        press(child(settings, cls="SysTabControl32"), 0x1B)
+        eventually(lambda: settings not in owned(proc.pid))
+        u.PostMessageW(main, 0x111, u.GetMenuItemID(about_menu, 1), 0)
+        about = dialog("About Super Furamicom")
+        assert_advancing()
+        press(child(about, "OK"), 0x0D)
+        eventually(lambda: about not in owned(proc.pid))
+        u.PostMessageW(main, 0x111, u.GetMenuItemID(tools_menu, 4), 0)
+        netplay = dialog("Netplay")
+        assert child(netplay, "Not connected.")
+        assert_advancing()
+        with socket.socket() as port:
+            port.bind(("127.0.0.1", 0))
+            address = "127.0.0.1:" + str(port.getsockname()[1])
+            edits = [h for h in enumerate_windows(netplay) if get_class(h) == "Edit"]
+            set_text(edits[1], address)
+            click(child(netplay, "Join Game"))
+            error = dialog("Netplay", previous=netplay)
+            assert child(error, "Couldn't connect to " + address + ".")
+            assert_advancing()
+            click(child(error, "OK"))
+            eventually(lambda: error not in owned(proc.pid))
+        press(main, 0x1B)
+        pause = dialog("Paused")
+        stopped = trace.stat().st_size
+        time.sleep(.4)
+        assert trace.stat().st_size == stopped, "Pause didn't pause emulation"
+        press(child(pause, "Resume"), 0x1B)
+        eventually(lambda: pause not in owned(proc.pid) and trace.stat().st_size > stopped)
+        u.PostMessageW(main, 0x10, 0, 0)
+        exit_code = proc.wait(timeout=5)
+        assert exit_code == 0, hex(exit_code)
+        print("game keeps advancing through Settings, About, Netplay and a connection error, and stops only in Pause")
     finally:
         if proc.poll() is None:
             proc.kill()

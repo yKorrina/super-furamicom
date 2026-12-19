@@ -192,6 +192,26 @@ static void cacheAndTiming() {
     CHECK(t.gsu.getCBR() == 0, "CBR after forced stop %04x", t.gsu.getCBR());
 }
 
+static void programBankWriteFlushesCache() {
+    for (uint8_t bank : {0, 1}) {
+        Rig t;
+        t.emit({0x02, 0xA1, 0x11, 0x00, 0x01}); // CACHE ; IBT R1,#$11 ; STOP
+        t.rom[0x8001] = 0xA1;
+        t.rom[0x8002] = 0x22;
+        t.rom[0x8003] = 0x00;
+        t.go();
+        CHECK(t.R(1) == 0x11 && t.gsu.stats().cache_misses == 1, "initial cache fill failed");
+
+        t.gsu.writeIO(0x3034, bank);
+        t.gsu.writeIO(0x301E, 0x01);
+        t.gsu.writeIO(0x301F, 0x80);
+        t.gsu.run(100000);
+        CHECK(t.R(1) == (bank ? 0x22 : 0x11), "PBR write %d: R1=%04x", bank, t.R(1));
+        CHECK(t.gsu.stats().cache_misses == 2 && t.gsu.getCBR() == 0x8000,
+              "PBR write %d did not refill the same cache window", bank);
+    }
+}
+
 static void longJump() {
     Rig t;
     t.emit({0xF1, 0x00, 0x00});           // IWT R1,#0 (bank)
@@ -230,6 +250,7 @@ int main() {
     moveForms();
     plotting();
     cacheAndTiming();
+    programBankWriteFlushesCache();
     longJump();
     std::printf("superfx_test: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;

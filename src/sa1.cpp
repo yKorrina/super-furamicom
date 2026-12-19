@@ -104,6 +104,7 @@ bool SA1::snesRead(uint32_t address, uint8_t& value) {
     const bool converting = (dcnt & 0xB0) == 0xA0 && !(cdma & 0x80);
 
     if (!(bank & 0x40)) {
+        if (a == 0x230E) return false;
         if (a >= 0x2200 && a < 0x2400) { value = readRegister(a, true); return true; }
         if (a >= 0x3000 && a < 0x3800) { value = iram[a & 0x7FF]; return true; }
         if (a >= 0x6000 && a < 0x8000) {

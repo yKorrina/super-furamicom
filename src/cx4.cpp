@@ -312,7 +312,7 @@ void Cx4::dma() {
 }
 
 uint8_t Cx4::read(uint16_t address) {
-    if (address < 0x6C00) return ram[address - 0x6000];
+    if (address < 0x7C00) return ramRead(address);
     if (address < 0x7F00) return 0;
     const uint8_t at = (uint8_t)address;
     if (at >= 0x80 && at < 0xB0) return (uint8_t)(r[(at - 0x80) / 3] >> (((at - 0x80) % 3) * 8));
@@ -321,8 +321,8 @@ uint8_t Cx4::read(uint16_t address) {
 }
 
 void Cx4::write(uint16_t address, uint8_t value) {
-    if (address < 0x6C00) {
-        ram[address - 0x6000] = value;
+    if (address < 0x7C00) {
+        ramWrite(address, value);
         return;
     }
     if (address < 0x7F00) return;

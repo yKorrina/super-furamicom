@@ -15,6 +15,12 @@ auto videoFields(const Settings& s) {
                     s.video_hue, s.video_comb, s.video_rgb_bw);
 }
 
+auto crtTuning(const crt::Params& p) {
+    return std::tie(p.mask, p.scanline_strength, p.mask_strength, p.bloom, p.curvature,
+                    p.vignette, p.convergence, p.gamma, p.brightness, p.contrast,
+                    p.saturation, p.noise);
+}
+
 int failures = 0;
 
 void expect(bool ok, const char* what) {
@@ -31,9 +37,12 @@ int main(int argc, char** argv) {
     const char* path = argv[1];
     const Settings defaults;
     expect(defaults.audio_ms == 20, "fresh settings start with a 20 ms audio buffer");
-    expect(videoFields(defaults) == std::make_tuple(0, false, 1, 2, 45, 25, 20, 12, 18, 0, 240,
-                                                  0, 100, 100, 0, 50, 0, true, false),
+    expect(videoFields(defaults) == std::make_tuple(0, false, 1, 2, 45, 30, 23, 22, 19, 16, 235,
+                                                  0, 100, 103, 2, 50, 0, true, false),
            "fresh settings use the documented video defaults");
+    const auto consumer = crt::presetParams(crt::Preset::ConsumerTV);
+    expect(crtTuning(defaults.crtParams()) == crtTuning(consumer),
+           "default tuning exactly matches Consumer TV without enabling CRT");
     {
         std::ofstream out(path);
         out << "# Existing INI without CRT settings\nvideo_out=0\n";
@@ -55,6 +64,17 @@ int main(int argc, char** argv) {
     original.applyCrtPreset(0);
     original.applyCrtPreset(9);
     expect(videoFields(original) == videoFields(before), "custom and invalid presets leave tuning unchanged");
+
+    Settings customized;
+    customized.refreshCrtPreset();
+    expect(customized.crt_preset == 1, "matching tuning keeps the named preset");
+    customized.crt_mask_strength = 25;
+    customized.refreshCrtPreset();
+    expect(customized.crt_preset == 0 && customized.crt_mask_strength == 25,
+           "mismatched stored tuning is labeled Custom without changing it");
+    customized.applyCrtPreset(1);
+    expect(customized.crt_preset == 1 && crtTuning(customized.crtParams()) == crtTuning(consumer),
+           "Consumer TV can be reselected to restore all tuning");
 
     original.video_out = 3;
     original.crt = true;

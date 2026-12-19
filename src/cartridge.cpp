@@ -520,6 +520,7 @@ void Cartridge::parseHeader() {
         meta.mapper = Mapper::HiROM;
         if (meta.ram_size < 8 * 1024) meta.ram_size = 8 * 1024;
     }
+    if (rom.size() == 0x40000 && isSufamiBios(rom)) meta.mapper = Mapper::SufamiTurbo;
 }
 
 void Cartridge::setUpBoard() {
@@ -726,7 +727,10 @@ bool Cartridge::read(uint32_t address, uint8_t& value) {
     if (rtc && !(bank & 0x40) && a == 0x2800) { value = (uint8_t)((value & 0xF0) | rtc->read()); return true; }
     if (sdd1) {
         if (!(bank & 0x40) && sdd1->readIO(a, value)) return true;
-        if (bank >= 0xC0) { value = sdd1->romRead(address); return true; }
+        if (bank >= 0xC0 || (!(bank & 0x40) && a >= 0x8000)) {
+            value = sdd1->romRead(address);
+            return true;
+        }
     }
     if (meta.chip == Chip::OBC1 && b < 0x40 && a >= 0x6000 && a < 0x8000) return obc1Access(a, false, value);
     if (cx4 && b < 0x40 && a >= 0x6000 && a < 0x8000) { value = cx4->read(a); return true; }
