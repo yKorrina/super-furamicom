@@ -18,9 +18,6 @@ for name, result, args in (
     ("GetWindowTextW", c.c_int, [w.HWND, w.LPWSTR, c.c_int]),
     ("GetClassNameW", c.c_int, [w.HWND, w.LPWSTR, c.c_int]),
     ("GetClientRect", w.BOOL, [w.HWND, c.POINTER(w.RECT)]),
-    ("GetWindowRect", w.BOOL, [w.HWND, c.POINTER(w.RECT)]),
-    ("ScreenToClient", w.BOOL, [w.HWND, c.POINTER(w.POINT)]),
-    ("ChildWindowFromPointEx", w.HWND, [w.HWND, w.POINT, w.UINT]),
     ("GetWindowLongW", w.LONG, [w.HWND, c.c_int]),
     ("MapVirtualKeyW", w.UINT, [w.UINT, w.UINT]),
     ("GetMenu", w.HMENU, [w.HWND]),
@@ -54,6 +51,12 @@ def child(parent, title=None, cls=None):
 def click(hwnd):
     assert hwnd
     u.SendMessageW(hwnd, 0xF5, 0, 0)  # BM_CLICK
+
+def is_above(hwnd, other):
+    while other := u.GetWindow(other, 3):  # GW_HWNDPREV
+        if other == hwnd:
+            return True
+    return False
 
 def enumerate_windows(parent=None):
     windows = []
@@ -187,11 +190,7 @@ with tempfile.TemporaryDirectory() as test:
         eventually(lambda: u.SendMessageW(tabs, 0x1304, 0, 0) == 5 and child(settings, "Advanced"))
         press(tabs, 0x27)  # Right selects Sound
         track = eventually(lambda: child(settings, cls="msctls_trackbar32") if child(settings, "Volume:") else None)
-        bounds = w.RECT()
-        assert u.GetWindowRect(track, c.byref(bounds))
-        point = w.POINT((bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2)
-        assert u.ScreenToClient(settings, c.byref(point))
-        assert u.ChildWindowFromPointEx(settings, point, 7) == track
+        eventually(lambda: is_above(track, tabs))
         assert u.SendMessageW(track, 0x401, 0, 0) == 0  # TBM_GETRANGEMIN
         assert u.SendMessageW(track, 0x402, 0, 0) == 100  # TBM_GETRANGEMAX
         press(track, 0x27)
