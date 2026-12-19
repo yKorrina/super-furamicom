@@ -44,6 +44,43 @@ static int testHiddenSpriteTiles() {
     return failures;
 }
 
+static int testNMIEdges() {
+    int failures = 0;
+    for (bool enabled : {false, true}) {
+        PPU ppu;
+        APU apu;
+        Bus bus(ppu, apu);
+        const auto expect = [&](bool ok, const char* what) {
+            if (!ok) {
+                std::printf("FAIL: %s (NMI %s)\n", what, enabled ? "enabled" : "disabled");
+                ++failures;
+            }
+        };
+        bus.write(0x4200, enabled ? 0x80 : 0);
+        while (!bus.frameDone()) bus.advance(1);
+        expect((bus.read(0x4212) & 0x80) != 0, "HVBJOY reports VBlank at line start");
+        expect((bus.read(0x4210) & 0x80) == 0, "RDNMI is clear at line start");
+        expect(!bus.takeNMI(), "no NMI edge at line start");
+        bus.advance(2);
+        expect((bus.read(0x4210) & 0x80) != 0, "RDNMI sets two clocks into VBlank");
+        expect(!bus.takeNMI(), "no NMI edge on the first RDNMI poll");
+        bus.advance(2);
+        expect((bus.read(0x4210) & 0x80) != 0, "early read cannot clear RDNMI");
+        bus.advance(2);
+        expect(bus.takeNMI() == enabled, "NMI edge at clock six if enabled");
+        if (!enabled) {
+            bus.write(0x4200, 0x80);
+            expect(bus.takeNMI(), "enabling NMI with RDNMI set raises an edge");
+        }
+        expect((bus.read(0x4210) & 0x80) != 0, "RDNMI remains set until acknowledged");
+        expect((bus.read(0x4210) & 0x80) == 0, "read after the hold clears RDNMI");
+        bus.write(0x4200, 0);
+        bus.write(0x4200, 0x80);
+        expect(!bus.takeNMI(), "enabling NMI after acknowledgement does not raise an edge");
+    }
+    return failures;
+}
+
 static int testWRAMPortDMA() {
     int failures = 0;
     for (bool hdma : {false, true}) {
@@ -112,6 +149,7 @@ int main() {
 
     int failures = testWRAMPortDMA();
     failures += testHiddenSpriteTiles();
+    failures += testNMIEdges();
     for (int row = 20; row < 200; row += 30) {
         const uint32_t* line = sys.ppu.frame() + row * PPU::kWidth;
         int red = 0, blue = 0;

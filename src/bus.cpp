@@ -15,6 +15,8 @@ constexpr int kRefreshPoint = 538;     // DRAM refresh steals 40 clocks here
 constexpr int kRenderPoint = 1100;
 constexpr int kHDMAPoint = 1104;
 constexpr int kVIRQPoint = 10;
+constexpr int kNMIFlagPoint = 2;
+constexpr int kNMIEdgePoint = kNMIFlagPoint + 4;
 
 // B-bus register offsets touched by each DMA transfer mode
 constexpr uint8_t kPattern[8][4] = {
@@ -261,7 +263,7 @@ uint8_t Bus::readIO(uint16_t a) {
     switch (a) {
     case 0x4210: {
         const uint8_t value = (uint8_t)((nmi_flag ? 0x80 : 0) | (mdr & 0x70) | 0x02);
-        nmi_flag = false;
+        if (v != visible_lines + 1 || h >= kNMIEdgePoint) nmi_flag = false;
         return value;
     }
     case 0x4211: {
@@ -461,8 +463,6 @@ bool Bus::irqLine() const {
 
 void Bus::startVBlank() {
     in_vblank = true;
-    nmi_flag = true;
-    if (irq_control & 0x80) nmi_edge = true;
     ppu.vblankStart();
     frame_ready = true;
     ++frames;
@@ -487,6 +487,12 @@ void Bus::handleEvent(int point) {
         if (mode == 1 || v == vtime) irq_flag = true;
     }
     switch (point) {
+    case kNMIFlagPoint:
+        nmi_flag = true;
+        break;
+    case kNMIEdgePoint:
+        if (irq_control & 0x80) nmi_edge = true;
+        break;
     case kRefreshPoint:
         stall += 40;
         break;
@@ -518,6 +524,10 @@ void Bus::handleEvent(int point) {
 int Bus::nextEvent() const {
     int next = kLineClocks;
     const auto consider = [&](int p) { if (p > h && p < next) next = p; };
+    if (v == visible_lines + 1) {
+        consider(kNMIFlagPoint);
+        consider(kNMIEdgePoint);
+    }
     consider(kRefreshPoint);
     consider(kRenderPoint);
     consider(kHDMAPoint);
