@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 class State;
@@ -32,6 +33,26 @@ public:
         bool do_transfer = false;
         bool finished = true;
     };
+
+    struct Trace {
+        struct Port {
+            uint8_t addr = 0, data = 0;
+            bool write = false, seen = false;
+        };
+        uint32_t last_addr = 0;
+        uint8_t last_data = 0, last_b_addr = 0, last_b_data = 0, dma_mask_frame = 0;
+        bool last_write = false, last_b_write = false, nmi_seen = false, irq_seen = false;
+        bool has_access = false, has_b_access = false, reset_seen = false;
+        Port ppu, apu;
+        std::array<uint8_t, 4096> wram_r{}, wram_w{};
+        std::array<uint8_t, 65536> bus_r{}, bus_w{};
+        std::array<uint8_t, 256> bbus_r{}, bbus_w{};
+    };
+
+    void setTraceEnabled(bool on);
+    bool traceEnabled() const { return trace_enabled; }
+    const Trace& trace() const;
+    void decayTrace();
 
     Bus(PPU& ppu, APU& apu);
 
@@ -80,6 +101,8 @@ public:
     uint8_t nmitimen() const { return irq_control; }
     uint8_t openBus() const { return mdr; }
     bool fastROM() const { return fast_rom; }
+    bool hBlank() const { return h < 4 || h >= 1096; }
+    bool vBlank() const { return in_vblank; }
     // peek without side effects (for the debugger views)
     uint8_t peek(uint32_t address);
 
@@ -122,6 +145,11 @@ private:
     // I/O
     uint8_t wrio = 0xFF;
     bool fast_rom = false;
+    bool trace_enabled = false;
+    std::unique_ptr<Trace> trace_data;
+    void traceAccess(uint32_t address, uint8_t value, bool write);
+    void traceBAccess(uint8_t reg, uint8_t value, bool write);
+    void raiseNMI();
     uint8_t hdma_enable = 0;
     std::array<DMAChannel, 8> channels{};
     uint8_t dma_pending = 0;

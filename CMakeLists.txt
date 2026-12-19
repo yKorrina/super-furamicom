@@ -53,7 +53,7 @@ endif()
 
 if(FURAMICOM_TESTS)
   enable_testing()
-  foreach(t superfx_test apu_test sa1_test dsp1_test ppu_test necdsp_test pacer_test perf_test runahead_test spc7110_test cx4_test bsx_test controller_test cart_test cpu_test crt_test analog_test)
+  foreach(t superfx_test apu_test sa1_test dsp1_test ppu_test necdsp_test pacer_test perf_test telemetry_test runahead_test spc7110_test cx4_test bsx_test controller_test cart_test cpu_test crt_test analog_test)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE furamicom_core)
     add_test(NAME ${t} COMMAND ${t})
