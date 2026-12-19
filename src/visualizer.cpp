@@ -278,7 +278,7 @@ void Visualizer::drawAudio(System& sys, Rect a) {
         for (int b = 0; b < spec_bins; ++b) {
             // log frequency axis from ~30 Hz to 16 kHz
             const float f = 30.0f * std::pow(16000.0f / 30.0f, (float)b / (float)std::max(1, spec_bins - 1));
-            const int k = std::clamp((int)(f * 512 / 32000), 1, 255);
+            const int k = std::clamp((int)(f * 512 / APU::kSampleRate), 1, 255);
             const float mag = std::abs(buf[k]);
             const int level = (int)std::clamp(40.0f * std::log10(1.0f + mag * 40.0f), 0.0f, 255.0f);
             spectrogram[(std::size_t)(spec_bins - 1 - b) * spec_cols + spec_head] = heatColor(level * 2);
