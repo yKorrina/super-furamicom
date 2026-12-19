@@ -188,6 +188,15 @@ int main() {
         const uint8_t r_hi = rd(chip, 0x004841);
         chip.write(0x004840, 0x00);
         expect(r_lo == 5 && r_hi == 4, "RTC4513 save state restores emulated time");
+
+        State bad;
+        bad.tag("RCLK");
+        int64_t time = 0, clocks = 21477272;
+        bad.all(time, clocks);
+        const auto bytes = bad.data();
+        State input(bytes);
+        clock->serializeClock(input);
+        expect(!input.finished(), "RTC4513 rejects a clock remainder of one second");
     }
 
     // the whole machine: a HiROM program that DMAs the mode 2 stream from

@@ -3,6 +3,7 @@
 // deterministic emulated-time ticking.
 
 #include "../src/bsx.hpp"
+#include "../src/state.hpp"
 #include "../src/system.hpp"
 
 #include <cstdio>
@@ -113,6 +114,16 @@ int main() {
         bsx.write(0xC00010, 0xFF);
         bsx.read(0xC00010, v);
         expect(v == 0xFF, "Flash 0x20/0xD0 sector erase");
+
+        State saved;
+        bsx.serialize(saved);
+        auto bad = saved.data();
+        const int64_t clocks = 21477272;
+        std::memcpy(bad.data() + bad.size() - 2 * sizeof(clocks), &clocks, sizeof(clocks));
+        const auto bytes = std::move(bad);
+        State input(bytes);
+        bsx.serialize(input);
+        expect(!input.finished(), "BS-X rejects a clock remainder of one second");
     }
 
     // 2. Full system run: BIOS + Flash load, SRAM/PSRAM, $2188-$219F time channel & emulated time
@@ -153,6 +164,7 @@ int main() {
         for (int i = 0; i < 18; ++i) sys->cart->readB(0x92, pkt[i]);
         expect(pkt[10] == sec0, "BS-X save state restores emulated clock");
         (void)b;
+
     }
 
     if (failures) return 1;

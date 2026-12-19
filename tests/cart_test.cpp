@@ -123,6 +123,15 @@ int main() {
         const uint8_t s_lo = rtc.read();
         const uint8_t s_hi = rtc.read();
         expect(s_lo == 6 && s_hi == 5, "S-RTC save state restores emulated time");
+
+        State bad;
+        bad.tag("SCLK");
+        int64_t time = 0, clocks = -1;
+        bad.all(time, clocks);
+        const auto bytes = bad.data();
+        State input(bytes);
+        rtc.serializeClock(input);
+        expect(!input.finished(), "S-RTC rejects a negative clock remainder");
     }
 
     if (failures) return 1;

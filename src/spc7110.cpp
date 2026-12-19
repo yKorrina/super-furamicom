@@ -62,8 +62,8 @@ void RTC4513::setOffset(int64_t seconds) {
 
 void RTC4513::run(int64_t master_clocks) {
     sim_clocks += master_clocks;
-    while (sim_clocks >= 21477272) {
-        sim_clocks -= 21477272;
+    while (sim_clocks >= clock_util::kMasterClockHz) {
+        sim_clocks -= clock_util::kMasterClockHz;
         ++sim_seconds;
     }
 }
@@ -209,6 +209,7 @@ void RTC4513::serialize(State& s) {
 void RTC4513::serializeClock(State& s) {
     s.tag("RCLK");
     s.all(sim_seconds, sim_clocks);
+    if (!s.saving && (sim_clocks < 0 || sim_clocks >= clock_util::kMasterClockHz)) s.ok = false;
 }
 
 // ---------------------------------------------------------------- SPC7110
