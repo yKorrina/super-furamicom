@@ -352,6 +352,38 @@ static int testHDMAChannelOrder() {
     return failures;
 }
 
+static int testHDMARequestDuringDMA() {
+    int failures = 0;
+    for (uint16_t count : {1, 7}) {
+        PPU ppu;
+        APU apu;
+        Bus bus(ppu, apu);
+        bus.write(0x1000, 2);
+        bus.write(0x1001, 0x0F);
+        bus.write(0x4300, 0);
+        bus.write(0x4301, 0);
+        bus.write(0x4302, 0);
+        bus.write(0x4303, 0x10);
+        bus.write(0x4304, 0);
+        bus.write(0x420C, 1);
+        while (bus.hClock() < 1080) bus.advance(1);
+        bus.write(0x4302, 0);
+        bus.write(0x4303, 0x11);
+        bus.write(0x4305, (uint8_t)count);
+        bus.write(0x4306, 0);
+        bus.write(0x420B, 1);
+        const auto& ch = bus.dma(0);
+        const uint16_t address = count == 1 ? 0x1101 : 0x1103;
+        const uint16_t remaining = count == 1 ? 0 : 5;
+        if (ch.a_addr != address || ch.count != remaining || ch.table != 0x1002 || ppu.inidisp() != 0x0F) {
+            std::printf("FAIL: HDMA during %u-byte DMA: A1T=%04X DAS=%04X A2A=%04X INIDISP=%02X\n",
+                        count, ch.a_addr, ch.count, ch.table, ppu.inidisp());
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 static int testMemorySpeedAndRefresh() {
     PPU ppu;
     APU apu;
@@ -454,6 +486,7 @@ int main() {
     int failures = testWRAMPortDMA();
     failures += testIndirectHDMATerminator();
     failures += testHDMAChannelOrder();
+    failures += testHDMARequestDuringDMA();
     failures += testHDMASetupPosition();
     failures += testHiddenSpriteTiles();
     failures += testNMIEdges();
