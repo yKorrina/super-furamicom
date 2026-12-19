@@ -520,6 +520,7 @@ void Cartridge::parseHeader() {
         meta.mapper = Mapper::HiROM;
         if (meta.ram_size < 8 * 1024) meta.ram_size = 8 * 1024;
     }
+    if (rom.size() == 0x40000 && isSufamiBios(rom)) meta.mapper = Mapper::SufamiTurbo;
 }
 
 void Cartridge::setUpBoard() {
