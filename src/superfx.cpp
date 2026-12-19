@@ -177,8 +177,10 @@ void SuperFX::start() {
 
 void SuperFX::stop() {
     sfr &= (uint16_t)~GO;
-    sfr |= IRQ;
-    if (!(cfgr & 0x80)) irq_line = true;
+    if (!(cfgr & 0x80)) {
+        sfr |= IRQ;
+        irq_line = true;
+    }
     pipe = 0x01;
     pixel_row = 0xFFFFFFFF;
     ++counters.stops;
