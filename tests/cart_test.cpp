@@ -107,6 +107,38 @@ int main() {
                    cart.info().title == "TEST GAME",
                "combined image with patched BIOS header");
     }
+    {
+        std::vector<uint8_t> image(0x400000, 0);
+        std::memcpy(&image[0x7FC0], "SDD1 TEST            ", 21);
+        image[0x7FD5] = 0x32;
+        image[0x7FD6] = 0x43;
+        image[0x7FD7] = 0x0C;
+        image[0x7FFC] = 0x00;
+        image[0x7FFD] = 0x80;
+        image[0x000000] = 0x78;
+        image[0x100000] = 0x11;
+        image[0x200000] = 0x22;
+        image[0x300000] = 0x33;
+
+        System sys;
+        sys.cart = std::make_unique<Cartridge>();
+        std::string error;
+        expect(sys.cart->loadFromMemory(image, error) && sys.cart->info().chip == Cartridge::Chip::SDD1,
+               "S-DD1 cartridge loads");
+        sys.bus.attach(sys.cart.get());
+        sys.powerCycle();
+        expect(sys.bus.read(0x208000) == 0x11 && sys.bus.read(0xA08000) == 0x11, "S-DD1 LoROM banks at reset");
+        sys.bus.write(0x004805, 0xF2);
+        expect(sys.bus.read(0x804805) == 0x82, "S-DD1 $4805 preserves bit 7 and the bank number");
+        expect(sys.bus.read(0x208000) == 0x78 && sys.bus.read(0xA08000) == 0x11, "S-DD1 $4805 mirrors only $20-$3F");
+        expect(sys.bus.read(0xD00000) == 0x22, "S-DD1 $4805 bit 7 does not affect $D0 bank selection");
+
+        sys.bus.write(0x804807, 0x83);
+        sys.bus.write(0x004805, 0x02);
+        expect(sys.bus.read(0x208000) == 0x11 && sys.bus.read(0xA08000) == 0x78, "S-DD1 $4807 mirrors only $A0-$BF");
+        expect(sys.bus.read(0xF00000) == 0x33, "S-DD1 $4807 bit 7 does not affect $F0 bank selection");
+    }
+
     // S-RTC deterministic emulated time and state restore
     {
         SRTC rtc;
