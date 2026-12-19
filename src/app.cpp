@@ -283,7 +283,7 @@ int App::run(const Options& options) {
         }
         if (in_game && now - last_save_check >= (uint32_t)settings.save_interval * 1000u) {
             last_save_check = now;
-            if (sys.flushSave()) notify("Game saved to " + fs::path(sys.savePath()).filename().string());
+            if (ahead.flushSave(sys)) notify("Game saved to " + fs::path(sys.savePath()).filename().string());
         }
     }
     shutdown();
@@ -331,14 +331,16 @@ void App::shortenSwapQueue() {
 }
 
 void App::watchSpeed() {
-    // run-ahead doubles the work per frame; drop it if this PC can't keep up
+    // input changes make run-ahead redo frames; drop it if this PC can't keep up
     if (run_ahead_now == 0) return;
     const double budget = 1.0 / sys.frameRate();
     if (pacer.workPeak() > budget * 0.8) {
         if (++slow_frames > 180) {
             --run_ahead_now;
             slow_frames = 0;
-            notify(run_ahead_now ? "Run-ahead lowered to 1 frame to keep full speed" : "Run-ahead turned off to keep full speed");
+            notify(run_ahead_now ? "Run-ahead lowered to " + std::to_string(run_ahead_now) +
+                                   (run_ahead_now == 1 ? " frame" : " frames") + " to keep full speed"
+                                 : "Run-ahead turned off to keep full speed");
         }
     } else {
         slow_frames = 0;
@@ -646,6 +648,7 @@ void App::stopGame() {
     if (!in_game) return;
     captureMouse(false);
     net.stop();
+    ahead.settle(sys);
     sys.flushSave();
     in_game = false;
     sys.apu.clearAudio();
@@ -1399,7 +1402,7 @@ void App::onMenu(int id) {
         break;
     case MPause: user_paused = !user_paused; break;
     case MReset: ahead.settle(sys); sys.softReset(); break;
-    case MPower: ahead.forget(); sys.powerCycle(); rewind.clear(); break;
+    case MPower: ahead.settle(sys); sys.powerCycle(); rewind.clear(); break;
     case MSaveState: saveSlot(); break;
     case MLoadState: if (!net.active()) loadSlot(); break;
     case MNextSlot: settings.state_slot = settings.state_slot % 9 + 1; break;
@@ -1690,7 +1693,7 @@ void App::pauseDialog() {
     if (btn("p.save", "Save State")) { saveSlot(); dialog = Dialog::None; }
     if (btn("p.load", "Load State", false, solo)) { loadSlot(); dialog = Dialog::None; }
     if (btn("p.reset", "Reset", false, solo)) { ahead.settle(sys); sys.softReset(); dialog = Dialog::None; }
-    if (btn("p.power", "Power Cycle", false, solo)) { ahead.forget(); sys.powerCycle(); rewind.clear(); dialog = Dialog::None; }
+    if (btn("p.power", "Power Cycle", false, solo)) { ahead.settle(sys); sys.powerCycle(); rewind.clear(); dialog = Dialog::None; }
     if (btn("p.shot", "Save Screenshot")) { takeScreenshot(); dialog = Dialog::None; }
     if (btn("p.settings", "Settings...")) { edit = settings; dialog = Dialog::Settings; }
     if (btn("p.library", "Back to Game List")) { stopGame(); dialog = Dialog::None; }
@@ -1832,7 +1835,7 @@ void App::optionsPage(int page, const Rect& p) {
         if (adv) {
             beginAdvanced();
             combo("set.signal", "Video signal:", edit.video_out, {"RGB", "Component", "S-Video", "Composite"});
-            combo("set.ahead", "Run-ahead:", edit.run_ahead, {"Off", "1 frame", "2 frames"});
+            combo("set.ahead", "Run-ahead:", edit.run_ahead, {"Off", "1 frame", "2 frames", "3 frames", "4 frames"});
             check("set.delay", "Frame delay", edit.frame_delay);
             check("set.vsync", "Vertical sync", edit.vsync);
             check("set.int", "Integer scaling", edit.integer_scale);
