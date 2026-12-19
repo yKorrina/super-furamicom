@@ -94,14 +94,12 @@ void Filter::prepareGeometry(int w, int h, float curvature, float vignette) {
     height_ = h;
     curvature_ = curvature;
     vignette_ = vignette;
-    const float bend = 0.24f * curvature;
     for (int y = 0; y < h; ++y) {
         const float ny = (y + 0.5f) * (2.0f / h) - 1.0f;
         auto* row = geometry_.data() + std::size_t(y) * w;
         for (int x = 0; x < w; ++x) {
             const float nx = (x + 0.5f) * (2.0f / w) - 1.0f;
-            const float u = nx * (1.0f + bend * ny * ny);
-            const float v = ny * (1.0f + bend * nx * nx);
+            const auto [u, v] = warp(nx, ny, curvature);
             const float edge = std::min((1.0f - std::abs(u)) * w, (1.0f - std::abs(v)) * h);
             const float falloff = 1.0f - vignette * (nx * nx + ny * ny) * 0.45f;
             row[x] = {(u + 1.0f) * 0.5f, (v + 1.0f) * 0.5f,
@@ -213,7 +211,7 @@ void Filter::apply(const uint32_t* src, int sw, int sh, int sp,
         auto* out = dst + std::size_t(y) * dp;
         const auto* mask = tile.data() + (y % 4) * 6;
         for (int x = 0; x < dw; ++x) {
-            const Point p = map[x];
+            const Sample p = map[x];
             if (p.light == 0.0f) {
                 out[x] = 0xFF000000u;
                 continue;

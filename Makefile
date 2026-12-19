@@ -5,7 +5,7 @@ CXXFLAGS ?= -O2
 CXXFLAGS += -std=c++17 -Wall -Wextra -Isrc $(shell sdl2-config --cflags)
 LDLIBS   += $(shell sdl2-config --libs)
 
-CORE = controller cpu spc700 dsp apu ppu bus cartridge superfx sa1 dsp1 necdsp sdd1 srtc spc7110 cx4 bsx msu1 system rewind analog audioout pacer runahead
+CORE = controller cpu spc700 dsp apu ppu bus cartridge superfx sa1 dsp1 necdsp sdd1 srtc spc7110 cx4 bsx msu1 system rewind analog crt audioout pacer runahead
 FRONT = main app ui font settings library toolwindow visualizer manipulator netplay
 TESTS = superfx_test apu_test sa1_test dsp1_test ppu_test necdsp_test pacer_test runahead_test spc7110_test cx4_test bsx_test controller_test cart_test cpu_test
 
