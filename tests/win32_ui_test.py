@@ -260,6 +260,12 @@ with tempfile.TemporaryDirectory() as test:
         folder_fields = [h for h in enumerate_windows(wizard) if get_class(h) == "Edit"]
         set_text(folder_fields[0], "")
         eventually(lambda: not u.IsWindowEnabled(finish))
+        u.SendMessageW(wizard, 0x28, folder_fields[1], 1)  # WM_NEXTDLGCTL
+        eventually(lambda: u.IsWindowEnabled(finish))
+        assert u.SendMessageW(child(wizard, "Make a new folder"), 0xF0, 0, 0) == 1
+        u.SendMessageW(wizard, 0x28, folder_fields[0], 1)
+        eventually(lambda: not u.IsWindowEnabled(finish))
+        assert u.SendMessageW(child(wizard, "Use a folder I already have"), 0xF0, 0, 0) == 1
         set_text(folder_fields[0], str(fixture / "missing"))
         eventually(lambda: child(wizard, "Folder not found."))
         click(finish)
