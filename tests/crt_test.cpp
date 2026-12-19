@@ -81,6 +81,11 @@ void scanlines() {
     const auto odd = draw(filter, {gray}, 1, 1, 1, 9, p, true, 1);
     expect(red(even.front()) < red(odd.front()) && red(even.back()) > red(odd.back()),
            "opposite interlaced fields shift the beam in opposite directions");
+    const auto first_field = draw(filter, {black, white, black}, 1, 3, 1, 48, p, true, 0);
+    crt::Filter other_field;
+    const auto second_field = draw(other_field, {black, white, black}, 1, 3, 1, 48, p, true, 1);
+    expect(std::equal(first_field.begin() + 12, first_field.begin() + 36, second_field.begin() + 4),
+           "consecutive field traces are spaced by half an input line");
     expect(draw(filter, {gray}, 1, 1, 1, 9, p, false, 1) == dim,
            "progressive scanlines do not alternate field phase");
 
@@ -92,6 +97,12 @@ void scanlines() {
     const auto edge = draw(filter, {black, white, black}, 3, 1, 3, 9, p);
     expect(red(edge[12]) > 0 && red(edge[13]) > red(edge[12]) && edge[12] == edge[14],
            "the horizontal spot spreads light symmetrically");
+    p.scanline_strength = 0.0f;
+    const auto sharp = draw(filter, {black, white, black}, 3, 1, 3, 9, p);
+    p.scanline_strength = 0.01f;
+    const auto faint = draw(filter, {black, white, black}, 3, 1, 3, 9, p);
+    expect(sharp[12] == black && red(faint[12]) > 0 && red(faint[12]) < red(edge[12]) / 4 &&
+           faint[12] == faint[14], "the first scanline step adds only a small horizontal spot with bloom off");
 }
 
 void masks() {
@@ -247,6 +258,24 @@ void phosphors() {
     expect(draw(filter, {black}, 1, 1, 1, 2, p, false, 2)[0] == black, "size changes clear persistence");
 }
 
+void fullFrameNoise() {
+    constexpr int w = 1024, h = 259;
+    crt::Filter filter;
+    auto p = flat();
+    p.noise = 1.0f;
+    const auto out = draw(filter, {gray}, 1, 1, w, h, p);
+    uint32_t state = 0x9e3779b9u;
+    const float base = std::pow(128.0f / 255.0f, p.gamma);
+    bool exact = true;
+    for (const uint32_t pixel : out) {
+        state = 1664525u * state + 1013904223u;
+        const float gun = base + 0.025f * (float(state >> 24) / 127.5f - 1.0f);
+        const auto expected = srgb(std::round(gun * 4095) / 4095);
+        exact &= std::abs(red(pixel) - expected) <= 1;
+    }
+    expect(exact && out.front() != out[1], "full-frame noise reproduces one seeded sequence across row bands");
+}
+
 void benchmark() {
     crt::Filter filter;
     std::vector<uint32_t> src(512 * 224);
@@ -273,6 +302,7 @@ int main() {
     tuning();
     cachedSampling();
     phosphors();
+    fullFrameNoise();
     benchmark();
     if (failures == 0) std::puts("CRT tests passed");
     return failures != 0;

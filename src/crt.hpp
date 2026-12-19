@@ -68,6 +68,7 @@ private:
     bool beam_ = false;
     uint32_t last_frame_ = 0;
     std::array<std::vector<Sample>, 3> geometry_;
+    std::array<std::array<uint32_t, 2>, 3> noise_offsets_{};
     std::array<float, 256> input_{};
     std::array<uint8_t, 4096> output_{};
     static constexpr int phases = 3, levels = 64;
