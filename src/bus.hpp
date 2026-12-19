@@ -151,7 +151,7 @@ private:
     bool transferDMA(uint32_t address, uint8_t reg, bool to_a, uint8_t dma_mask = 0);
     uint8_t readCart(uint32_t address);
 
-    int runDMA(uint8_t mask);
+    int runDMA(uint8_t mask, int alignment = 0);
     int serviceDMAHDMA();
     void hdmaInit();
     void hdmaLine();

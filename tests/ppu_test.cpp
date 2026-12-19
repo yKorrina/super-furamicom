@@ -494,6 +494,54 @@ static int testHDMAChannelOrder() {
     return failures;
 }
 
+static int testHDMADuringDMAAlignment() {
+    int failures = 0;
+    for (bool overlap : {false, true}) {
+        PPU ppu;
+        APU apu;
+        Bus bus(ppu, apu);
+        bus.write(0x2121, 0);
+        bus.write(0x2122, 0x34);
+        bus.write(0x2122, 0x12);
+        bus.write(0x2121, 0);
+        bus.write(0x1000, 0x82);
+        bus.write(0x1002, 0xEE);
+        bus.write(0x7E2010, 0xEE);
+        bus.write(0x4300, 0x80);
+        bus.write(0x4301, 0x3B);
+        bus.write(0x4302, 0x00);
+        bus.write(0x4303, 0x10);
+        bus.write(0x4304, 0x7E);
+        bus.write(0x420C, 1);
+        while (bus.vLine() == 0 || bus.hClock() < 1096) bus.advance(1);
+        bus.write(0x4302, 0x10);
+        bus.write(0x4303, 0x20);
+        bus.write(0x4305, 1);
+        bus.write(0x4306, 0);
+        bus.write(0x4310, 0x80);
+        bus.write(0x4311, 0x37);
+        bus.write(0x4312, 0x11);
+        bus.write(0x4313, 0x20);
+        bus.write(0x4314, 0x7E);
+        bus.write(0x4315, 1);
+        bus.write(0x4316, 0);
+        if (!overlap) bus.write(0x420C, 0);
+        bus.cpuWrite(0x420B, 3);
+        bus.cycle(6);
+        bus.cycle(8);
+        const uint8_t hdma = bus.peek(0x1002), dma = bus.peek(0x7E2010);
+        const uint8_t low = bus.read(0x213C);
+        const int latched = low | ((bus.read(0x213C) & 1) << 8);
+        if (hdma != (overlap ? 0x12 : 0xEE) || (dma == 0xEE) != overlap ||
+            bus.dma(0).count != overlap || bus.dma(1).count != 0 || latched != (overlap ? 292 : 286)) {
+            std::printf("FAIL: HDMA during DMA alignment (overlap=%d): HDMA=%02X DMA=%02X DAS0=%04X DAS1=%04X H=%d\n",
+                        overlap, hdma, dma, bus.dma(0).count, bus.dma(1).count, latched);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 static int testHDMARequestDuringDMA() {
     int failures = 0;
     for (uint16_t count : {1, 7}) {
@@ -631,6 +679,7 @@ int main() {
     failures += testDMASourceReadAcrossHDMA();
     failures += testIndirectHDMATerminator();
     failures += testHDMAChannelOrder();
+    failures += testHDMADuringDMAAlignment();
     failures += testHDMARequestDuringDMA();
     failures += testHDMASetupPosition();
     failures += testHiddenSpriteTiles();

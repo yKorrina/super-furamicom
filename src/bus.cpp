@@ -178,8 +178,7 @@ void Bus::cycle(int clocks) {
         cpu_dma_request = 0;
         const auto line = (frames - in_vblank) * lines_per_frame + v;
         const int alignment = 8 - ((line * kLineClocks + h) & 7);
-        int dma_clocks = advance(alignment);
-        dma_clocks += runDMA(request);
+        const int dma_clocks = runDMA(request, alignment);
         // The first resumed CPU cycle starts on the next edge, even at an exact multiple.
         advance(clocks - dma_clocks % clocks);
     } else if (cpu_dma_request) {
@@ -420,10 +419,18 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
     }
 }
 
-int Bus::runDMA(uint8_t mask) {
+int Bus::runDMA(uint8_t mask, int alignment) {
     if (!mask) return 0;
     dma_pending = mask;
-    int dma_clocks = advance(8);
+    dma_transferring = alignment != 0;
+    int dma_clocks = advance(alignment + 8);
+    if (alignment) {
+        // Service HDMA at the end of global setup, before any channel starts.
+        dma_transferring = false;
+        const int hdma_clocks = serviceDMAHDMA();
+        dma_clocks += hdma_clocks;
+        if (dma_pending) dma_clocks += advance((8 - hdma_clocks % 8) % 8);
+    }
     dma_transferring = true;
     for (int n = 0; n < 8; ++n) {
         if (!(dma_pending & (1 << n))) continue;
