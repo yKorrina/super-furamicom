@@ -147,6 +147,7 @@ void System::saveState(std::vector<uint8_t>& out) {
     bus.serialize(s);
     if (cart) cart->serialize(s);
     bus.serializePorts(s);
+    if (cart) cart->serializeClock(s);
 }
 
 void System::restoreState(const std::vector<uint8_t>& data) {
@@ -159,6 +160,7 @@ void System::restoreState(const std::vector<uint8_t>& data) {
     bus.serialize(s);
     if (cart) cart->serialize(s);
     if (s.more()) bus.serializePorts(s);
+    if (cart && s.more()) cart->serializeClock(s);
 }
 
 bool System::loadState(const std::vector<uint8_t>& data, std::string& error) {
@@ -188,6 +190,7 @@ bool System::loadState(const std::vector<uint8_t>& data, std::string& error) {
     bus.serialize(s);
     cart->serialize(s);
     if (s.more()) bus.serializePorts(s);
+    if (s.more()) cart->serializeClock(s);
     if (!s.finished()) {
         State undo(before);
         uint32_t m = 0, v = 0, c = 0;
@@ -198,6 +201,7 @@ bool System::loadState(const std::vector<uint8_t>& data, std::string& error) {
         bus.serialize(undo);
         cart->serialize(undo);
         bus.serializePorts(undo);
+        cart->serializeClock(undo);
         error = "The save state is damaged.";
         return false;
     }

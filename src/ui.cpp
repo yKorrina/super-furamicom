@@ -61,8 +61,8 @@ const Theme& themeAt(int index) { return kThemes[(index % themeCount() + themeCo
 int findTheme(const std::string& name) {
     for (int i = 0; i < themeCount(); ++i) {
         std::string a = kThemes[i].name, b = name;
-        std::transform(a.begin(), a.end(), a.begin(), ::tolower);
-        std::transform(b.begin(), b.end(), b.begin(), ::tolower);
+        std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        std::transform(b.begin(), b.end(), b.begin(), [](unsigned char c) { return (char)std::tolower(c); });
         if (a == b) return i;
     }
     return 3;   // Cloud

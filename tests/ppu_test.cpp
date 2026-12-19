@@ -42,6 +42,39 @@ int main() {
             ++failures;
         }
     }
+    // Mid-line OAM change: sprite 0 moves from X=20 to X=140 mid-line, and both halves show on the same line
+    {
+        PPU ppu;
+        ppu.write(0x00, 0x80); // force blank for VRAM upload
+        ppu.write(0x15, 0x80); // VMAIN +1 on high byte
+        ppu.write(0x16, 0x00); ppu.write(0x17, 0x00); // VRAM word 0: solid color 1 4bpp tile
+        for (int i = 0; i < 8; ++i) { ppu.write(0x18, 0xFF); ppu.write(0x19, 0x00); }
+        for (int i = 0; i < 8; ++i) { ppu.write(0x18, 0x00); ppu.write(0x19, 0x00); }
+        ppu.write(0x21, 0x00); ppu.write(0x22, 0x00); ppu.write(0x22, 0x00); // backdrop black
+        ppu.write(0x21, 0x81); ppu.write(0x22, 0xE0); ppu.write(0x22, 0x03); // OBJ pal 0 color 1 = green
+        ppu.write(0x01, 0x00); // 8x8 sprites at VRAM 0
+        ppu.write(0x2C, 0x10); // OBJ on main screen
+        // Hide sprites 1..127 offscreen (Y=240), put sprite 0 at X=20, Y=9 (shows on line 10)
+        ppu.write(0x02, 0x00); ppu.write(0x03, 0x00);
+        ppu.write(0x04, 20); ppu.write(0x04, 9); ppu.write(0x04, 0); ppu.write(0x04, 0x30);
+        for (int s = 1; s < 128; ++s) {
+            ppu.write(0x04, 0); ppu.write(0x04, 240); ppu.write(0x04, 0); ppu.write(0x04, 0);
+        }
+        ppu.write(0x00, 0x0F); // display on
+        ppu.frameStart();
+        ppu.lineStart(10);
+        ppu.catchUp(84 + 80 * 4); // draw x=0..80 (captures sprite at X=20)
+        // Mid-line OAM edit: move sprite 0 to X=140
+        ppu.write(0x02, 0x00); ppu.write(0x03, 0x00);
+        ppu.write(0x04, 140); ppu.write(0x04, 9);
+        ppu.lineEnd(); // draws x=80..256 (should now see sprite at X=140 on the SAME line!)
+        const uint32_t* row = ppu.frame() + 9 * PPU::kWidth;
+        if (row[20 * 2] != 0xFF00FF00u || row[140 * 2] != 0xFF00FF00u) {
+            std::printf("FAIL: mid-line OAM change (%08X, %08X)\n", row[20 * 2], row[140 * 2]);
+            ++failures;
+        }
+    }
+
     if (failures) return 1;
     std::printf("ppu_test: ok\n");
     return 0;

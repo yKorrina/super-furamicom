@@ -181,9 +181,14 @@ uint32_t Netplay::crcOf(const System& sys) {
 void Netplay::receive(System& sys) {
     if (peer < 0 || peer_closed) return;
     uint8_t buffer[16384];
+    constexpr uint32_t kMaxMsg = 16 * 1024 * 1024;
     for (;;) {
         const auto n = recv((decltype(socket(0, 0, 0)))peer, reinterpret_cast<char*>(buffer), sizeof buffer, 0);
-        if (n > 0) { inbox.insert(inbox.end(), buffer, buffer + n); continue; }
+        if (n > 0) {
+            if (inbox.size() + (std::size_t)n > kMaxMsg + 16) { fail("Connection sent too much data."); return; }
+            inbox.insert(inbox.end(), buffer, buffer + n);
+            continue;
+        }
         if (n < 0 && wouldBlock()) break;
         peer_closed = true;
         break;
@@ -191,6 +196,7 @@ void Netplay::receive(System& sys) {
     std::size_t at = 0;
     while (inbox.size() - at >= 5) {
         const uint32_t len = get32(inbox, at + 1);
+        if (len > kMaxMsg) { fail("Invalid netplay packet."); return; }
         if (inbox.size() - at - 5 < len) break;
         const std::vector<uint8_t> payload(inbox.begin() + (std::ptrdiff_t)at + 5, inbox.begin() + (std::ptrdiff_t)(at + 5 + len));
         const uint8_t type = inbox[at];

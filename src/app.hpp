@@ -149,6 +149,7 @@ private:
     Device auto_port[2] = {Device::Pad, Device::Pad};   // what Automatic means for this game
     float mouse_dx = 0.0f, mouse_dy = 0.0f;
     bool mouse_captured = false;
+    bool mouse_wait_release = false;
     bool scope_turbo = false, select_was = false;
     SDL_Rect picture{0, 0, 0, 0};
     SDL_Cursor* crosshair = nullptr;

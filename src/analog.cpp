@@ -51,7 +51,7 @@ void Encoder::encode(const uint32_t* raw, int visible_lines, bool interlace, Out
 
     const float range = 100.0f - levels.setup_ire;
     const float sync_v = kSyncIRE * kVoltsPerIRE;
-    std::vector<RGB> px(512);
+    RGB px[512];
 
     for (int line = 0; line < kFrameLines; ++line) {
         float* c0 = &s.ch[0][(std::size_t)line * kLineSamples];
@@ -117,7 +117,7 @@ void Decoder::decode(const Signal& s, int visible_lines, uint32_t* argb, int pit
     y.assign(kLineSamples, 0.0f);
     u.assign(kLineSamples, 0.0f);
     v.assign(kLineSamples, 0.0f);
-    std::vector<float> mu(kLineSamples), mv(kLineSamples);
+    float mu[kLineSamples]{}, mv[kLineSamples]{};
 
     for (int row = 0; row < visible_lines; ++row) {
         const int line = kFirstPictureLine + row;

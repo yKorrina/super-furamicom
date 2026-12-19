@@ -134,12 +134,32 @@ void audioStall() {
     expect(out.depthMs() > 32, "audio: the queue gets deeper after running dry");
 }
 
+void audio24ms() {
+    APU apu;
+    AudioOut out;
+    out.configure(48000, 24 * APU::kSampleRate / 1000);
+    std::vector<int16_t> buf(256 * 2);
+    const double produce_per_block = 256.0 * 32000.0 / 48000.0 * (60.0 / 60.0988);
+    double owed = 0.0;
+    for (int block = 0; block < 4000; ++block) {
+        owed += produce_per_block;
+        const int64_t clocks = (int64_t)(owed * 21477272.0 / 32000.0);
+        owed -= clocks * 32000.0 / 21477272.0;
+        apu.addMasterClocks(clocks);
+        apu.sync();
+        out.render(apu, buf.data(), 256, 100);
+    }
+    expect(out.underruns() == 0, "audio 24 ms: no underruns");
+    expect(out.depthMs() == 24, "audio 24 ms: depth stays at 24 ms");
+}
+
 } // namespace
 
 int main() {
     pacing();
     audio();
     audioStall();
+    audio24ms();
     if (failures) return 1;
     std::printf("pacer_test: ok\n");
     return 0;

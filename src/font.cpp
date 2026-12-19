@@ -55,10 +55,12 @@ bool Face::loadMemory(std::vector<uint8_t> bytes) {
 }
 
 bool Face::parse(uint32_t dir) {
+    if (dir + 12 > data.size()) return false;
     const int tables = u16(dir + 4);
     uint32_t head = 0, hhea = 0, maxp = 0, os2 = 0;
     for (int i = 0; i < tables; ++i) {
         const uint32_t rec = dir + 12 + (uint32_t)i * 16;
+        if (rec + 16 > data.size()) break;
         const uint32_t off = u32(rec + 8);
         if (off >= data.size()) continue;
         const char* tag = reinterpret_cast<const char*>(&data[rec]);
@@ -86,8 +88,10 @@ bool Face::parse(uint32_t dir) {
     uint32_t chosen = 0;
     for (int i = 0; i < subtables; ++i) {
         const uint32_t rec = cmap + 4 + (uint32_t)i * 8;
+        if (rec + 8 > data.size()) break;
         const int platform = u16(rec), encoding = u16(rec + 2);
         const uint32_t sub = cmap + u32(rec + 4);
+        if (sub + 4 > data.size()) continue;
         const int format = u16(sub);
         int score = 0;
         if (format == 12 && (platform == 3 || platform == 0)) score = 3;
@@ -99,13 +103,14 @@ bool Face::parse(uint32_t dir) {
     cmap = chosen;
     cmap_format = u16(chosen);
 
-    if (kern && u16(kern) == 0 && u16(kern + 2) > 0) {
+    if (kern && kern + 18 <= data.size() && u16(kern) == 0 && u16(kern + 2) > 0) {
         const uint32_t sub = kern + 4;
         const uint16_t coverage = u16(sub + 4);
         if ((coverage >> 8) == 0 && (coverage & 1)) {
             const int pairs = u16(sub + 6);
             for (int i = 0; i < pairs; ++i) {
                 const uint32_t p = sub + 14 + (uint32_t)i * 6;
+                if (p + 6 > data.size()) break;
                 kern_pairs[(uint32_t)u16(p) << 16 | u16(p + 2)] = s16(p + 4);
             }
         }

@@ -37,7 +37,9 @@ int main() {
         dsp.writeData((uint8_t)(value >> 8));
         dsp.run(200);
         if (!(dsp.readStatus() & 0x80)) { std::printf("FAIL: no result\n"); ++failures; }
-        const uint16_t got = (uint16_t)(dsp.readData() | dsp.readData() << 8);
+        const uint16_t lo = dsp.readData();
+        const uint16_t hi = dsp.readData();
+        const uint16_t got = (uint16_t)(lo | (hi << 8));
         const uint16_t want = (uint16_t)(value + 0x1234);
         if (got != want) { std::printf("FAIL: %04X + 1234 gave %04X\n", value, got); ++failures; }
     }

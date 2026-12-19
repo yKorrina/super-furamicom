@@ -1,6 +1,7 @@
 #include "rewind.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace {
 
@@ -20,7 +21,7 @@ std::size_t getVarint(const std::vector<uint8_t>& in, std::size_t& pos) {
     int shift = 0;
     while (pos < in.size()) {
         const uint8_t b = in[pos++];
-        v |= (std::size_t)(b & 0x7F) << shift;
+        if (shift < 64) v |= (std::size_t)(b & 0x7F) << shift;
         if (!(b & 0x80)) break;
         shift += 7;
     }
@@ -29,23 +30,33 @@ std::size_t getVarint(const std::vector<uint8_t>& in, std::size_t& pos) {
 
 std::vector<uint8_t> pack(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
     std::vector<uint8_t> out;
+    out.reserve(4096);
     const std::size_t n = a.size();
+    const uint8_t* pa = a.data();
+    const uint8_t* pb = b.data();
     std::size_t i = 0;
     while (i < n) {
         std::size_t zeros = 0;
-        while (i + zeros < n && a[i + zeros] == b[i + zeros]) ++zeros;
+        while (i + zeros + 8 <= n) {
+            uint64_t wa, wb;
+            std::memcpy(&wa, pa + i + zeros, 8);
+            std::memcpy(&wb, pb + i + zeros, 8);
+            if (wa != wb) break;
+            zeros += 8;
+        }
+        while (i + zeros < n && pa[i + zeros] == pb[i + zeros]) ++zeros;
         std::size_t lit = 0;
         while (i + zeros + lit < n) {
             const std::size_t j = i + zeros + lit;
-            if (a[j] == b[j] && (j + 1 >= n || a[j + 1] == b[j + 1]) && (j + 2 >= n || a[j + 2] == b[j + 2])) break;
+            if (pa[j] == pb[j] && (j + 1 >= n || pa[j + 1] == pb[j + 1]) && (j + 2 >= n || pa[j + 2] == pb[j + 2])) break;
             ++lit;
         }
         putVarint(out, zeros);
         putVarint(out, lit);
-        for (std::size_t k = 0; k < lit; ++k) {
-            const std::size_t j = i + zeros + k;
-            out.push_back((uint8_t)(a[j] ^ b[j]));
-        }
+        const std::size_t at = out.size();
+        out.resize(at + lit);
+        const std::size_t base = i + zeros;
+        for (std::size_t k = 0; k < lit; ++k) out[at + k] = (uint8_t)(pa[base + k] ^ pb[base + k]);
         i += zeros + lit;
     }
     return out;

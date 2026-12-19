@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(SuperFuramicom VERSION 0.3.5 LANGUAGES CXX)
+project(SuperFuramicom VERSION 0.3.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,7 +25,7 @@ endif()
 # the emulated machine; no SDL in here
 add_library(furamicom_core STATIC
   src/controller.cpp src/cpu.cpp src/spc700.cpp src/dsp.cpp src/apu.cpp src/ppu.cpp src/bus.cpp
-  src/cartridge.cpp src/superfx.cpp src/sa1.cpp src/dsp1.cpp src/necdsp.cpp src/sdd1.cpp src/srtc.cpp src/spc7110.cpp src/cx4.cpp src/msu1.cpp
+  src/cartridge.cpp src/superfx.cpp src/sa1.cpp src/dsp1.cpp src/necdsp.cpp src/sdd1.cpp src/srtc.cpp src/spc7110.cpp src/cx4.cpp src/bsx.cpp src/msu1.cpp
   src/system.cpp src/rewind.cpp src/analog.cpp src/audioout.cpp src/pacer.cpp src/runahead.cpp)
 target_include_directories(furamicom_core PUBLIC src)
 
@@ -44,12 +44,12 @@ if(TARGET SDL2::SDL2main)
 endif()
 target_link_libraries(furamicom PRIVATE SDL2::SDL2)
 if(WIN32)
-  target_link_libraries(furamicom PRIVATE comdlg32 ole32 shell32 ws2_32)
+  target_link_libraries(furamicom PRIVATE comdlg32 ole32 shell32 uuid ws2_32 winmm)
 endif()
 
 if(FURAMICOM_TESTS)
   enable_testing()
-  foreach(t superfx_test apu_test sa1_test dsp1_test ppu_test necdsp_test pacer_test runahead_test spc7110_test cx4_test controller_test cart_test)
+  foreach(t superfx_test apu_test sa1_test dsp1_test ppu_test necdsp_test pacer_test runahead_test spc7110_test cx4_test bsx_test controller_test cart_test)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE furamicom_core)
     add_test(NAME ${t} COMMAND ${t})

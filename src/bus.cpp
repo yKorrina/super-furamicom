@@ -179,12 +179,16 @@ uint8_t Bus::readB(uint8_t reg) {
         wram_addr = (wram_addr + 1) & 0x1FFFF;
         return value;
     }
+    if (reg >= 0x88 && reg < 0xA0 && cartridge) {
+        uint8_t value = mdr;
+        if (cartridge->readB(reg, value)) return value;
+    }
     return mdr;
 }
 
 void Bus::writeB(uint8_t reg, uint8_t value) {
     if (reg < 0x40) {
-        ppu.catchUp(h);
+        if (reg != 0x15 && reg != 0x16 && reg != 0x17 && reg != 0x21) ppu.catchUp(h);
         ppu.write(reg, value);
         return;
     }
@@ -201,7 +205,9 @@ void Bus::writeB(uint8_t reg, uint8_t value) {
     case 0x81: wram_addr = (wram_addr & 0x1FF00) | value; break;
     case 0x82: wram_addr = (wram_addr & 0x100FF) | (uint32_t)(value << 8); break;
     case 0x83: wram_addr = (wram_addr & 0x0FFFF) | (uint32_t)((value & 1) << 16); break;
-    default: break;
+    default:
+        if (reg >= 0x88 && reg < 0xA0 && cartridge) cartridge->writeB(reg, value);
+        break;
     }
 }
 

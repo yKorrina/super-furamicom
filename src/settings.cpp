@@ -67,7 +67,7 @@ bool Settings::importOld(const std::string& folder) {
         const auto eq = line.find('=');
         if (line.empty() || line[0] == '#' || eq == std::string::npos) continue;
         std::string k = trim(line.substr(0, eq));
-        std::transform(k.begin(), k.end(), k.begin(), ::tolower);
+        std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char)std::tolower(c); });
         const int code = std::atoi(trim(line.substr(eq + 1)).c_str());
         if (code <= 0 || code >= SDL_NUM_SCANCODES) continue;
         for (int i = 0; i < kButtonCount; ++i)

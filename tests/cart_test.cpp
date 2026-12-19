@@ -1,5 +1,7 @@
 // Cartridge boards that need more than a header to set up.
 
+#include "../src/srtc.hpp"
+#include "../src/state.hpp"
 #include "../src/system.hpp"
 
 #include <cstdio>
@@ -76,6 +78,51 @@ int main() {
         Cartridge cart;
         std::string error;
         expect(cart.loadFromMemory(image, error) && cart.info().mapper == Cartridge::Mapper::SufamiTurbo, "combined image");
+    }
+
+    // combined image whose BIOS header at $7FC0 was patched (e.g. [h1][o1] dumps)
+    {
+        std::vector<uint8_t> image(0x100000, 0xFF);
+        auto bios = sufamiBios();
+        std::memcpy(&bios[0], "BANDAI SFC-ADX\0\0SFC-ADX BACKUP", 30);
+        std::memcpy(&bios[0x7FC0], "HACKED TITLE         ", 21);
+        std::memcpy(image.data(), bios.data(), bios.size());
+        const auto game = sufamiGame();
+        image.insert(image.end(), game.begin(), game.end());
+        Cartridge cart;
+        std::string error;
+        expect(cart.loadFromMemory(image, error) && cart.info().mapper == Cartridge::Mapper::SufamiTurbo &&
+                   cart.info().title == "TEST GAME",
+               "combined image with patched BIOS header");
+    }
+    // S-RTC deterministic emulated time and state restore
+    {
+        SRTC rtc;
+        rtc.write(0x0E);
+        rtc.write(0x00);
+        // Set 1996-03-14 12:34:56
+        const uint8_t set[12] = {6, 5, 4, 3, 2, 1, 4, 1, 3, 6, 9, 9};
+        for (uint8_t d : set) rtc.write(d);
+        State s0;
+        rtc.serialize(s0);
+        rtc.serializeClock(s0);
+
+        rtc.run(21477272ll * 5); // +5 seconds -> 12:35:01
+        rtc.write(0x0D);
+        expect(rtc.read() == 0x0F, "S-RTC read header");
+        uint8_t out[13];
+        for (auto& d : out) d = rtc.read();
+        expect(out[0] == 1 && out[1] == 0 && out[2] == 5 && out[3] == 3, "S-RTC advances from emulated clocks");
+
+        const auto bytes0 = s0.data();
+        State load0(bytes0);
+        rtc.serialize(load0);
+        rtc.serializeClock(load0);
+        rtc.write(0x0D);
+        rtc.read();
+        const uint8_t s_lo = rtc.read();
+        const uint8_t s_hi = rtc.read();
+        expect(s_lo == 6 && s_hi == 5, "S-RTC save state restores emulated time");
     }
 
     if (failures) return 1;

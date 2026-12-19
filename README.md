@@ -50,7 +50,11 @@ two extra tool windows for poking at what the console is doing.
 - **Sufami Turbo**: mini cartridges (`.st` files) run on the adaptor's BIOS,
   which is found by its contents in the game's folder or the `firmware`
   folder, whatever the file is called. Images that already have the BIOS in
-  front of the game work too. Saves go to `game.srm`.
+  front of the game work too (including patched headers). Saves go to `game.srm`.
+- **BS-X Satellaview**: boots the BS-X BIOS into BS-X Town with 512 KB PSRAM,
+  32 KB battery SRAM, the MCC mapper and the `$2188-$219F` time channel.
+  Memory pack images (`.bs` files) load with the BS-X BIOS from the game's
+  folder or `firmware`.
 - **MSU-1**: put `game.msu` and `game-N.pcm` next to `game.sfc`.
 - **Save states** in 9 slots, **rewind** (up to a few minutes back),
   **netplay** for two players.
@@ -69,8 +73,8 @@ Zero, Momotarou Dentetsu Happy and Super Power League 4.
 
 ### Not done yet
 
-- ST018, BS-X and the Super Game Boy. Games that need them load and tell
-  you so, but won't run properly.
+- ST018 and the Super Game Boy. Games that need them load and tell you so,
+  but won't run properly.
 
 ### Chip firmware
 

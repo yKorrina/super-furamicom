@@ -24,8 +24,12 @@
 #include <commdlg.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <mmsystem.h>
 #include <d3d11.h>
 #include <SDL2/SDL_syswm.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 #endif
 
 namespace fs = std::filesystem;
@@ -51,16 +55,37 @@ double seconds() {
     return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency();
 }
 
-// SDL_Delay alone can oversleep by a millisecond or more, so the last stretch
-// is spent yielding
+// Precise wait for frame delay and timer pacing. On Windows a high-resolution
+// waitable timer avoids 15 ms Sleep oversleeps; the last fraction of a
+// millisecond is yielded so wake-up lands right on time.
 void sleepFor(double wait) {
     const double end = seconds() + wait;
+#ifdef _WIN32
+    static HANDLE hi_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    for (;;) {
+        const double left = end - seconds();
+        if (left <= 0.0) return;
+        if (hi_timer && left > 0.001) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -(LONGLONG)((left - 0.0006) * 1e7);
+            if (due.QuadPart < 0 && SetWaitableTimer(hi_timer, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(hi_timer, INFINITE);
+                continue;
+            }
+        } else if (!hi_timer && left > 0.002) {
+            SDL_Delay((Uint32)((left - 0.0015) * 1000.0));
+            continue;
+        }
+        if (left > 0.0002) Sleep(0);
+    }
+#else
     for (;;) {
         const double left = end - seconds();
         if (left <= 0.0) return;
         if (left > 0.002) SDL_Delay((Uint32)((left - 0.0015) * 1000.0));
         else SDL_Delay(0);
     }
+#endif
 }
 
 #include "icon_data.inc"
@@ -266,6 +291,7 @@ bool App::init(const Options& options) {
     }
 #ifdef _WIN32
     OleInitialize(nullptr);
+    timeBeginPeriod(1);
 #endif
     scale = pickScale();
     window = SDL_CreateWindow("Super Furamicom", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, (int)(settings.window_w * scale),
@@ -314,9 +340,14 @@ void App::shutdown() {
     if (game_tex) SDL_DestroyTexture(game_tex);
     if (sharp_tex) SDL_DestroyTexture(sharp_tex);
     if (ui_tex) SDL_DestroyTexture(ui_tex);
+    if (crosshair) {
+        SDL_FreeCursor(crosshair);
+        crosshair = nullptr;
+    }
     if (renderer) SDL_DestroyRenderer(renderer);
     if (window) SDL_DestroyWindow(window);
 #ifdef _WIN32
+    timeEndPeriod(1);
     OleUninitialize();
 #endif
     SDL_Quit();
@@ -477,10 +508,11 @@ void App::addRomFolder(const std::string& path) {
 void App::updateShown() {
     shown.clear();
     std::string needle = filter;
-    std::transform(needle.begin(), needle.end(), needle.begin(), ::tolower);
+    const auto lower = [](unsigned char c) { return (char)std::tolower(c); };
+    std::transform(needle.begin(), needle.end(), needle.begin(), lower);
     for (int i = 0; i < (int)games.size(); ++i) {
         std::string hay = games[i].title + " " + games[i].file;
-        std::transform(hay.begin(), hay.end(), hay.begin(), ::tolower);
+        std::transform(hay.begin(), hay.end(), hay.begin(), lower);
         if (needle.empty() || hay.find(needle) != std::string::npos) shown.push_back(i);
     }
     selected = std::clamp(selected, 0, std::max(0, (int)shown.size() - 1));
@@ -694,6 +726,7 @@ bool App::overPicture(int x, int y) const {
 void App::captureMouse(bool on) {
     if (on == mouse_captured) return;
     mouse_captured = on;
+    mouse_wait_release = on;
     mouse_dx = mouse_dy = 0.0f;
     SDL_SetRelativeMouseMode(on ? SDL_TRUE : SDL_FALSE);
     if (on) notify("Esc frees the mouse");
@@ -731,7 +764,11 @@ Inputs App::gatherInput() {
             mouse_dy -= dy * zoom;
             p.dx = (int16_t)std::clamp(dx, -1000, 1000);
             p.dy = (int16_t)std::clamp(dy, -1000, 1000);
-            if (mb & SDL_BUTTON_LMASK) p.buttons |= PortInput::MouseLeft;
+            if (mouse_wait_release) {
+                if (!(mb & SDL_BUTTON_LMASK)) mouse_wait_release = false;
+            } else if (mb & SDL_BUTTON_LMASK) {
+                p.buttons |= PortInput::MouseLeft;
+            }
             if (mb & SDL_BUTTON_RMASK) p.buttons |= PortInput::MouseRight;
             break;
         }
@@ -1247,13 +1284,17 @@ void App::onMenu(int id) {
     case MOpenRom: {
         std::string path;
         if (nativeOpenFile(path)) startGame(path);
+#ifndef _WIN32
         else askForPath(0);
+#endif
         break;
     }
     case MAddFolder: {
         std::string path;
         if (nativePickFolder(path)) addRomFolder(path);
+#ifndef _WIN32
         else askForPath(1);
+#endif
         break;
     }
     case MRefresh: refreshLibrary(); break;
@@ -1828,7 +1869,7 @@ void App::settingsDialog() {
     }
     if (ok || cancel) {
         binding = -1;
-        dialog = in_game && !ok && !cancel ? Dialog::Pause : Dialog::None;
+        dialog = Dialog::None;
     }
 }
 
@@ -2025,9 +2066,34 @@ void App::setupDialog() {
     filter.clear();
 }
 
+#ifdef _WIN32
+namespace {
+
+std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out((std::size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
+    return out;
+}
+
+std::string wideToUtf8(const wchar_t* s) {
+    if (!s || !*s) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out((std::size_t)(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s, -1, out.data(), n - 1, nullptr, nullptr);
+    return out;
+}
+
+} // namespace
+#endif
+
 void App::openFolder(const std::string& path) {
 #ifdef _WIN32
-    ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const std::wstring wpath = utf8ToWide(path);
+    ShellExecuteW(nullptr, L"open", wpath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #else
     std::error_code ec;
     const std::string url = "file://" + fs::absolute(path, ec).string();
@@ -2040,18 +2106,18 @@ bool App::nativeOpenFile(std::string& out) {
     SDL_SysWMinfo wm;
     SDL_VERSION(&wm.version);
     HWND owner = SDL_GetWindowWMInfo(window, &wm) ? wm.info.win.window : nullptr;
-    char file[MAX_PATH] = "";
-    OPENFILENAMEA ofn{};
+    std::wstring file(4096, L'\0');
+    OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof ofn;
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = "SNES ROMs (*.sfc, *.smc)\0*.sfc;*.smc;*.swc;*.fig;*.st;*.bs\0All files\0*.*\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrTitle = "Open ROM";
+    ofn.lpstrFilter = L"SNES ROMs (*.sfc, *.smc, *.st, *.bs)\0*.sfc;*.smc;*.swc;*.fig;*.st;*.bs\0All files\0*.*\0";
+    ofn.lpstrFile = file.data();
+    ofn.nMaxFile = (DWORD)file.size();
+    ofn.lpstrTitle = L"Open ROM";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameA(&ofn)) {
-        out = file;
-        return true;
+    if (GetOpenFileNameW(&ofn)) {
+        out = wideToUtf8(file.c_str());
+        return !out.empty();
     }
     return false;
 #else
@@ -2065,17 +2131,39 @@ bool App::nativePickFolder(std::string& out) {
     SDL_SysWMinfo wm;
     SDL_VERSION(&wm.version);
     HWND owner = SDL_GetWindowWMInfo(window, &wm) ? wm.info.win.window : nullptr;
-    BROWSEINFOA bi{};
+    IFileOpenDialog* dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dlg->GetOptions(&opts)))
+            dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        dlg->SetTitle(L"Choose a folder with SNES ROMs");
+        bool ok = false;
+        if (SUCCEEDED(dlg->Show(owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    out = wideToUtf8(path);
+                    ok = !out.empty();
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+        return ok;
+    }
+    BROWSEINFOW bi{};
     bi.hwndOwner = owner;
-    bi.lpszTitle = "Choose a folder with SNES ROMs";
+    bi.lpszTitle = L"Choose a folder with SNES ROMs";
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    LPITEMIDLIST id = SHBrowseForFolderA(&bi);
+    LPITEMIDLIST id = SHBrowseForFolderW(&bi);
     if (!id) return false;
-    char path[MAX_PATH] = "";
-    const bool ok = SHGetPathFromIDListA(id, path);
+    wchar_t path[MAX_PATH] = L"";
+    const bool ok = SHGetPathFromIDListW(id, path);
     CoTaskMemFree(id);
-    if (ok) out = path;
-    return ok;
+    if (ok) out = wideToUtf8(path);
+    return ok && !out.empty();
 #else
     (void)out;
     return false;

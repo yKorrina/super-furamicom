@@ -74,10 +74,14 @@ void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
         while (pos >= 1.0) {
             pos -= 1.0;
             std::memmove(hist[0], hist[1], sizeof(hist[0]) * 3);
-            if (next < need) {
+            if (next < got) {
                 hist[3][0] = input[next * 2];
                 hist[3][1] = input[next * 2 + 1];
                 ++next;
+            } else {
+                // fade toward silence on underrun instead of replaying stale samples
+                hist[3][0] = (int16_t)(hist[3][0] * 3 / 4);
+                hist[3][1] = (int16_t)(hist[3][1] * 3 / 4);
             }
         }
     }

@@ -1,5 +1,45 @@
 # Changes
 
+## 0.3.7
+
+- Faster rendering and lower run-ahead/rewind overhead:
+  - PPU skips clearing unused sprite-math flags and hi-res buffers on low-res
+    lines, rejects off-line sprites earlier, and uses a branch-free path for
+    plain scanlines.
+  - Save states append without zero-filling first (cutting run-ahead and rewind
+    write bandwidth in half); rewind delta packing scans 8 bytes at a time.
+  - Audio FIFO copies blocks with `memcpy` and power-of-two masks; analog
+    encoder/decoder no longer allocate temporary vectors per frame.
+- Removed duplicate civil-calendar/clock code (`clock.hpp`), duplicate mapper
+  label formatting, and a dead branch in Settings.
+- Hardened bounds checks in the TrueType font parser, netplay packet framing,
+  rewind varint decoder, and save-state index loading (verified under UBSan +
+  bounds-checking fuzzer).
+
+## 0.3.6
+
+- BS-X Satellaview: MCC memory mapper, 512 KB PSRAM, 32 KB battery SRAM,
+  8M flash memory pack (`.bs` files and Sharp flash commands) and the
+  expansion-port base unit registers (`$2188-$219F`) with the broadcast time
+  channel. Tested with both Japanese and English BS-X BIOS dumps into BS-X Town.
+- Sufami Turbo verified with real dumps (Poi Poi Ninja World, SD Gundam
+  Generation and SD Ultra Battle), including combined BIOS+game images with
+  patched headers.
+- S-RTC and RTC-4513 clocks now advance from emulated time during a session so
+  replays, rewind, run-ahead and netplay stay deterministic across second
+  boundaries, while keeping the real-time offset between sessions.
+- Mid-line OAM, OBSEL and sprite palette writes now show up on the same line
+  instead of one line late.
+- Windows fixes and smoothness:
+  - Fixed a stack overflow on Windows caused by large framebuffers on the stack.
+  - High-resolution waitable timer for frame delay and timer pacing, avoiding
+    15 ms OS sleep overshoots.
+  - Native Unicode file/folder dialogs (`IFileOpenDialog` / `GetOpenFileNameW`),
+    cancelling a Windows dialog no longer opens a second prompt, and clicking
+    the picture to capture the SNES Mouse no longer fires a stray click.
+  - Fixed redirected CLI output on Windows and stale-sample playback during an
+    audio underrun.
+
 ## 0.3.5
 
 - First start: a short setup asks where your games are (a folder you

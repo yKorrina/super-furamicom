@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 class State;
 
@@ -94,8 +95,8 @@ private:
     std::array<uint16_t, 0x8000> vram{};
     std::array<uint16_t, 256> cgram{};
     std::array<uint8_t, 544> oam{};
-    std::array<uint32_t, kWidth * kHeight> framebuffer{};
-    std::array<uint32_t, kWidth * kHeight> rawbuffer{};
+    std::vector<uint32_t> framebuffer;
+    std::vector<uint32_t> rawbuffer;
     std::array<bool, kHeight> hires_rows{};
     bool frame_hires = false;
 
@@ -146,6 +147,8 @@ private:
     int cur_line = 0;
     int cur_x = 0;
     bool line_active = false;
+    bool sprites_dirty = false;
+    bool line_hires_cleared = false;
     std::array<Layer, 5> line{};
     std::array<std::array<uint8_t, 256>, 6> window_mask{};
 
@@ -158,7 +161,7 @@ private:
     void buildWindows(int x0, int x1);
     void drawBackground(int n, int bpp, int v, bool hires, int x0, int x1);
     void drawMode7(int v, int x0, int x1);
-    void drawSprites(int v, bool draw);
+    void drawSprites(int v, bool draw, int x0 = 0);
     uint16_t mapEntry(int n, int tx, int ty) const;
     int zOrder(int layer, int prio) const;
     void compose(int v, bool hires, bool pseudo, int x0, int x1);

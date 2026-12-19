@@ -9,24 +9,12 @@
 
 namespace fs = std::filesystem;
 
+static char asciiLower(unsigned char c) { return (char)std::tolower(c); }
+
 bool isRomFile(const std::string& path) {
     std::string ext = fs::path(path).extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-    return ext == ".sfc" || ext == ".smc" || ext == ".swc" || ext == ".fig" || ext == ".st";
-}
-
-static std::string chipLabel(const Cartridge::Info& info) {
-    std::string label;
-    switch (info.mapper) {
-    case Cartridge::Mapper::LoROM: label = "LoROM"; break;
-    case Cartridge::Mapper::HiROM: label = "HiROM"; break;
-    case Cartridge::Mapper::ExHiROM: label = "ExHiROM"; break;
-    case Cartridge::Mapper::SuperFX: label = "SuperFX"; break;
-    case Cartridge::Mapper::SA1: label = "SA-1"; break;
-    case Cartridge::Mapper::SufamiTurbo: label = "Sufami Turbo"; break;
-    }
-    if (info.chip != Cartridge::Chip::None) label += std::string(" + ") + Cartridge::chipName(info.chip);
-    return label;
+    std::transform(ext.begin(), ext.end(), ext.begin(), asciiLower);
+    return ext == ".sfc" || ext == ".smc" || ext == ".swc" || ext == ".fig" || ext == ".st" || ext == ".bs";
 }
 
 static const char* countryName(uint8_t code) {
@@ -51,7 +39,7 @@ GameEntry describeGame(const std::string& path) {
     if (Cartridge::probe(path, info)) {
         e.valid = true;
         e.title = info.title;
-        e.chip = chipLabel(info);
+        e.chip = Cartridge::mapperLabel(info);
         e.region = info.region == Cartridge::Region::PAL ? "PAL" : "NTSC";
         e.country = countryName(info.country);
         if (e.country.empty()) e.country = e.region;
@@ -105,8 +93,8 @@ std::vector<GameEntry> scanLibrary(const std::vector<std::string>& folders) {
     }
     std::sort(games.begin(), games.end(), [](const GameEntry& a, const GameEntry& b) {
         std::string x = a.title + '\n' + a.file, y = b.title + '\n' + b.file;
-        std::transform(x.begin(), x.end(), x.begin(), ::tolower);
-        std::transform(y.begin(), y.end(), y.begin(), ::tolower);
+        std::transform(x.begin(), x.end(), x.begin(), asciiLower);
+        std::transform(y.begin(), y.end(), y.begin(), asciiLower);
         return x < y;
     });
     return games;
@@ -124,7 +112,7 @@ uint64_t libraryStamp(const std::vector<std::string>& folders) {
             if (++guard > 20000) break;
             if (!it->is_regular_file(ec)) continue;
             std::string ext = it->path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            std::transform(ext.begin(), ext.end(), ext.begin(), asciiLower);
             if (ext != ".srm" && ext != ".sav" && !isRomFile(it->path().string())) continue;
             for (char ch : it->path().string()) add((uint8_t)ch);
             add((uint64_t)it->file_size(ec));

@@ -81,13 +81,14 @@ uint32_t PPU::toARGB(uint16_t c) {
     return 0xFF000000u | (((r << 3) | (r >> 2)) << 16) | (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
 }
 
-PPU::PPU() { reset(); }
+PPU::PPU() : framebuffer((std::size_t)kWidth * kHeight, 0xFF000000u), rawbuffer((std::size_t)kWidth * kHeight, 0u) { reset(); }
 
 void PPU::reset() {
     vram.fill(0);
     cgram.fill(0);
     oam.fill(0);
-    framebuffer.fill(0xFF000000u);
+    std::fill(framebuffer.begin(), framebuffer.end(), 0xFF000000u);
+    std::fill(rawbuffer.begin(), rawbuffer.end(), 0u);
     hires_rows.fill(false);
     frame_hires = false;
     display = 0x80;
@@ -124,6 +125,9 @@ void PPU::reset() {
     field = false;
     stat_time_over = stat_range_over = false;
     mosaic_origin = 1;
+    cur_line = cur_x = 0;
+    line_active = false;
+    sprites_dirty = false;
 }
 
 uint16_t PPU::vramMapped() const {
@@ -164,18 +168,29 @@ uint8_t PPU::readOAM() {
 
 void PPU::write(uint8_t reg, uint8_t v) {
     switch (reg) {
-    case 0x00: display = v; break;
-    case 0x01: obsel = v; break;
+    case 0x00:
+        if (line_active && (display & 0x80) && !(v & 0x80)) sprites_dirty = true;
+        display = v;
+        break;
+    case 0x01:
+        if (line_active && obsel != v) sprites_dirty = true;
+        obsel = v;
+        break;
     case 0x02:
         oam_base = (uint16_t)((oam_base & 0x100) | v);
         oam_addr = (uint16_t)(oam_base << 1);
+        if (line_active && oam_rotate) sprites_dirty = true;
         break;
     case 0x03:
         oam_base = (uint16_t)((oam_base & 0x0FF) | ((v & 1) << 8));
         oam_rotate = v & 0x80;
         oam_addr = (uint16_t)(oam_base << 1);
+        if (line_active && oam_rotate) sprites_dirty = true;
         break;
-    case 0x04: writeOAM(v); break;
+    case 0x04:
+        writeOAM(v);
+        if (line_active) sprites_dirty = true;
+        break;
     case 0x05: bgmode = v; break;
     case 0x06: mosaic = v; break;
     case 0x07: case 0x08: case 0x09: case 0x0A:
@@ -237,6 +252,7 @@ void PPU::write(uint8_t reg, uint8_t v) {
         if (!cgram_high) {
             cgram_latch = v;
         } else {
+            if (line_active && cgram_addr >= 128) sprites_dirty = true;
             cgram[cgram_addr] = (uint16_t)(((v & 0x7F) << 8) | cgram_latch);
             ++cgram_addr;
         }
@@ -561,7 +577,7 @@ void PPU::drawMode7(int v, int x0, int x1) {
     }
 }
 
-void PPU::drawSprites(int v, bool draw) {
+void PPU::drawSprites(int v, bool draw, int x0) {
     Layer& out = line[4];
     const int row = v - 1;
     const int size_sel = obsel >> 5;
@@ -577,12 +593,12 @@ void PPU::drawSprites(int v, bool draw) {
     for (int i = 0; i < 128; ++i) {
         const int s = (first + i) & 127;
         const uint8_t high = (uint8_t)(oam[0x200 + (s >> 2)] >> ((s & 3) * 2));
-        const int w = kObjSize[size_sel][(high >> 1) & 1][0];
         const int h = kObjSize[size_sel][(high >> 1) & 1][1];
-        int x = oam[s * 4] | ((high & 1) << 8);
-        if (x >= 256) x -= 512;
         const int dy = (row - oam[s * 4 + 1]) & 0xFF;
         if (dy >= (obj_interlace ? h >> 1 : h)) continue;
+        const int w = kObjSize[size_sel][(high >> 1) & 1][0];
+        int x = oam[s * 4] | ((high & 1) << 8);
+        if (x >= 256) x -= 512;
         if (!((x > -w && x < 256) || x == -256)) continue;
         if (count == range_limit) {
             stat_range_over = true;
@@ -624,7 +640,7 @@ void PPU::drawSprites(int v, bool draw) {
             decodeRow(vram.data(), addr, dy & 7, 4, pixels);
             for (int i = 0; i < 8; ++i) {
                 const int sx = sx0 + i;
-                if (sx < 0 || sx >= 256) continue;
+                if (sx < x0 || sx >= 256) continue;
                 const uint8_t p = (attr & 0x40) ? pixels[7 - i] : pixels[i];
                 if (!p) continue;
                 out.color[sx] = cgram[128 + pal * 16 + p];
@@ -710,15 +726,42 @@ void PPU::compose(int v, bool hires, bool pseudo, int x0, int x1) {
             const bool windowed = sc.windowed[i];
             const int step = (hires && layer != 4) ? 2 : 1;
             const int offset = (hires && layer != 4 && !sub_side) ? 1 : 0;
-            for (int x = x0; x < x1; ++x) {
-                if (windowed && mask[x]) continue;
-                const int col = x * step + offset;
-                const uint8_t z = zt[l.prio[col]];
-                if (z > f.z[x]) {
-                    f.z[x] = z;
-                    f.src[x] = (uint8_t)layer;
-                    f.color[x] = l.color[col];
-                    f.math_ok[x] = layer != 4 || l.math_ok[col];
+            if (!windowed && step == 1) {
+                const uint8_t* prio = l.prio.data();
+                const uint16_t* col = l.color.data();
+                const uint8_t* mok = l.math_ok.data();
+                if (layer != 4) {
+                    for (int x = x0; x < x1; ++x) {
+                        const uint8_t z = zt[prio[x]];
+                        if (z > f.z[x]) {
+                            f.z[x] = z;
+                            f.src[x] = (uint8_t)layer;
+                            f.color[x] = col[x];
+                            f.math_ok[x] = 1;
+                        }
+                    }
+                } else {
+                    for (int x = x0; x < x1; ++x) {
+                        const uint8_t z = zt[prio[x]];
+                        if (z > f.z[x]) {
+                            f.z[x] = z;
+                            f.src[x] = 4;
+                            f.color[x] = col[x];
+                            f.math_ok[x] = mok[x];
+                        }
+                    }
+                }
+            } else {
+                for (int x = x0; x < x1; ++x) {
+                    if (windowed && mask[x]) continue;
+                    const int col = x * step + offset;
+                    const uint8_t z = zt[l.prio[col]];
+                    if (z > f.z[x]) {
+                        f.z[x] = z;
+                        f.src[x] = (uint8_t)layer;
+                        f.color[x] = l.color[col];
+                        f.math_ok[x] = layer != 4 || l.math_ok[col];
+                    }
                 }
             }
         }
@@ -731,6 +774,17 @@ void PPU::compose(int v, bool hires, bool pseudo, int x0, int x1) {
     front(main_screen_layers, false, m);
     const bool any_sub = hires || pseudo || (use_sub && (cgadsub & 0x3F));
     if (any_sub) front(sub_screen_layers, true, sub);
+
+    if (!hires && !pseudo && black_region == 0 && (!color_math_on || !(cgadsub & 0x3F) || math_region == 3)) {
+        for (int x = x0; x < x1; ++x) {
+            const uint16_t color = m.color[x];
+            const uint32_t c = shade(color);
+            dst[x * 2] = c;
+            dst[x * 2 + 1] = c;
+            raw[x * 2] = raw[x * 2 + 1] = color | level;
+        }
+        return;
+    }
 
     for (int x = x0; x < x1; ++x) {
         const bool win = window_mask[5][x];
@@ -772,12 +826,15 @@ void PPU::lineStart(int v) {
     if (!line_active) return;
     cur_line = v;
     cur_x = 0;
+    sprites_dirty = false;
     if (render_on) {
         hires_rows[v - 1] = false;
-        for (auto& l : line) {
-            std::fill(l.prio.begin(), l.prio.end(), (uint8_t)0);
-            std::fill(l.math_ok.begin(), l.math_ok.end(), (uint8_t)0);
-        }
+        const int mode = bgmode & 7;
+        line_hires_cleared = (mode == 5 || mode == 6);
+        const std::size_t bg_len = line_hires_cleared ? 512 : 256;
+        for (int i = 0; i < 4; ++i) std::memset(line[i].prio.data(), 0, bg_len);
+        std::memset(line[4].prio.data(), 0, 256);
+        std::memset(line[4].math_ok.data(), 0, 256);
     }
     if (!(display & 0x80)) drawSprites(v, render_on);
 }
@@ -811,6 +868,16 @@ void PPU::renderSegment(int x0, int x1) {
     const int mode = bgmode & 7;
     const bool hires = mode == 5 || mode == 6;
     const bool pseudo = !hires && (setini & 0x08);
+    if (hires && !line_hires_cleared) {
+        for (int i = 0; i < 4; ++i) std::memset(line[i].prio.data() + 256, 0, 256);
+        line_hires_cleared = true;
+    }
+    if (sprites_dirty) {
+        std::fill(line[4].prio.begin() + x0, line[4].prio.begin() + 256, (uint8_t)0);
+        std::fill(line[4].math_ok.begin() + x0, line[4].math_ok.begin() + 256, (uint8_t)0);
+        drawSprites(v, true, x0);
+        sprites_dirty = false;
+    }
     buildWindows(x0, x1);
 
     const uint8_t want = (uint8_t)((tm & user_main) | (ts & user_sub));
@@ -841,4 +908,10 @@ void PPU::serialize(State& s) {
           cgwsel, cgadsub, fixed, setini, mpy, ppu1_bus, ppu2_bus);
     s.all(latched_h, latched_v, counter_latched, hcount_high, vcount_high, in_vblank, pal_mode, field,
           stat_time_over, stat_range_over, mosaic_origin, cur_line, cur_x, line_active, line);
+    if (!s.saving) {
+        sprites_dirty = false;
+        line_hires_cleared = true;
+        if (cur_line < 1 || cur_line > kHeight) { cur_line = 0; line_active = false; }
+        cur_x = std::clamp(cur_x, 0, 256);
+    }
 }

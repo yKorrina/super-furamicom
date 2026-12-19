@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -155,7 +156,8 @@ void writeSignalInfo(const std::string& path, const analog::Signal& s, int frame
 }
 
 int runHeadless(const Headless& h) {
-    System sys;
+    auto sys_ptr = std::make_unique<System>();
+    System& sys = *sys_ptr;
     std::string error;
     if (!sys.load(h.rom, error)) {
         std::fprintf(stderr, "can't load %s: %s\n", h.rom.c_str(), error.c_str());
@@ -289,10 +291,18 @@ int runHeadless(const Headless& h) {
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
-    // a GUI program has no console; borrow the one we were started from, if any
-    if (argc > 1 && AttachConsole(ATTACH_PARENT_PROCESS)) {
-        std::freopen("CONOUT$", "w", stdout);
-        std::freopen("CONOUT$", "w", stderr);
+    // a GUI program has no console; borrow the one we were started from unless output is already redirected
+    if (argc > 1) {
+        auto hasStream = [](DWORD which) {
+            HANDLE h = GetStdHandle(which);
+            return h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+        };
+        const bool out_ok = hasStream(STD_OUTPUT_HANDLE);
+        const bool err_ok = hasStream(STD_ERROR_HANDLE);
+        if ((!out_ok || !err_ok) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+            if (!out_ok) std::freopen("CONOUT$", "w", stdout);
+            if (!err_ok) std::freopen("CONOUT$", "w", stderr);
+        }
     }
 #endif
     App::Options options;
@@ -336,6 +346,6 @@ int main(int argc, char** argv) {
         h.state = options.state_path;
         return runHeadless(h);
     }
-    App app;
-    return app.run(options);
+    auto app = std::make_unique<App>();
+    return app->run(options);
 }

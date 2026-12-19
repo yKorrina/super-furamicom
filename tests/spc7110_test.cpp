@@ -163,6 +163,33 @@ int main() {
                got[9] == 9 && got[10] == 3,
            "RTC keeps the date it was given");
 
+    // Emulated time advances RTC4513 deterministically (45s + 15s = next minute/day/year roll)
+    {
+        State s0;
+        clock->serialize(s0);
+        clock->serializeClock(s0);
+        clock->run(21477272ll * 2);  // +2 seconds: 23:59:45 -> 23:59:47
+        chip.write(0x004840, 0x01);
+        chip.write(0x004841, 0x0C);
+        chip.write(0x004841, 0x00);
+        const uint8_t s_lo = rd(chip, 0x004841);
+        const uint8_t s_hi = rd(chip, 0x004841);
+        chip.write(0x004840, 0x00);
+        expect(s_lo == 7 && s_hi == 4, "RTC4513 advances from emulated clocks");
+
+        const auto bytes0 = s0.data();
+        State load0(bytes0);
+        clock->serialize(load0);
+        clock->serializeClock(load0);
+        chip.write(0x004840, 0x01);
+        chip.write(0x004841, 0x0C);
+        chip.write(0x004841, 0x00);
+        const uint8_t r_lo = rd(chip, 0x004841);
+        const uint8_t r_hi = rd(chip, 0x004841);
+        chip.write(0x004840, 0x00);
+        expect(r_lo == 5 && r_hi == 4, "RTC4513 save state restores emulated time");
+    }
+
     // the whole machine: a HiROM program that DMAs the mode 2 stream from
     // $4800 into WRAM and copies the mode 1 stream out of bank $50 by hand
     {
