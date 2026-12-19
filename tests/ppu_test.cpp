@@ -3,6 +3,47 @@
 #include <cstdio>
 #include <vector>
 
+static int testHiddenSpriteTiles() {
+    int failures = 0;
+    for (int hidden_x : {256, 257}) {
+        PPU ppu;
+        ppu.write(0x00, 0x80);
+        ppu.write(0x01, 0x40);
+        ppu.write(0x15, 0x80);
+        for (int word = 0; word < 8 * 16; ++word) {
+            ppu.write(0x18, 0xFF);
+            ppu.write(0x19, 0);
+        }
+        ppu.write(0x21, 133);
+        ppu.write(0x22, 0x1F);
+        ppu.write(0x22, 0);
+        for (int s = 0; s < 128; ++s) {
+            ppu.write(0x04, s >= 1 && s <= 4 ? (uint8_t)hidden_x : 0);
+            ppu.write(0x04, s <= 4 ? 9 : 240);
+            ppu.write(0x04, 0);
+            ppu.write(0x04, 0);
+        }
+        ppu.write(0x04, 0xFE); // four large sprites; only sprite 0 is on-screen
+        ppu.write(0x04, 0x03); // fifth large sprite, also hidden
+        ppu.write(0x2C, 0x10);
+        ppu.write(0x00, 0x0F);
+        ppu.frameStart();
+        ppu.lineStart(10);
+        ppu.lineEnd();
+
+        const uint32_t* row = ppu.frame() + 9 * PPU::kWidth;
+        const bool overflow = hidden_x == 256;
+        const uint8_t status = ppu.read(0x3E, 0);
+        if ((status & 0xC0) != (overflow ? 0x80 : 0) || row[15 * 2] != 0xFFFF0000u ||
+            row[16 * 2] != (overflow ? 0xFF000000u : 0xFFFF0000u)) {
+            std::printf("FAIL: hidden sprites at X=%d: STAT77 %02X, pixels %08X %08X\n",
+                        hidden_x, status, row[15 * 2], row[16 * 2]);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 int main() {
     std::vector<uint8_t> rom(0x8000, 0xEA);
     auto put = [&](uint32_t offset, std::initializer_list<int> bytes) {
@@ -29,7 +70,7 @@ int main() {
     sys.powerCycle();
     for (int f = 0; f < 4; ++f) sys.runFrame();
 
-    int failures = 0;
+    int failures = testHiddenSpriteTiles();
     for (int row = 20; row < 200; row += 30) {
         const uint32_t* line = sys.ppu.frame() + row * PPU::kWidth;
         int red = 0, blue = 0;
