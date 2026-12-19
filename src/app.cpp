@@ -259,7 +259,7 @@ int App::run(const Options& options) {
             work_start = seconds();
             emulate(pacer.framesDue(work_start));
         }
-        if (mouse_captured && dialog != Dialog::None) captureMouse(false);
+        if (mouse_captured && !allowsGamePointer()) captureMouse(false);
         draw();
         updateCursor();
         if (active && pacer.videoSync()) SDL_RenderFlush(renderer);
@@ -848,6 +848,13 @@ bool App::overPicture(int x, int y) const {
     return x >= picture.x && y >= picture.y && x < picture.x + picture.w && y < picture.y + picture.h;
 }
 
+bool App::allowsGamePointer() const {
+#ifdef _WIN32
+    if (native_ui && native_ui->hasModelessDialog()) return dialog != Dialog::Pause;
+#endif
+    return dialog == Dialog::None;
+}
+
 void App::captureMouse(bool on) {
     if (on == mouse_captured) return;
     mouse_captured = on;
@@ -861,7 +868,10 @@ void App::captureMouse(bool on) {
 void App::updateCursor() {
     int x = 0, y = 0;
     SDL_GetMouseState(&x, &y);
-    const bool want = in_game && dialog == Dialog::None && port_device[1] == Device::SuperScope && overPicture(x, y);
+    bool want = in_game && allowsGamePointer() && port_device[1] == Device::SuperScope && overPicture(x, y);
+#ifdef _WIN32
+    want = want && SDL_GetMouseFocus() == window;
+#endif
     if (want == crosshair_shown) return;
     crosshair_shown = want;
     if (want && !crosshair) crosshair = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR);
@@ -872,7 +882,7 @@ Inputs App::gatherInput() {
     Inputs in{};
     int mx = 0, my = 0;
     const uint32_t mb = SDL_GetMouseState(&mx, &my);
-    const bool playing = dialog == Dialog::None && SDL_GetKeyboardFocus() == window;
+    const bool playing = allowsGamePointer() && SDL_GetKeyboardFocus() == window;
     for (int i = 0; i < 2; ++i) {
         PortInput& p = in[i];
         switch (port_device[i]) {
@@ -1068,7 +1078,7 @@ void App::pumpEvents(bool wait) {
         case SDL_MOUSEBUTTONDOWN:
             if (mouse_captured) break;
             // a click on the picture hands the mouse to the game's SNES mouse
-            if (in_game && dialog == Dialog::None && !ctx.popupOpen() && e.button.button == SDL_BUTTON_LEFT &&
+            if (in_game && allowsGamePointer() && !ctx.popupOpen() && e.button.button == SDL_BUTTON_LEFT &&
                 (port_device[0] == Device::Mouse || port_device[1] == Device::Mouse) && overPicture(e.button.x, e.button.y)) {
                 captureMouse(true);
                 break;

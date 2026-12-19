@@ -370,18 +370,23 @@ with tempfile.TemporaryDirectory() as test:
         menu = eventually(lambda: u.GetMenu(main))
         tools_menu = u.GetSubMenu(menu, 3)
         about_menu = u.GetSubMenu(menu, 4)
-        def assert_advancing():
+        def assert_advancing(label=None):
             # CPU tracing uses buffered writes. Measuring over two seconds
             # absorbs a flush's worth of variation without masking the old stall.
             before = trace.stat().st_size if trace.exists() else 0
+            started = time.monotonic()
             time.sleep(2)
             assert trace.exists()
             progress = trace.stat().st_size - before
             assert progress > 30000, f"emulation stalled with a dialog open: {progress} trace bytes in 2 seconds"
+            if label:
+                elapsed = time.monotonic() - started
+                frames = trace.read_bytes()[before:before + progress].count(b" | RTI ")
+                print(f"{label}: about {frames / elapsed:.1f} emulated frames/s (buffered vblank trace)")
 
         u.PostMessageW(main, 0x111, u.GetMenuItemID(tools_menu, 0), 0)
         settings = dialog("Settings")
-        assert_advancing()
+        assert_advancing("Settings open")
         press(child(settings, cls="SysTabControl32"), 0x1B)
         eventually(lambda: settings not in owned(proc.pid))
         u.PostMessageW(main, 0x111, u.GetMenuItemID(about_menu, 1), 0)

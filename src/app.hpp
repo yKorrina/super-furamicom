@@ -192,6 +192,7 @@ private:
     Inputs gatherInput();
     void captureMouse(bool on);
     bool overPicture(int x, int y) const;
+    bool allowsGamePointer() const;
     void updateCursor();
 
     bool startGame(const std::string& path);
