@@ -72,6 +72,7 @@ public:
     ControllerPort& port(int n) { return ports[n & 1]; }
     // the controller ports' state, kept after everything else in a save state
     void serializePorts(State& s);
+    void serializeAutoJoy(State& s);
 
     const uint8_t* wramData() const { return wram.data(); }
     const DMAChannel& dma(int n) const { return channels[n & 7]; }
@@ -128,9 +129,11 @@ private:
     std::array<ControllerPort, 2> ports;
     std::array<uint16_t, 4> auto_read{};   // JOY1, JOY2, JOY3, JOY4
     bool strobe = false;
-    void autoRead();
+    int autoJoyClock() const;
+    void autoJoyStep(int phase);
     void scopeCheck();
-    int autojoy_busy_until = -1;   // h-clock count within the frame, or -1
+    bool autojoy_active = false;
+    uint8_t autojoy_sample = 0;
 
     uint8_t readIO(uint16_t a);
     void writeIO(uint16_t a, uint8_t value);

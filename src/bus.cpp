@@ -16,6 +16,8 @@ constexpr int kRenderPoint = 1100;
 constexpr int kHDMAPoint = 1104;
 constexpr int kVIRQPoint = 10;
 constexpr int kIRQHoldClocks = 4;
+constexpr int kAutoJoyTick = 128;
+constexpr int kAutoJoyLast = 33;
 
 // B-bus register offsets touched by each DMA transfer mode
 constexpr uint8_t kPattern[8][4] = {
@@ -80,6 +82,8 @@ void Bus::resetRegisters() {
     for (auto& p : ports) p.reset();
     auto_read = {};
     strobe = false;
+    autojoy_active = false;
+    autojoy_sample = 0;
     visible_lines = 224;
 }
 
@@ -273,7 +277,7 @@ uint8_t Bus::readIO(uint16_t a) {
     }
     case 0x4212: {
         const bool hblank = h < 4 || h >= 1096;
-        const bool busy = in_vblank && (irq_control & 1) && v - (visible_lines + 1) < 3;
+        const bool busy = (irq_control & 1) && autojoy_active;
         return (uint8_t)((in_vblank ? 0x80 : 0) | (hblank ? 0x40 : 0) | (busy ? 0x01 : 0) | (mdr & 0x3E));
     }
     case 0x4213: return wrio;
@@ -296,8 +300,9 @@ uint8_t Bus::readIO(uint16_t a) {
 void Bus::writeIO(uint16_t a, uint8_t value) {
     if (a == 0x4016) {
         strobe = value & 1;
-        ports[0].strobe(strobe);
-        ports[1].strobe(strobe);
+        const bool latch = strobe || (autojoy_active && autoJoyClock() < kAutoJoyTick);
+        ports[0].strobe(latch);
+        ports[1].strobe(latch);
         return;
     }
     if (a >= 0x4300 && a < 0x4380) {
@@ -510,8 +515,6 @@ void Bus::handleEvent(int point) {
         ++v;
         apu.sync();
         if (v == visible_lines + 1) startVBlank();
-        // automatic joypad reading takes about three lines; the result shows up when it's done
-        if (v == visible_lines + 4 && (irq_control & 1)) autoRead();
         scopeCheck();
         if (v >= lines_per_frame) {
             v = 0;
@@ -522,6 +525,11 @@ void Bus::handleEvent(int point) {
     default:
         break;
     }
+    if (autojoy_active || v == visible_lines + 1) {
+        const int elapsed = autoJoyClock();
+        if (elapsed >= 0 && elapsed % kAutoJoyTick == 0 && (autojoy_active || elapsed == 0))
+            autoJoyStep(elapsed / kAutoJoyTick);
+    }
 }
 
 int Bus::nextEvent() const {
@@ -531,6 +539,11 @@ int Bus::nextEvent() const {
     consider(kRenderPoint);
     consider(kHDMAPoint);
     consider(irqPoint());
+    if (autojoy_active || v == visible_lines + 1) {
+        const int elapsed = autoJoyClock();
+        if (elapsed < 0) consider(h - elapsed);
+        else if (autojoy_active) consider(h + kAutoJoyTick - elapsed % kAutoJoyTick);
+    }
     return next;
 }
 
@@ -563,6 +576,10 @@ void Bus::serialize(State& s) {
     irq_hold_until = hold;
     auto_read[0] = joy12[0];
     auto_read[1] = joy12[1];
+    if (!s.saving) {
+        autojoy_active = false;
+        autojoy_sample = 0;
+    }
     event_at = 0;
 }
 
@@ -573,23 +590,39 @@ void Bus::serializePorts(State& s) {
     ports[1].serialize(s);
 }
 
-// The console strobes both ports, then clocks 16 bits out of each data line.
-void Bus::autoRead() {
-    ports[0].strobe(true);
-    ports[1].strobe(true);
-    ports[0].strobe(false);
-    ports[1].strobe(false);
-    auto_read = {};
-    for (int i = 0; i < 16; ++i) {
-        const uint8_t a = ports[0].clock(wrio & 0x40), b = ports[1].clock(wrio & 0x80);
-        auto_read[0] = (uint16_t)(auto_read[0] << 1 | (a & 1));
-        auto_read[1] = (uint16_t)(auto_read[1] << 1 | (b & 1));
-        auto_read[2] = (uint16_t)(auto_read[2] << 1 | (a >> 1));
-        auto_read[3] = (uint16_t)(auto_read[3] << 1 | (b >> 1));
-    }
-    if (strobe) {
+void Bus::serializeAutoJoy(State& s) {
+    if (s.saving ? !autojoy_active : !s.more()) return;
+    s.tag("AJOY");
+    s.io(autojoy_sample);
+    if (!s.saving) autojoy_active = true;
+}
+
+int Bus::autoJoyClock() const {
+    const int vblank_line = visible_lines + 1;
+    const int phase = (int)((((frames - in_vblank) * lines_per_frame + vblank_line) * kLineClocks) & 255);
+    const int start = 130 + ((256 - ((phase + 130) & 255)) & 255);
+    return (v - vblank_line) * kLineClocks + h - start;
+}
+
+void Bus::autoJoyStep(int phase) {
+    if (phase == 0) {
+        if (!(irq_control & 1)) return;
+        autojoy_active = true;
         ports[0].strobe(true);
         ports[1].strobe(true);
+        auto_read = {};
+    } else if (phase == 1) {
+        ports[0].strobe(strobe);
+        ports[1].strobe(strobe);
+    } else if (!(irq_control & 1)) {
+        autojoy_active = false;
+    } else if (!(phase & 1)) {
+        const uint8_t a = ports[0].clock(wrio & 0x40), b = ports[1].clock(wrio & 0x80);
+        autojoy_sample = (uint8_t)((a & 1) | ((b & 1) << 1) | ((a & 2) << 1) | ((b & 2) << 2));
+    } else {
+        for (int i = 0; i < 4; ++i)
+            auto_read[i] = (uint16_t)(auto_read[i] << 1 | ((autojoy_sample >> i) & 1));
+        if (phase == kAutoJoyLast) autojoy_active = false;
     }
 }
 

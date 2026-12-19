@@ -54,10 +54,57 @@ void testCounterLatch() {
            "SLHV latches both counters while WRIO is high");
 }
 
+void testAutoJoyTiming() {
+    System sys;
+    Bus& bus = sys.bus;
+    const auto reach = [&](int line, int clock) {
+        while (bus.vLine() < line || (bus.vLine() == line && bus.hClock() < clock)) bus.advance(1);
+    };
+    const auto busy = [&] { return (bus.read(0x4212) & 1) != 0; };
+    const auto joy = [&](int port) {
+        const int low = bus.read(0x4218 + 2 * port);
+        return low | (bus.read(0x4219 + 2 * port) << 8);
+    };
+    bus.setPads(0x8C30, 0x4000);
+    bus.write(0x4200, 1);
+    reach(225, 0);
+    expect((bus.read(0x4212) & 0x81) == 0x80, "auto-joy: VBlank starts before polling");
+    reach(225, 299);
+    expect(!busy(), "auto-joy: idle before the first divider edge");
+    reach(225, 300);
+    expect(busy(), "auto-joy: polling begins on the first in-window divider edge");
+    bus.write(0x4016, 0);
+    expect(readBits(bus, 0, 2) == 3, "auto-joy: CPU cannot release the automatic latch");
+    reach(225, 600);
+    expect(joy(0) == 0 && joy(1) == 0, "auto-joy: sampling precedes publishing the first bit");
+    const auto state = sys.saveState();
+    reach(228, 432);
+    sys.restoreState(state);
+    reach(225, 684);
+    expect(joy(0) == 1 && joy(1) == 0, "auto-joy: restore retains and publishes the sampled bit");
+    reach(228, 431);
+    expect(busy() && joy(0) == (0x8C30 >> 1), "auto-joy: busy through the final sample");
+    reach(228, 432);
+    expect(!busy() && joy(0) == 0x8C30 && joy(1) == 0x4000,
+           "auto-joy: busy clears when the last bit is published after 4224 clocks");
+
+    bus.reset();
+    bus.setPads(0xB000, 0);
+    bus.write(0x4200, 1);
+    reach(225, 684);
+    bus.write(0x4200, 0);
+    expect(!busy(), "auto-joy: disabling polling immediately suppresses busy");
+    reach(225, 813);
+    bus.write(0x4200, 1);
+    reach(228, 433);
+    expect(!busy() && joy(0) == 1, "auto-joy: re-enabling after cancellation does not restart the poll");
+}
+
 } // namespace
 
 int main() {
     testCounterLatch();
+    testAutoJoyTiming();
     System sys;
     Bus& bus = sys.bus;
     bus.reset();
