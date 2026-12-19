@@ -8,6 +8,7 @@
 #include "windows_path.hpp"
 
 #include <commctrl.h>
+#include <shellapi.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -375,6 +376,24 @@ LRESULT CALLBACK App::Win32Ui::dialogProc(HWND hwnd, UINT event, WPARAM wp, LPAR
     case WM_CLOSE:
         ui.pending_dialog.push_back(IDCANCEL);
         return 0;
+    case WM_DROPFILES: {
+        const auto drop = reinterpret_cast<HDROP>(wp);
+        if (ui.app.dialog == Dialog::Setup && ui.app.setup_page == 1) {
+            const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+            for (UINT i = 0; i < count; ++i) {
+                std::wstring path(DragQueryFileW(drop, i, nullptr, 0) + 1, L'\0');
+                if (!DragQueryFileW(drop, i, path.data(), static_cast<UINT>(path.size()))) continue;
+                std::error_code ec;
+                if (!std::filesystem::is_directory(path.c_str(), ec)) continue;
+                ui.app.setup_have = windows_path::wideToUtf8(path.c_str());
+                ui.app.setup_choice = 0;
+                ui.setup_scan_after = 0;
+                break;
+            }
+        }
+        DragFinish(drop);
+        return 0;
+    }
     case WM_NCDESTROY:
         RemoveWindowSubclass(hwnd, dialogProc, 0);
         break;
@@ -919,6 +938,7 @@ void App::Win32Ui::buildSetup() {
     setup_have = setup_new = setup_have_radio = setup_new_radio = setup_status = nullptr;
 
     const int page = app.setup_page;
+    DragAcceptFiles(dialog_window, page == 1);
     const int height = page >= 2 ? kSetupTall : kSetupShort;
     RECT rect{}, client{};
     GetWindowRect(dialog_window, &rect);
