@@ -236,7 +236,8 @@ same.
 - **Sound**: on/off and volume.
 - **Controls**: the pad and the hotkeys.
 - **Games**: ROM folders, fast-forward speed, rewind, pausing in the
-  background.
+  background. Games keep running when you switch away unless you turn on
+  **Pause in the background**.
 
 **Show advanced settings** adds the rest: video signal, run-ahead, frame
 delay, vsync, integer scaling and the menu bar while playing; the sound
