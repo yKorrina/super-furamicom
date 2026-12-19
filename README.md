@@ -207,7 +207,10 @@ Super Furamicom cuts each of those down:
   the one after it, so the response lands on the very next frame. The frames
   run ahead are kept, sound included: while the buttons stay the same they
   are exactly what the game does next, so only a change of input costs
-  extra time. If your PC can't keep up it turns itself down. (Settings >
+  extra time. Use the lowest setting that removes a game's delay: higher
+  settings can show a response earlier than the game would. Run-ahead can
+  be off or set to one through four frames, and turns itself down if your
+  PC can't keep up. (Settings >
   Video > *Run-ahead*, under advanced settings.)
 - **Short queues.** On Windows only one finished frame may wait in the
   graphics driver (the default is three). The sound buffer starts at 24 ms;
