@@ -94,7 +94,19 @@ static void testTimerRetarget() {
     }
 }
 
+static void testSampleClock() {
+    for (bool pal : {false, true}) {
+        APU apu;
+        apu.setPAL(pal);
+        apu.addMasterClocks(pal ? 21281370 : 21477272);
+        apu.sync();
+        CHECK(apu.samplesMade() == 32040, "%s: made %llu samples in one second",
+              pal ? "PAL" : "NTSC", (unsigned long long)apu.samplesMade());
+    }
+}
+
 int main() {
+    testSampleClock();
     testVoiceMixGain();
     testTimerRetarget();
     APU apu;

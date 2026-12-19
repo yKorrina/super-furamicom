@@ -4,6 +4,7 @@
 #include "state.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 
 namespace {
@@ -63,7 +64,15 @@ bool System::load(const std::string& path, std::string& error) {
     legacy_rom_crc = crc32(cart->romData()) ^ crc32(cart->slotData());
     rom_crc = legacy_rom_crc ^ crc32(cart->bsxPackData());
     if (cart->hasBattery()) cart->loadSave(save_path);
+    flash_save_path.clear();
+    if (!cart->flashData().empty()) {
+        char suffix[sizeof(".00000000.flash")];
+        std::snprintf(suffix, sizeof suffix, ".%08x.flash", (unsigned)crc32(cart->flashData()));
+        flash_save_path = path + suffix;
+        cart->loadFlashSave(flash_save_path);
+    }
     saved_copy = cart->saveRAM();
+    saved_flash = cart->flashData();
     saved_clock = cart->clockOffset();
     bus.attach(cart.get());
     apu.setExtraSource(cart->msu1());
@@ -110,13 +119,25 @@ void System::runFrame() {
 }
 
 bool System::flushSave() {
-    if (!cart || !cart->hasBattery()) return false;
+    if (!cart) return false;
+    bool saved = false;
+    bool failed = false;
+    if (hasFlashPack() && cart->flashData() != saved_flash) {
+        if (cart->writeFlashSave(flash_save_path)) {
+            saved_flash = cart->flashData();
+            saved = true;
+        } else {
+            failed = true;
+        }
+    }
     // a clock set by the game counts as a change too
-    if (cart->saveRAM() == saved_copy && cart->clockOffset() == saved_clock) return false;
-    if (!cart->writeSave(save_path)) return false;
-    saved_copy = cart->saveRAM();
-    saved_clock = cart->clockOffset();
-    return true;
+    if (cart->hasBattery() && (cart->saveRAM() != saved_copy || cart->clockOffset() != saved_clock)) {
+        if (!cart->writeSave(save_path)) return false;
+        saved_copy = cart->saveRAM();
+        saved_clock = cart->clockOffset();
+        saved = true;
+    }
+    return saved && !failed;
 }
 
 bool System::cpuLost() {
@@ -151,6 +172,7 @@ void System::saveState(std::vector<uint8_t>& out) {
     if (cart) cart->serialize(s);
     bus.serializePorts(s);
     if (cart) cart->serializeClock(s);
+    bus.serializeAutoJoy(s);
 }
 
 void System::restoreState(const std::vector<uint8_t>& data) {
@@ -164,6 +186,7 @@ void System::restoreState(const std::vector<uint8_t>& data) {
     if (cart) cart->serialize(s);
     if (s.more()) bus.serializePorts(s);
     if (cart && s.more()) cart->serializeClock(s);
+    bus.serializeAutoJoy(s);
 }
 
 bool System::loadState(const std::vector<uint8_t>& data, std::string& error) {
@@ -196,6 +219,7 @@ bool System::loadState(const std::vector<uint8_t>& data, std::string& error) {
     cart->serialize(s);
     if (s.more()) bus.serializePorts(s);
     if (s.more()) cart->serializeClock(s);
+    bus.serializeAutoJoy(s);
     if (!s.finished()) {
         State undo(before);
         uint32_t m = 0, v = 0, c = 0;
@@ -207,6 +231,7 @@ bool System::loadState(const std::vector<uint8_t>& data, std::string& error) {
         cart->serialize(undo);
         bus.serializePorts(undo);
         cart->serializeClock(undo);
+        bus.serializeAutoJoy(undo);
         error = "The save state is damaged.";
         return false;
     }

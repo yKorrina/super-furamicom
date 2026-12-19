@@ -378,6 +378,7 @@ int Canvas::textWidth(const std::string& s, FontId f) { return (int)std::ceil(ph
 int Canvas::lineHeight(FontId f) { return (int)std::ceil(physLineHeight(f) / g_scale); }
 
 std::string Canvas::fit(const std::string& s, int width, FontId f) {
+    if (s.empty() || width <= 0) return {};
     if (textWidth(s, f) <= width) return s;
     std::string out = s;
     while (!out.empty()) {
@@ -390,6 +391,7 @@ std::string Canvas::fit(const std::string& s, int width, FontId f) {
 }
 
 void Canvas::textIn(Rect r, const std::string& s, uint32_t c, FontId f, int align) {
+    if (s.empty() || r.w <= 0 || r.h <= 0) return;
     const std::string shown = fit(s, r.w, f);
     const Rect p = phys(r);
     const int tw = physTextWidth(shown, f);
@@ -518,8 +520,10 @@ bool Context::checkbox(uint32_t wid, Rect r, const std::string& text, bool& valu
     canvas.fill(box, (active == wid && hot) ? t.face : t.window);
     canvas.bevel(box, t, true);
     if (value) canvas.checkMark(box, enabled ? t.window_text : t.disabled);
-    const Rect lr{r.x + 21, r.y, r.w - 21, r.h};
-    canvas.textIn(lr, text, enabled ? t.text : t.disabled, FontId::Regular, -1);
+    if (!text.empty() && r.w > 21) {
+        const Rect lr{r.x + 21, r.y, r.w - 21, r.h};
+        canvas.textIn(lr, text, enabled ? t.text : t.disabled, FontId::Regular, -1);
+    }
     return changed;
 }
 
@@ -533,7 +537,8 @@ bool Context::radio(uint32_t wid, Rect r, const std::string& text, bool selected
         active = 0;
     }
     canvas.radioDot({r.x, r.y + (r.h - 14) / 2, 14, 14}, t, enabled, selected);
-    canvas.textIn({r.x + 21, r.y, r.w - 21, r.h}, text, enabled ? t.text : t.disabled, FontId::Regular, -1);
+    if (!text.empty() && r.w > 21)
+        canvas.textIn({r.x + 21, r.y, r.w - 21, r.h}, text, enabled ? t.text : t.disabled, FontId::Regular, -1);
     return clicked;
 }
 

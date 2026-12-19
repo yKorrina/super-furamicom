@@ -28,7 +28,7 @@ public:
 
 private:
     static constexpr int kTargetStep = 256;
-    double step = 32000.0 / 48000.0;
+    double step = 0;
     int target = 1024;
     int base_target = 1024;
     int out_rate = 48000;
