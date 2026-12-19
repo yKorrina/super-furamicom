@@ -7,8 +7,11 @@
 
 class State {
 public:
-    State() : saving(true), out(&buf) {}
-    explicit State(std::vector<uint8_t>& into) : saving(true), out(&into) { into.clear(); }
+    State() : saving(true), out(&buf) { buf.reserve(320 * 1024); }
+    explicit State(std::vector<uint8_t>& into) : saving(true), out(&into) {
+        into.clear();
+        if (into.capacity() < 320 * 1024) into.reserve(320 * 1024);
+    }
     explicit State(const std::vector<uint8_t>& bytes) : saving(false), in(bytes.data()), in_size(bytes.size()) {}
 
     const bool saving;
@@ -44,9 +47,8 @@ public:
     void raw(void* p, std::size_t n) {
         if (n == 0) return;
         if (saving) {
-            const std::size_t at = out->size();
-            out->resize(at + n);
-            std::memcpy(out->data() + at, p, n);
+            const auto* src = static_cast<const uint8_t*>(p);
+            out->insert(out->end(), src, src + n);
         } else if (ok && pos + n <= in_size) {
             std::memcpy(p, in + pos, n);
             pos += n;

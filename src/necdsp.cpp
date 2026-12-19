@@ -137,6 +137,7 @@ void NecDSP::alu(uint32_t op) {
     const bool use_b = (op >> 15) & 1;
     const int dpl = (op >> 13) & 3, dph = (op >> 9) & 15;
     const uint16_t idb = readSrc((op >> 4) & 15);
+    const int dst = op & 15;
 
     if (fn) {
         uint16_t p = 0;
@@ -189,16 +190,18 @@ void NecDSP::alu(uint32_t op) {
         acc = result;
     }
 
-    writeDst(op & 15, idb);
+    writeDst(dst, idb);
 
-    switch (dpl) {
-    case 1: dp = (uint16_t)((dp & ~0xF) | ((dp + 1) & 0xF)); break;
-    case 2: dp = (uint16_t)((dp & ~0xF) | ((dp - 1) & 0xF)); break;
-    case 3: dp &= (uint16_t)~0xF; break;
-    default: break;
+    if (dst != 4) {
+        switch (dpl) {
+        case 1: dp = (uint16_t)((dp & ~0xF) | ((dp + 1) & 0xF)); break;
+        case 2: dp = (uint16_t)((dp & ~0xF) | ((dp - 1) & 0xF)); break;
+        case 3: dp &= (uint16_t)~0xF; break;
+        default: break;
+        }
+        dp = (uint16_t)((dp ^ (dph << 4)) & dp_mask);
     }
-    dp = (uint16_t)((dp ^ (dph << 4)) & dp_mask);
-    if ((op >> 8) & 1) rp = (uint16_t)((rp - 1) & rp_mask);
+    if (dst != 5 && ((op >> 8) & 1)) rp = (uint16_t)((rp - 1) & rp_mask);
     if (op & 0x400000) pc = pop() & pc_mask;
 }
 

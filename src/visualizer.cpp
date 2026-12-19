@@ -2,7 +2,9 @@
 
 #include "dsp1.hpp"
 #include "necdsp.hpp"
+#include "perf_graph.hpp"
 #include "sa1.hpp"
+#include "settings.hpp"
 #include "superfx.hpp"
 #include "system.hpp"
 
@@ -34,6 +36,68 @@ uint32_t heatColor(int v) {
     if (v < 192) return 0xFF000000u | ((uint32_t)((v - 128) * 4) << 16) | 0xFF00u;
     return 0xFFFFFF00u | (uint32_t)((v - 192) * 4);
 }
+
+uint32_t activityColor(uint8_t reads, uint8_t writes) {
+    if (!reads && !writes) return 0xFF101418u;
+    const uint32_t color = reads && writes ? 0xFFFFFF80u : reads ? 0xFF42DAFFu : 0xFFFF702Cu;
+    const int intensity = 102 + 153 * std::max(reads, writes) / 255;
+    return ui::mix(0xFF101418u, color, intensity);
+}
+
+std::string bbusName(int reg) {
+    static constexpr const char* ppu[] = {
+        "INIDISP", "OBSEL", "OAMADDL", "OAMADDH", "OAMDATA", "BGMODE", "MOSAIC", "BG1SC",
+        "BG2SC", "BG3SC", "BG4SC", "BG12NBA", "BG34NBA", "BG1HOFS", "BG1VOFS", "BG2HOFS",
+        "BG2VOFS", "BG3HOFS", "BG3VOFS", "BG4HOFS", "BG4VOFS", "VMAIN", "VMADDL", "VMADDH",
+        "VMDATAL", "VMDATAH", "M7SEL", "M7A", "M7B", "M7C", "M7D", "M7X",
+        "M7Y", "CGADD", "CGDATA", "W12SEL", "W34SEL", "WOBJSEL", "WH0", "WH1",
+        "WH2", "WH3", "WBGLOG", "WOBJLOG", "TM", "TS", "TMW", "TSW",
+        "CGWSEL", "CGADSUB", "COLDATA", "SETINI", "MPYL", "MPYM", "MPYH", "SLHV",
+        "OAMDATAREAD", "VMDATALREAD", "VMDATAHREAD", "CGDATAREAD", "OPHCT", "OPVCT", "STAT77", "STAT78",
+    };
+    static constexpr const char* wram[] = {"WMDATA", "WMADDL", "WMADDM", "WMADDH"};
+    if (reg < 0x40) return ppu[reg];
+    if (reg < 0x80) return fmt("APUIO%d%s", reg & 3, reg >= 0x44 ? " (mirror)" : "");
+    if (reg < 0x84) return wram[reg - 0x80];
+    if (reg >= 0x88 && reg < 0xA0) return "Cartridge I/O";
+    return "Unmapped";
+}
+
+enum class PinLevel { Unknown, Low, High, Asserted, Clock, Analog };
+
+struct SignalPin {
+    std::string name;
+    PinLevel level;
+    double fraction = 0;
+    double full_scale = 0;
+
+    uint32_t color() const {
+        switch (level) {
+        case PinLevel::Low: return 0xFF536B89u;
+        case PinLevel::High: return 0xFF90D76Bu;
+        case PinLevel::Asserted: return 0xFFF46F44u;
+        case PinLevel::Clock: return 0xFF55DCEDu;
+        case PinLevel::Analog: return 0xFFF2BD57u;
+        default: return 0xFF383C44u;
+        }
+    }
+
+    std::string readout() const {
+        const char* state = "";
+        const char* volts = "";
+        switch (level) {
+        case PinLevel::Unknown: state = "--"; volts = "--"; break;
+        case PinLevel::Low: state = "LOW"; volts = "0.00 V"; break;
+        case PinLevel::High: state = "HIGH"; volts = "5.00 V"; break;
+        case PinLevel::Asserted: state = "ASSERT"; volts = "0.00 V"; break;
+        case PinLevel::Clock: state = "CLOCK"; volts = "2.50 V avg"; break;
+        case PinLevel::Analog:
+            return fmt("%-8s  DAC     %.2f V%s", name.c_str(), fraction * full_scale,
+                       full_scale < 1 ? "pp" : " pk");
+        }
+        return fmt("%-8s  %-6s  %s", name.c_str(), state, volts);
+    }
+};
 
 void fft(std::vector<std::complex<float>>& a) {
     const std::size_t n = a.size();
@@ -84,27 +148,98 @@ void Visualizer::heatmap(Rect r, const uint8_t* data, std::size_t size) {
         }
 }
 
-void Visualizer::draw(System& sys) {
+void Visualizer::close(Bus& bus) {
+    bus.setTraceEnabled(false);
+    ToolWindow::close();
+}
+
+void Visualizer::draw(System& sys, PerfStats& perf, Settings& settings, const PerfDisplay& timing, bool game_running) {
     if (!isOpen()) return;
     beginDraw();
     const ui::Theme& t = *ctx.theme;
     canvas.clear(t.face);
     const Rect body{6, 6, canvas.width() - 12, canvas.height() - 12};
-    static const std::vector<std::string> names = {"CPU", "Video", "Audio", "Memory", "Chips"};
+    static const std::vector<std::string> names = {"CPU", "Video", "Audio", "Memory", "Chips", "Silicon", "Perf"};
     ctx.tabs(ui::id("vis.tabs"), body, names, tab);
     const Rect area{body.x + 10, body.y + 30, body.w - 20, body.h - 40};
-    if (!sys.loaded()) {
+    if (tab == PerfTab) {
+        if (drawPerf(perf, settings, timing, area)) perf.reset();
+    } else if (!game_running) {
         ctx.label(area, "No game is running.", 0);
     } else {
         switch (tab) {
-        case 0: drawCPU(sys, area); break;
-        case 1: drawVideo(sys, area); break;
-        case 2: drawAudio(sys, area); break;
-        case 3: drawMemory(sys, area); break;
-        default: drawChips(sys, area); break;
+        case VideoTab: drawVideo(sys, area); break;
+        case AudioTab: drawAudio(sys, area); break;
+        case MemoryTab: drawMemory(sys, area); break;
+        case ChipsTab: drawChips(sys, area); break;
+        case SiliconTab: drawSilicon(sys, area); break;
+        default: drawCPU(sys, area); break;
         }
     }
+    const bool trace = game_running && (tab == SiliconTab || (tab == MemoryTab && mem_mode) ||
+                                        (tab == ChipsTab && chip_view == 1));
+    sys.bus.setTraceEnabled(trace);
+    if (trace) sys.bus.decayTrace();
     present();
+}
+
+bool Visualizer::drawPerf(const PerfStats& perf, Settings& settings, const PerfDisplay& timing, Rect a) {
+    const double target = timing.target_hz > 0 ? 1000.0 / timing.target_hz : 0.0;
+    const auto s = perf.summary(target);
+    const int column = a.w / 2;
+    constexpr int summary_h = 111;
+    ctx.groupBox({a.x, a.y, a.w, summary_h}, "Summary");
+    const Rect left{a.x + 10, a.y + 18, column - 13, summary_h - 18};
+    const Rect right{a.x + column, left.y, a.w - column - 8, left.h};
+    if (perf.size()) {
+        const auto& last = perf.at(perf.size() - 1);
+        textLines(left, {
+            fmt("FPS %.1f   1%% low %.1f", s.fps, s.low_fps),
+            fmt("Avg %.2f ms   jitter %.2f ms", s.avg_ms, s.jitter_ms),
+            fmt("Min %.2f ms   max %.2f ms", s.min_ms, s.max_ms),
+            fmt("Work avg %.2f / max %.2f ms", s.avg_work_ms, s.max_work_ms),
+            fmt("Missed budget: %zu", s.missed),
+        });
+        textLines(right, {
+            fmt("Target %.2f Hz (%.2f ms)", timing.target_hz, target),
+            fmt("VSync %s / %s", settings.vsync ? "On" : "Off", timing.video_sync ? "VideoSync" : "Timer"),
+            fmt("Frame delay %.2f ms", timing.frame_delay_ms),
+            fmt("Run-ahead %d   Audio %.0f ms", timing.run_ahead_frames, last.audio_ms),
+            fmt("Pacing / present %.2f ms", last.wait_ms),
+        });
+    } else {
+        textLines(left, {target > 0 ? "Waiting for frame timings" : "No game is running"});
+        if (target > 0) textLines(right, {fmt("Target %.2f Hz (%.2f ms)", timing.target_hz, target)});
+    }
+
+    const int controls_y = a.y + a.h - 28;
+    const int first_y = a.y + summary_h + 8;
+    const int graph_h = (controls_y - first_y - 16) / 2;
+    const std::string budget_label = fmt("%.2f ms", target);
+    const std::string double_budget_label = fmt("%.2f ms", target * 2);
+    const int axis_w = ui::Canvas::textWidth(double_budget_label, FontId::Mono) + 18;
+    const auto graph = [&](int y, const char* title, float PerfSample::* metric) {
+        ctx.groupBox({a.x, y, a.w, graph_h}, title);
+        const Rect plot{a.x + axis_w, y + 17, a.w - axis_w - 9, graph_h - 26};
+        blackBox(plot);
+        drawPerfGraph(canvas, plot, perf, PerfStats::capacity, target, metric, true);
+        if (target > 0 && plot.h >= 2) {
+            const int bottom = plot.y + plot.h - 1;
+            const int half_line = ui::Canvas::lineHeight(FontId::Mono) / 2;
+            const auto axis = [&](double multiple, const std::string& label) {
+                const int ty = bottom - int(std::lround(multiple * (plot.h - 1) / 2.5)) - half_line;
+                canvas.text(a.x + 9, ty, label, ctx.theme->text, FontId::Mono);
+            };
+            if (plot.h >= 5 * half_line) axis(2, double_budget_label);
+            axis(1, budget_label);
+            if (plot.h >= 5 * half_line) axis(0, "0 ms");
+        }
+    };
+    graph(first_y, "Frame Time Graph", &PerfSample::frame_ms);
+    graph(first_y + graph_h + 8, "Emulation Work Time Graph (includes rendering)", &PerfSample::work_ms);
+    ctx.checkbox(ui::id("perf.fps"), {a.x, controls_y, 90, 24}, "Show FPS", settings.show_fps);
+    ctx.checkbox(ui::id("perf.graph"), {a.x + 100, controls_y, 190, 24}, "Show Frametime Graph", settings.show_frametime);
+    return ctx.button(ui::id("perf.reset"), {a.x + a.w - 104, controls_y, 104, 24}, "Reset Stats", perf.size() != 0);
 }
 
 void Visualizer::drawCPU(System& sys, Rect a) {
@@ -278,7 +413,7 @@ void Visualizer::drawAudio(System& sys, Rect a) {
         for (int b = 0; b < spec_bins; ++b) {
             // log frequency axis from ~30 Hz to 16 kHz
             const float f = 30.0f * std::pow(16000.0f / 30.0f, (float)b / (float)std::max(1, spec_bins - 1));
-            const int k = std::clamp((int)(f * 512 / 32000), 1, 255);
+            const int k = std::clamp((int)(f * 512 / APU::kSampleRate), 1, 255);
             const float mag = std::abs(buf[k]);
             const int level = (int)std::clamp(40.0f * std::log10(1.0f + mag * 40.0f), 0.0f, 255.0f);
             spectrogram[(std::size_t)(spec_bins - 1 - b) * spec_cols + spec_head] = heatColor(level * 2);
@@ -339,9 +474,27 @@ void Visualizer::drawAudio(System& sys, Rect a) {
 void Visualizer::drawMemory(System& sys, Rect a) {
     static const std::vector<std::string> regions = {"Work RAM (128 KB)", "Sound RAM (64 KB)", "Video RAM (64 KB)", "Sprite RAM (544 B)",
                                                      "Palette RAM (512 B)", "Cartridge RAM"};
+    static const std::vector<std::string> trace_regions = {"Work RAM (128 KB)", "Full 24-bit Bus"};
+    static const std::vector<std::string> modes = {"Byte values", "Live R/W heat", "B-Bus ($21xx) heat"};
     ctx.label({a.x, a.y, 60, 22}, "Region:");
-    ctx.combo(ui::id("vis.mem.region"), {a.x + 60, a.y, 200, 22}, mem_view, regions);
+    const int width = std::min(200, (a.w - 120) / 2);
+    const Rect region{a.x + 60, a.y, width, 22};
+    const bool mode_change = ctx.combo(ui::id("vis.mem.mode"), {region.x + width + 8, a.y, 180, 22}, mem_mode, modes);
+    if (mode_change) mem_trace_cell = -1;
+    if (!mem_mode) {
+        ctx.combo(ui::id("vis.mem.region"), region, mem_view, regions);
+        drawByteMemory(sys, a);
+    } else {
+        if (mem_mode == 1) {
+            if (ctx.combo(ui::id("vis.mem.trace.region"), region, mem_trace_region, trace_regions)) mem_trace_cell = -1;
+        } else {
+            ctx.label(region, "$2100-$21FF");
+        }
+        drawMemoryHeat(sys.bus, a);
+    }
+}
 
+void Visualizer::drawByteMemory(System& sys, Rect a) {
     const uint8_t* data = nullptr;
     std::size_t size = 0;
     switch (mem_view) {
@@ -389,7 +542,89 @@ void Visualizer::drawMemory(System& sys, Rect a) {
     if (ctx.hovered(hex_box) && ctx.in.wheel) mem_page = std::clamp(mem_page - ctx.in.wheel, 0, std::max(0, pages - 1));
 }
 
+void Visualizer::drawMemoryHeat(const Bus& bus, Rect a) {
+    const auto& t = bus.trace();
+    const bool bbus = mem_mode == 2;
+    const bool wram = !bbus && mem_trace_region == 0;
+    const auto* reads = bbus ? t.bbus_r.data() : wram ? t.wram_r.data() : t.bus_r.data();
+    const auto* writes = bbus ? t.bbus_w.data() : wram ? t.wram_w.data() : t.bus_w.data();
+    const int dim = bbus ? 16 : wram ? 64 : 256;
+    const int side = std::min({512, a.h - 62, a.w - 230});
+    if (side <= 0) return;
+    const Rect map{a.x + 10, a.y + 54, side, side};
+    ctx.groupBox({a.x, a.y + 32, side + 20, side + 30},
+                 bbus ? "B-Bus registers" : wram ? "WRAM activity (32-byte blocks)" : "24-bit bus (rows: banks, columns: pages)");
+    blackBox(map);
+    const int cells = std::min(dim, side);
+    const bool hot = !ctx.popupOpen() && ctx.hovered(map);
+    int hovered = -1;
+    for (int y = 0; y < cells; ++y) {
+        const int top = map.y + y * side / cells;
+        const int bottom = map.y + (y + 1) * side / cells;
+        for (int x = 0; x < cells; ++x) {
+            const int left = map.x + x * side / cells;
+            const int right = map.x + (x + 1) * side / cells;
+            const Rect cell{left, top, right - left, bottom - top};
+            uint8_t r = 0, w = 0;
+            int best = y * dim / cells * dim + x * dim / cells;
+            for (int cy = y * dim / cells; cy < (y + 1) * dim / cells; ++cy) {
+                for (int cx = x * dim / cells; cx < (x + 1) * dim / cells; ++cx) {
+                    const int i = cy * dim + cx;
+                    r = std::max(r, reads[i]);
+                    w = std::max(w, writes[i]);
+                    if (reads[i] + writes[i] > reads[best] + writes[best]) best = i;
+                }
+            }
+            canvas.fill(cell, activityColor(r, w));
+            if (bbus) canvas.frame(cell, 0xFF2B343Du);
+            if (hot && cell.contains(ctx.in.mx, ctx.in.my)) hovered = best;
+        }
+    }
+    if (hovered >= 0 && ctx.in.pressed) mem_trace_cell = hovered;
+    const int selected = hovered >= 0 ? hovered : mem_trace_cell;
+    if (selected >= 0) {
+        const auto bucket = [&](int value) { return ((value + 1) * cells - 1) / dim; };
+        const int x = bucket(selected % dim), y = bucket(selected / dim);
+        canvas.frame({map.x + x * side / cells, map.y + y * side / cells,
+                      (x + 1) * side / cells - x * side / cells, (y + 1) * side / cells - y * side / cells}, 0xFFFFFFFFu);
+    }
+
+    const int left = map.x + side + 20, info_w = a.x + a.w - left;
+    const int top = a.y + 32;
+    ctx.groupBox({left, top, info_w, 90}, "Activity legend");
+    const auto legend = [&](int row, const char* label, uint8_t r, uint8_t w) {
+        canvas.fill({left + 10, top + 20 + row * 20, 15, 12}, activityColor(r, w));
+        canvas.text(left + 32, top + 18 + row * 20, label, ctx.theme->text);
+    };
+    legend(0, "Read", 255, 0);
+    legend(1, "Write", 0, 255);
+    legend(2, "Read + write", 255, 255);
+    ctx.groupBox({left, top + 100, info_w, 86}, "Address");
+    std::vector<std::string> lines;
+    if (selected < 0) {
+        lines = {"Hover to inspect.", "Click to pin an address."};
+    } else {
+        if (bbus) lines = {fmt("$21%02X  %s", selected, bbusName(selected).c_str())};
+        else {
+            const int bank = wram ? 0x7E + (selected >> 11) : selected >> 8;
+            const int start = wram ? ((selected & 0x7FF) << 5) : ((selected & 0xFF) << 8);
+            lines = {fmt("$%02X:%04X-%04X", bank, start, start + (wram ? 31 : 255))};
+        }
+        lines.push_back(fmt("Read %3u   Write %3u", reads[selected], writes[selected]));
+        if (hovered < 0) lines.emplace_back("Pinned");
+    }
+    textLines({left + 10, top + 122, info_w - 20, 58}, lines);
+}
+
 void Visualizer::drawChips(System& sys, Rect a) {
+    static const std::vector<std::string> views = {"Coprocessor", "DMA & HDMA"};
+    ctx.combo(ui::id("vis.chips.view"), {a.x, a.y, 180, 22}, chip_view, views);
+    a.y += 30;
+    a.h -= 30;
+    if (chip_view == 1) {
+        drawDMA(sys.bus, a);
+        return;
+    }
     Cartridge& cart = *sys.cart;
     const auto& info = cart.info();
     ctx.groupBox({a.x, a.y, 300, 120}, "Cartridge");
@@ -483,4 +718,193 @@ void Visualizer::drawChips(System& sys, Rect a) {
         ctx.groupBox(detail, "Coprocessor");
         ctx.label({detail.x + 10, detail.y + 22, detail.w - 20, 20}, "This game has no extra chip.");
     }
+}
+
+void Visualizer::drawDMA(const Bus& bus, Rect a) {
+    const auto mask = bus.trace().dma_mask_frame;
+    const auto hdma = bus.hdmaEnabled();
+    ctx.groupBox(a, "DMA & HDMA (Ch 0-7)");
+    std::vector<std::string> lines = {
+        "CH CTL B-BUS A-BUS   COUNT  EN LINE TABLE STATE",
+    };
+    for (int i = 0; i < 8; ++i) {
+        const auto& c = bus.dma(i);
+        const bool enabled = (hdma & (1u << i)) != 0;
+        const bool dma = (mask & (1u << i)) != 0;
+        const char* state = dma ? "DMA seen" : !enabled ? "Idle" : c.finished ? "Done" : c.do_transfer ? "HDMA xfer" : "HDMA hold";
+        lines.push_back(fmt(" %d  %02X  $21%02X %02X:%04X  %04X  %c   %02X %04X  %s",
+                            i, c.control, c.bbus, c.a_bank, c.a_addr, c.count, enabled ? 'Y' : '-', c.line, c.table, state));
+    }
+    lines.emplace_back("");
+    lines.push_back(fmt("DMA seen $%02X   HDMA enable $%02X", mask, hdma));
+    textLines({a.x + 10, a.y + 20, a.w - 20, a.h - 28}, lines);
+}
+
+void Visualizer::drawSilicon(const System& sys, Rect a) {
+    static const std::vector<std::string> chips = {
+        "5A22 (S-CPU 100-pin QFP)", "5C77 / 5C78 (S-PPU1 & S-PPU2)",
+        "S-SMP & S-DSP (Audio)", "Cartridge Edge (62-pin)",
+    };
+    silicon_chip = std::clamp(silicon_chip, 0, 3);
+    ctx.label({a.x, a.y, 44, 22}, "Chip:");
+    if (ctx.combo(ui::id("vis.silicon.chip"), {a.x + 44, a.y, 258, 22}, silicon_chip, chips)) {
+        silicon_scroll = 0;
+        silicon_pin = -1;
+    }
+    const bool ppu = silicon_chip == 1, audio = silicon_chip == 2, edge = silicon_chip == 3;
+    const auto& bus = sys.bus;
+    const auto& trace = bus.trace();
+    std::vector<SignalPin> pins;
+    const auto bit = [&](const char* name, bool level, bool known = true, bool active_low = false) {
+        pins.push_back({name, !known ? PinLevel::Unknown : level ? PinLevel::High :
+                        active_low ? PinLevel::Asserted : PinLevel::Low});
+    };
+    const auto bits = [&](const char* prefix, int width, uint32_t value, bool known) {
+        for (int i = 0; i < width; ++i) bit(fmt("%s%d", prefix, i).c_str(), (value >> i) & 1, known);
+    };
+    const auto clock = [&](const char* name) { pins.push_back({name, PinLevel::Clock}); };
+    const auto analog = [&](const char* name, double value, double full_scale, bool known = true) {
+        pins.push_back({name, known ? PinLevel::Analog : PinLevel::Unknown, value, full_scale});
+    };
+
+    std::string sample;
+    if (ppu) {
+        clock("MCLK");
+        bit("HBLANK", bus.hBlank());
+        bit("VBLANK", bus.vBlank());
+        bit("/RD", trace.ppu.write, trace.ppu.seen, true);
+        bit("/WR", !trace.ppu.write, trace.ppu.seen, true);
+        bit("/RESET", !trace.reset_seen, true, true);
+        const int y = sys.ppu.visibleLines() / 2;
+        const int x = PPU::kWidth / 2;
+        const auto index = y * PPU::kWidth + x;
+        const uint32_t pixel = sys.ppu.frame()[index];
+        const uint32_t raw = sys.ppu.rawFrame()[index];
+        analog("RGB_R", ((pixel >> 16) & 255) / 255.0, 0.70);
+        analog("RGB_G", ((pixel >> 8) & 255) / 255.0, 0.70);
+        analog("RGB_B", (pixel & 255) / 255.0, 0.70);
+        bits("PA", 8, trace.ppu.addr, trace.ppu.seen);
+        bits("D", 8, trace.ppu.data, trace.ppu.seen);
+        sample = fmt("Center pixel %d,%d  |  Brightness %u/15", x, y, (raw >> 16) & 15);
+    } else if (audio) {
+        clock("SMP CLK");
+        bit("/RESET", !trace.reset_seen, true, true);
+        int left = 0, right = 0;
+        const bool has_sample = sys.apu.recentStereoPeak(left, right);
+        analog("DAC_L", left / 32768.0, 1.0, has_sample);
+        analog("DAC_R", right / 32768.0, 1.0, has_sample);
+        bit("/RD", trace.apu.write, trace.apu.seen, true);
+        bit("/WR", !trace.apu.write, trace.apu.seen, true);
+        bits("D", 8, trace.apu.data, trace.apu.seen);
+        sample = has_sample ? "Stereo queue peaks, nominal 1.00 V full scale" : "No stereo queue sample available";
+    } else {
+        clock("MCLK");
+        bit("/RD", trace.last_write, trace.has_access, true);
+        bit("/WR", !trace.last_write, trace.has_access, true);
+        bit("/IRQ", !(bus.irqLine() || trace.irq_seen), true, true);
+        if (!edge) bit("/NMI", !trace.nmi_seen, true, true);
+        bit("/RESET", !trace.reset_seen, true, true);
+        if (!edge) {
+            bit("HBLANK", bus.hBlank());
+            bit("VBLANK", bus.vBlank());
+            bit("DMA_ACT", trace.dma_mask_frame != 0);
+            bit("FASTROM", bus.fastROM());
+        }
+        bits("A", 24, trace.last_addr, trace.has_access);
+        bits("D", 8, trace.last_data, trace.has_access);
+        if (!edge) bits("PA", 8, trace.last_b_addr, trace.has_b_access);
+        sample = trace.has_access ? fmt("A-Bus %s $%06X = $%02X  |  DMA $%02X",
+                                        trace.last_write ? "W" : "R", trace.last_addr, trace.last_data, trace.dma_mask_frame)
+                                  : "Waiting for bus activity";
+    }
+    bit("VCC", true);
+    bit("GND", false);
+
+    const int panel_y = a.y + 32;
+    const int panel_h = a.h - 58;
+    const int schematic_w = std::min(410, a.w / 2 - 3);
+    const Rect schematic{a.x, panel_y, schematic_w, panel_h};
+    ctx.groupBox(schematic, edge ? "Connector schematic" : "Package schematic");
+    const int size = std::min(schematic.w - 58, schematic.h - 88);
+    const Rect body{schematic.x + (schematic.w - size) / 2,
+                    schematic.y + (schematic.h - size - 34) / 2, size, size};
+    canvas.fill(body, 0xFF24272Du);
+    canvas.frame(body, 0xFF555E6Bu);
+    canvas.fill({body.x + 9, body.y + 9, 5, 5}, 0xFFAFB8C2u);
+    static constexpr const char* marks[] = {"5A22", "5C77 / 5C78", "S-SMP / S-DSP", "CARTRIDGE"};
+    canvas.textIn({body.x + 6, body.y + size / 2 - 20, size - 12, 22}, marks[silicon_chip], 0xFFD3D9DFu, FontId::Bold);
+    canvas.textIn({body.x + 6, body.y + size / 2 + 2, size - 12, 20}, "SUPER FAMICOM", 0xFF9CA7B2u, FontId::Mono);
+
+    const int per_side = edge ? 31 : silicon_chip == 0 ? 25 : 16;
+    const int sides = edge ? 2 : 4;
+    const int pitch = std::max(1, (size - 12) / per_side);
+    const int thickness = std::max(1, pitch - 2);
+    constexpr int length = 14;
+    int hovered = -1;
+    for (int side = 0; side < sides; ++side) {
+        for (int i = 0; i < per_side; ++i) {
+            const int n = side * per_side + i;
+            const int pos = (size - pitch * per_side) / 2 + i * pitch;
+            Rect lead;
+            switch (side) {
+            case 0: lead = {body.x + pos, body.y - length, thickness, length}; break;
+            case 1: lead = edge ? Rect{body.x + pos, body.y + size, thickness, length}
+                                : Rect{body.x + size, body.y + pos, length, thickness}; break;
+            case 2: lead = {body.x + size - pos - thickness, body.y + size, thickness, length}; break;
+            default: lead = {body.x - length, body.y + size - pos - thickness, length, thickness}; break;
+            }
+            const SignalPin* pin = n < (int)pins.size() ? &pins[n] : nullptr;
+            canvas.fill(lead, pin && pin->level != PinLevel::Analog ? pin->color() : 0xFF383C44u);
+            if (!pin) continue;
+            if (pin->level == PinLevel::Analog) {
+                Rect bar = lead;
+                if (lead.w == length) bar.w = (int)std::lround(pin->fraction * length);
+                else bar.h = (int)std::lround(pin->fraction * length);
+                canvas.fill(bar, pin->color());
+            }
+            if (!ctx.popupOpen() && ctx.hovered(lead)) {
+                hovered = n;
+                if (ctx.in.pressed) silicon_pin = n;
+            }
+            if (hovered == n || silicon_pin == n) canvas.frame(lead, 0xFFECEFF2u);
+        }
+    }
+    const int selected = hovered >= 0 ? hovered : silicon_pin;
+    const Rect selection{schematic.x + 10, schematic.y + schematic.h - 29, schematic.w - 20, 20};
+    canvas.textIn(selection, selected >= 0 ? pins[selected].readout() : "Hover or click a signal contact.",
+                  ctx.theme->text, selected >= 0 ? FontId::Mono : FontId::Regular, -1);
+
+    const Rect table{schematic.x + schematic.w + 8, panel_y, a.w - schematic.w - 8, panel_h};
+    ctx.groupBox(table, "Modeled signal levels");
+    canvas.textIn({table.x + 10, table.y + 16, table.w - 20, 18}, sample, ctx.theme->text, FontId::Regular, -1);
+    const auto chip_port = ppu ? trace.ppu : audio ? trace.apu :
+                           Bus::Trace::Port{trace.last_b_addr, trace.last_b_data, trace.last_b_write, trace.has_b_access};
+    const std::string bus_line = chip_port.seen ?
+        fmt("B-Bus %s $21%02X = $%02X  |  H %d  V %d", chip_port.write ? "W" : "R",
+            chip_port.addr, chip_port.data, bus.hClock(), bus.vLine()) :
+        fmt("H %d  V %d", bus.hClock(), bus.vLine());
+    canvas.textIn({table.x + 10, table.y + 34, table.w - 20, 18}, bus_line, ctx.theme->text, FontId::Regular, -1);
+
+    const int row_h = ui::Canvas::lineHeight(FontId::Mono);
+    const int rows = std::max(1, (table.h - 66) / row_h);
+    const int columns = table.w >= 475 ? 2 : 1;
+    const int col_w = (table.w - 40) / columns;
+    const int scroll_max = std::max(0, (int)pins.size() - rows * columns);
+    if (ctx.hovered(table) && !ctx.popupOpen()) silicon_scroll -= ctx.in.wheel * 3;
+    silicon_scroll = std::clamp(silicon_scroll, 0, scroll_max);
+    if (scroll_max) ctx.scrollbar(ui::id("vis.silicon.scroll"), {table.x + table.w - 21, table.y + 55, 14, rows * row_h},
+                                 silicon_scroll, rows * columns, (int)pins.size());
+    for (int col = 0; col < columns; ++col) {
+        std::vector<std::string> lines;
+        const int left = table.x + 10 + col * col_w;
+        for (int row = 0; row < rows; ++row) {
+            const int i = silicon_scroll + col * rows + row;
+            if (i >= (int)pins.size()) break;
+            canvas.fill({left, table.y + 56 + row * row_h, 7, 8}, pins[i].color());
+            lines.push_back(pins[i].readout());
+        }
+        textLines({left + 12, table.y + 53, col_w - 12, rows * row_h}, lines);
+    }
+    ctx.label({a.x, a.y + a.h - 22, a.w, 20},
+              "Schematic positions only. Voltages are modeled, not measured; bus and pulse states are sampled.");
 }

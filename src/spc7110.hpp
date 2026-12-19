@@ -10,14 +10,17 @@ class State;
 // at a time: a command (3 write, C read), a register index, then data.
 class RTC4513 {
 public:
+    RTC4513();
     void reset();
+    void run(int64_t master_clocks);
     void serialize(State& s);
+    void serializeClock(State& s);
     void select(bool on);
     uint8_t read();
     void write(uint8_t value);
 
     int64_t offset() const { return offset_seconds; }
-    void setOffset(int64_t seconds) { offset_seconds = seconds; }
+    void setOffset(int64_t seconds);
     // the battery keeps the control registers too: D, E, F and the weekday
     std::array<uint8_t, 4> settings() const { return {{regs[13], regs[14], regs[15], (uint8_t)week_shift}}; }
     void restoreSettings(const uint8_t* bytes);
@@ -28,6 +31,8 @@ private:
     uint8_t index = 0;
     std::array<uint8_t, 16> regs{};
     int64_t offset_seconds = 0;
+    int64_t sim_seconds = 0;
+    int64_t sim_clocks = 0;
     int8_t week_shift = 0;          // the game's weekday numbering against ours
     bool writing = false;
     bool wrote_time = false;
@@ -60,6 +65,7 @@ private:
     const bool has_rtc;
     RTC4513 clock;
     std::size_t data_size = 0;
+    std::size_t data_mask = 0;
 
     // $4800-$480C
     uint32_t dir_base = 0;

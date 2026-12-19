@@ -1,5 +1,6 @@
 // The serial protocols of the things that plug into the controller ports.
 
+#include "../src/rewind.hpp"
 #include "../src/system.hpp"
 
 #include <cstdio>
@@ -27,9 +28,143 @@ void strobe(Bus& bus) {
     bus.write(0x4016, 0);
 }
 
+void testCounterLatch() {
+    System sys;
+    Bus& bus = sys.bus;
+    const auto readCounter = [&](uint32_t reg) {
+        const int low = bus.read(reg);
+        return low | ((bus.read(reg) & 1) << 8);
+    };
+    bus.advance(80);
+    bus.write(0x4201, 0x00);
+    expect(readCounter(0x213C) == 20 && readCounter(0x213D) == 0,
+           "WRIO falling edge latches H/V");
+
+    bus.advance(1364);
+    bus.write(0x000000, 0xA5);
+    expect(bus.read(0x2137) == 0xA5, "SLHV returns CPU open bus with WRIO low");
+    expect(readCounter(0x213C) == 20 && readCounter(0x213D) == 0,
+           "SLHV preserves both counters while WRIO is low");
+
+    bus.write(0x4201, 0x80);
+    expect(readCounter(0x213C) == 20 && readCounter(0x213D) == 0,
+           "WRIO rising edge does not latch H/V");
+    bus.write(0x000000, 0x5A);
+    expect(bus.read(0x2137) == 0x5A, "SLHV returns CPU open bus with WRIO high");
+    expect(readCounter(0x213C) == bus.hClock() / 4 && readCounter(0x213D) == 1,
+           "SLHV latches both counters while WRIO is high");
+}
+
+void testAutoJoyTiming() {
+    System sys;
+    Bus& bus = sys.bus;
+    const auto reach = [&](int line, int clock) {
+        while (bus.vLine() < line || (bus.vLine() == line && bus.hClock() < clock)) bus.advance(1);
+    };
+    const auto busy = [&] { return (bus.read(0x4212) & 1) != 0; };
+    const auto joy = [&](int port) {
+        const int low = bus.read(0x4218 + 2 * port);
+        return low | (bus.read(0x4219 + 2 * port) << 8);
+    };
+    bus.setPads(0x8C30, 0x4000);
+    bus.write(0x4200, 1);
+    reach(225, 0);
+    expect((bus.read(0x4212) & 0x81) == 0x80, "auto-joy: VBlank starts before polling");
+    reach(225, 299);
+    expect(!busy(), "auto-joy: idle before the first divider edge");
+    reach(225, 300);
+    expect(busy(), "auto-joy: polling begins on the first in-window divider edge");
+    bus.write(0x4016, 0);
+    expect(readBits(bus, 0, 2) == 3, "auto-joy: CPU cannot release the automatic latch");
+    reach(225, 600);
+    expect(joy(0) == 0 && joy(1) == 0, "auto-joy: sampling precedes publishing the first bit");
+    const auto state = sys.saveState();
+    reach(228, 432);
+    sys.restoreState(state);
+    reach(225, 684);
+    expect(joy(0) == 1 && joy(1) == 0, "auto-joy: restore retains and publishes the sampled bit");
+    reach(228, 431);
+    expect(busy() && joy(0) == (0x8C30 >> 1), "auto-joy: busy through the final sample");
+    reach(228, 432);
+    expect(!busy() && joy(0) == 0x8C30 && joy(1) == 0x4000,
+           "auto-joy: busy clears when the last bit is published after 4224 clocks");
+
+    bus.reset();
+    bus.setPads(0xB000, 0);
+    bus.write(0x4200, 1);
+    reach(225, 684);
+    bus.write(0x4200, 0);
+    expect(!busy(), "auto-joy: disabling polling immediately suppresses busy");
+    reach(225, 813);
+    bus.write(0x4200, 1);
+    reach(228, 433);
+    expect(!busy() && joy(0) == 1, "auto-joy: re-enabling after cancellation does not restart the poll");
+
+    bus.reset();
+    bus.setPads(0xB000, 0);
+    bus.write(0x4200, 1);
+    reach(225, 700);
+    bus.write(0x4200, 0);
+    reach(225, 710);
+    bus.write(0x4200, 1);
+    expect(!busy(), "auto-joy: disabling between edges cancels immediately");
+    reach(228, 433);
+    expect(joy(0) == 1, "auto-joy: cancellation between edges preserves the partial result");
+}
+
+void testAutoJoyRewind() {
+    System sys;
+    Bus& bus = sys.bus;
+    Rewind rewind;
+    bus.write(0x4200, 1);
+    rewind.push(sys.saveState());
+    bus.advance(1);
+    const auto idle = sys.saveState();
+    rewind.push(idle);
+    while (bus.vLine() < 225 || bus.hClock() < 300) bus.advance(1);
+    expect((bus.read(0x4212) & 1) != 0, "auto-joy: rewind fixture reaches an active poll");
+    rewind.push(sys.saveState());
+    std::vector<uint8_t> previous;
+    expect(rewind.count() == 3 && rewind.pop(previous) && previous == idle,
+           "auto-joy: in-flight checkpoint does not discard rewind history");
+}
+
+void testAutoJoyLatchWindow() {
+    System sys;
+    Bus& bus = sys.bus;
+    const auto reach = [&](int clock) {
+        while (bus.vLine() < 225 || bus.hClock() < clock) bus.advance(1);
+    };
+    bus.setPads(0x8000, 0);
+    bus.write(0x4200, 1);
+    reach(350);
+    bus.write(0x4200, 0);
+    expect(readBits(bus, 0, 2) == 2, "auto-joy: clearing enable releases the automatic latch immediately");
+    bus.write(0x4016, 0);
+    expect(readBits(bus, 0, 1) == 0, "auto-joy: $4016 cannot reassert the disabled automatic latch");
+    reach(360);
+    bus.write(0x4200, 1);
+    expect(readBits(bus, 0, 2) == 3, "auto-joy: re-enabling within the latch window latches again");
+    reach(428);
+    expect(readBits(bus, 0, 2) == 2, "auto-joy: the second divider edge releases the latch");
+
+    bus.reset();
+    bus.setPads(0, 0);
+    strobe(bus);
+    bus.setPads(0x8000, 0);
+    reach(350);
+    bus.write(0x4200, 1);
+    expect(!(bus.read(0x4212) & 1) && readBits(bus, 0, 2) == 0,
+           "auto-joy: enabling after a disabled start does not start a poll");
+}
+
 } // namespace
 
 int main() {
+    testCounterLatch();
+    testAutoJoyTiming();
+    testAutoJoyRewind();
+    testAutoJoyLatchWindow();
     System sys;
     Bus& bus = sys.bus;
     bus.reset();
@@ -141,6 +276,28 @@ int main() {
     const int h = hl | hh << 8, v = vl | vh << 8;
     expect(h == 120 + 40 && v == 101, "scope latches the counters where it points");
     expect(((machine.bus.read(0x421B) >> 6) & 1) == 1, "auto-read sees the cursor button");
+
+    // single-shot fire must latch on the same frame it is pressed, not report offscreen
+    machine.powerCycle();
+    machine.bus.port(1).setDevice(Device::SuperScope);
+    machine.bus.setInput(1, PortInput{});
+    machine.runFrame();
+    while (machine.bus.vLine() != 0) machine.bus.advance(4);
+    machine.bus.read(0x213F);
+    PortInput shot;
+    shot.buttons = PortInput::ScopeFire;
+    shot.x = 140;
+    shot.y = 90;
+    machine.bus.setInput(1, shot);
+    machine.runFrame();
+    const uint8_t stat = machine.bus.read(0x213F);
+    const uint16_t shl = machine.bus.read(0x213C), shh = machine.bus.read(0x213C) & 1;
+    const uint16_t svl = machine.bus.read(0x213D), svh = machine.bus.read(0x213D) & 1;
+    while (machine.bus.vLine() < 229) machine.bus.advance(4);
+    const uint8_t sbits = machine.bus.read(0x421B);
+    expect((stat & 0x40) != 0, "scope: single-shot fire latches PPU counters on the press frame");
+    expect((shl | shh << 8) == 140 + 40 && (svl | svh << 8) == 91, "scope: single-shot fire latches aim coords");
+    expect((sbits & 0x80) != 0 && (sbits & 0x02) == 0, "scope: single-shot fire reports on-screen");
 
     if (failures) return 1;
     std::printf("controller_test: ok\n");

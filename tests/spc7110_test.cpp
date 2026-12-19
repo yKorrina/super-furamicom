@@ -39,6 +39,18 @@ uint8_t rd(SPC7110& c, uint32_t a) {
 } // namespace
 
 int main() {
+    {
+        RTC4513 clock;
+        State bad;
+        bad.tag("RCLK");
+        int64_t time = 0, clocks = 21477272;
+        bad.all(time, clocks);
+        const auto bytes = bad.data();
+        State input(bytes);
+        clock.serializeClock(input);
+        expect(!input.finished(), "RTC4513 rejects a clock remainder of one second");
+    }
+
     // a cartridge: 1 MB program ROM, then data ROM with a directory at $0000
     // and the three packed streams behind it
     std::vector<uint8_t> rom(0x300000, 0), sram(0x2000, 0);
@@ -93,6 +105,7 @@ int main() {
     expect(load.finished() && first == second && first == std::string(kPlain + 20), "state mid-stream");
 
     // the data port: plain stepping, stepping by $4816, and pointer + adjust
+    chip.write(0x004834, 0x01);
     chip.write(0x004811, 0x10);
     chip.write(0x004812, 0x00);
     chip.write(0x004813, 0x10);
@@ -143,6 +156,32 @@ int main() {
     chip.write(0x306001, 0x42);
     expect(rd(chip, 0x006001) == 0x42 && sram[1] == 0x42, "SRAM on");
 
+    {
+        std::vector<uint8_t> image(0x400000, 0);
+        image[0x100000] = 0x11;
+        image[0x200000] = 0x22;
+        image[0x300000] = 0x33;
+        SPC7110 mapper(image, sram, false);
+        mapper.write(0x004831, 0x01);
+        expect(rd(mapper, 0xD00000) == 0x11, "1 MiB data window at reset");
+        mapper.write(0x004834, 0x01);
+        expect(rd(mapper, 0xD00000) == 0x22, "2 MiB data window exposes the second megabyte");
+
+        mapper.write(0x004834, 0x02);
+        mapper.write(0x004831, 0x03);
+        expect(rd(mapper, 0xD00000) == 0x33, "3 MiB data ROM mirrors its last megabyte in a 4 MiB window");
+        mapper.write(0x004831, 0x04);
+        expect(rd(mapper, 0xD00000) == 0x00, "4 MiB data window does not select addresses with bit 22 set");
+        mapper.write(0x004834, 0x03);
+        expect(rd(mapper, 0xD00000) == 0x11, "8 MiB data window selects addresses with bit 22 set");
+
+        mapper.write(0x004834, 0x00);
+        mapper.write(0x004811, 0x00);
+        mapper.write(0x004812, 0x00);
+        mapper.write(0x004813, 0x10);
+        expect(rd(mapper, 0x004810) == 0x11, "data port uses the same size window");
+    }
+
     // RTC: write a date, read it back
     RTC4513* clock = chip.rtc();
     expect(clock != nullptr, "RTC present");
@@ -162,6 +201,40 @@ int main() {
     expect(got[0] == 9 && got[1] == 5 && got[2] == 3 && got[3] == 2 && got[4] == 1 && got[5] == 3 && got[6] == 2 && got[7] == 1 && got[8] == 5 &&
                got[9] == 9 && got[10] == 3,
            "RTC keeps the date it was given");
+
+    // Emulated time advances RTC4513 deterministically (45s + 15s = next minute/day/year roll)
+    {
+        State s0;
+        clock->serialize(s0);
+        clock->serializeClock(s0);
+        clock->run(21477272ll * 2);  // +2 seconds: 23:59:45 -> 23:59:47
+        chip.write(0x004840, 0x01);
+        chip.write(0x004841, 0x0C);
+        chip.write(0x004841, 0x00);
+        const uint8_t s_lo = rd(chip, 0x004841);
+        const uint8_t s_hi = rd(chip, 0x004841);
+        chip.write(0x004840, 0x00);
+        expect(s_lo == 7 && s_hi == 4, "RTC4513 advances from emulated clocks");
+
+        const auto bytes0 = s0.data();
+        State load0(bytes0);
+        clock->serialize(load0);
+        clock->serializeClock(load0);
+        chip.write(0x004840, 0x01);
+        chip.write(0x004841, 0x0C);
+        chip.write(0x004841, 0x00);
+        const uint8_t r_lo = rd(chip, 0x004841);
+        const uint8_t r_hi = rd(chip, 0x004841);
+        chip.write(0x004840, 0x00);
+        expect(r_lo == 5 && r_hi == 4, "RTC4513 save state restores emulated time");
+
+        clock->run(21477272 + 1);
+        State before, after;
+        clock->serializeClock(before);
+        chip.reset();
+        clock->serializeClock(after);
+        expect(before.data() == after.data(), "SPC7110 reset preserves RTC time and fractional clocks");
+    }
 
     // the whole machine: a HiROM program that DMAs the mode 2 stream from
     // $4800 into WRAM and copies the mode 1 stream out of bank $50 by hand

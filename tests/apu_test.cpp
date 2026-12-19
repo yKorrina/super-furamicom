@@ -3,6 +3,7 @@
 // timers count.
 #include "../src/apu.hpp"
 
+#include <array>
 #include <cstdio>
 #include <functional>
 #include <vector>
@@ -41,7 +42,73 @@ static void upload(APU& apu, uint16_t dest, const std::vector<uint8_t>& data, ui
     waitFor(apu, [&] { return apu.readPort(0) == (uint8_t)(index + 2); });
 }
 
+static void testVoiceMixGain() {
+    std::array<uint8_t, 0x10000> ram{};
+    DSP dsp;
+    dsp.attachRAM(ram.data());
+    dsp.reset();
+    dsp.write(0x00, 0xC0); // voice volume: left -64
+    dsp.write(0x01, 0x20); // right +32
+    dsp.write(0x07, 0x40); // direct GAIN: half envelope
+    dsp.write(0x0C, 0x80); // main volume: left -128
+    dsp.write(0x1C, 0x40); // right +64
+    dsp.write(0x3D, 0x01); // voice 0 uses noise
+    dsp.write(0x4D, 0x01); // voice 0 feeds echo
+    dsp.write(0x6D, 0x20); // echo writes at $2000
+    dsp.write(0x6C, 0x00); // noise rate zero holds the initial sample
+    dsp.write(0x4C, 0x01); // key on voice 0
+
+    int16_t left = 0, right = 0;
+    for (int i = 0; i < 12; ++i) dsp.sample(left, right);
+    const int16_t echo_left = (int16_t)(ram[0x2000] | (ram[0x2001] << 8));
+    const int16_t echo_right = (int16_t)(ram[0x2002] | (ram[0x2003] << 8));
+    CHECK(dsp.voiceInfo(0).output == -16384, "unexpected voice output: %d", dsp.voiceInfo(0).output);
+    CHECK(left == -8192 && right == -2048, "mixed sample: %d, %d", left, right);
+    CHECK(echo_left == 8192 && echo_right == -4096, "echo input: %d, %d", echo_left, echo_right);
+}
+
+static void testTimerRetarget() {
+    for (uint8_t target : {1, 0}) {
+        APU apu;
+        std::vector<uint8_t> program{
+            0x8F, 0x20, 0xFC,       // MOV $FC,#$20
+            0x8F, 0x84, 0xF1,       // MOV $F1,#$84: enable timer 2
+        };
+        program.insert(program.end(), 32, 0x00); // four divider ticks, past the new target
+        program.insert(program.end(), {0x8F, target, 0xFC}); // MOV $FC,#target
+        program.insert(program.end(), 16, 0x00); // two more divider ticks
+        const uint8_t finish[] = {
+            0xFA, 0xFF, 0xF5,       // MOV $F5,$FF: capture the early count
+            0xE4, 0xFF,             // MOV A,$FF
+            0xF0, 0xFC,             // BEQ: wait for the next count
+            0xC4, 0xF6,             // MOV $F6,A
+            0x8F, 0x55, 0xF4,       // MOV $F4,#$55: signal done
+            0x2F, 0xFE,             // BRA $
+        };
+        program.insert(program.end(), finish, finish + sizeof finish);
+        upload(apu, 0x0200, program, 0x0200);
+        CHECK(waitFor(apu, [&] { return apu.readPort(0) == 0x55; }, 1000),
+              "timer 2 did not reach target %u after wrapping", target);
+        CHECK(apu.readPort(1) == 0 && apu.readPort(2) == 1, "timer 2 target %u: early count %u, late count %u",
+              target, apu.readPort(1), apu.readPort(2));
+    }
+}
+
+static void testSampleClock() {
+    for (bool pal : {false, true}) {
+        APU apu;
+        apu.setPAL(pal);
+        apu.addMasterClocks(pal ? 21281370 : 21477272);
+        apu.sync();
+        CHECK(apu.samplesMade() == 32040, "%s: made %llu samples in one second",
+              pal ? "PAL" : "NTSC", (unsigned long long)apu.samplesMade());
+    }
+}
+
 int main() {
+    testSampleClock();
+    testVoiceMixGain();
+    testTimerRetarget();
     APU apu;
     // program at $0200, directory at $0300, BRR sample at $0400 -> one upload of $0200-$0408
     std::vector<uint8_t> image(0x209, 0);

@@ -7,6 +7,7 @@
 #include "necdsp.hpp"
 #include "sa1.hpp"
 #include "sdd1.hpp"
+#include "bsx.hpp"
 #include "cx4.hpp"
 #include "spc7110.hpp"
 #include "srtc.hpp"
@@ -133,7 +134,19 @@ bool Cartridge::load(const std::string& path, std::string& error) {
     std::vector<uint8_t> image((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if ((image.size() & 0x3FF) == 0x200 && isSufamiGame(std::vector<uint8_t>(image.begin() + 0x200, image.end())))
         image.erase(image.begin(), image.begin() + 0x200);
-    if (isSufamiGame(image)) {
+    std::string ext = std::filesystem::path(path).extension().string();
+    for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+    if (ext == ".bs") {
+        const std::size_t cut = path.find_last_of("/\\");
+        std::vector<std::string> folders = {cut == std::string::npos ? std::string() : path.substr(0, cut + 1)};
+        for (const auto& f : firmwareFolders()) folders.push_back(f);
+        std::vector<uint8_t> bios = findBsxBios(folders);
+        if (bios.empty()) {
+            error = "This Satellaview game needs the BS-X BIOS. Put it in the firmware folder or next to the game.";
+            return false;
+        }
+        if (!loadBsx(std::move(bios), std::move(image), error)) return false;
+    } else if (isSufamiGame(image)) {
         // a mini cartridge on its own: it needs the adaptor's BIOS
         const std::size_t cut = path.find_last_of("/\\");
         std::vector<std::string> folders = {cut == std::string::npos ? std::string() : path.substr(0, cut + 1)};
@@ -157,7 +170,12 @@ bool Cartridge::load(const std::string& path, std::string& error) {
 
 bool Cartridge::loadFromMemory(std::vector<uint8_t> image, std::string& error) {
     // Sufami Turbo images that carry the BIOS (and its mirrors) in front of the game
-    if (isSufamiBios(image) && image.size() >= 0x140000) {
+    bool had_copier = false;
+    if ((image.size() & 0x3FF) == 0x200) {               // 512-byte copier header
+        image.erase(image.begin(), image.begin() + 0x200);
+        had_copier = true;
+    }
+    if (isSufamiBios(image) && image.size() >= 0x108000) {
         std::vector<uint8_t> game(image.begin() + 0x100000, image.begin() + (std::ptrdiff_t)std::min<std::size_t>(image.size(), 0x200000));
         if (isSufamiGame(game)) {
             image.resize(0x40000);
@@ -165,12 +183,10 @@ bool Cartridge::loadFromMemory(std::vector<uint8_t> image, std::string& error) {
         }
     }
     meta = Info{};
+    meta.copier_header = had_copier;
     msu.reset();
     slot_a.clear();
-    if ((image.size() & 0x3FF) == 0x200) {               // 512-byte copier header
-        image.erase(image.begin(), image.begin() + 0x200);
-        meta.copier_header = true;
-    }
+    bsx_flash.clear();
     if (image.size() < 0x8000) {
         error = "file is too small to be a SNES ROM";
         return false;
@@ -208,12 +224,80 @@ std::vector<uint8_t> Cartridge::findSufamiBios(const std::vector<std::string>& f
 
 bool Cartridge::isSufamiBios(const std::vector<uint8_t>& image) {
     static const char kTitle[] = "ADD-ON BASE CASSET";
-    return image.size() >= 0x8000 && std::equal(kTitle, kTitle + 18, image.begin() + 0x7FC0);
+    static const char kBackup[] = "BANDAI SFC-ADX\0\0SFC-ADX BACKUP";
+    if (image.size() < 0x8000) return false;
+    return std::equal(kTitle, kTitle + 18, image.begin() + 0x7FC0) ||
+           std::equal(kBackup, kBackup + 30, image.begin());
 }
 
 bool Cartridge::isSufamiGame(const std::vector<uint8_t>& image) {
     static const char kId[] = "BANDAI SFC-ADX";
     return image.size() >= 0x8000 && std::equal(kId, kId + 14, image.begin()) && !isSufamiBios(image);
+}
+
+bool Cartridge::isBsxBios(const std::vector<uint8_t>& image) {
+    if (image.size() < 0x10000) return false;
+    const uint8_t* h = &image[kLoROMHeader];
+    if ((h[0x16] >> 4) != 0x0E) return false;
+    std::string title(reinterpret_cast<const char*>(h), 21);
+    return upperTitle(title).find("BS-X") != std::string::npos;
+}
+
+std::vector<uint8_t> Cartridge::findBsxBios(const std::vector<std::string>& folders) {
+    namespace fs = std::filesystem;
+    for (const auto& folder : folders) {
+        std::error_code ec;
+        for (fs::directory_iterator it(folder.empty() ? "." : folder, ec), end; it != end && !ec; it.increment(ec)) {
+            const auto size = it->is_regular_file(ec) ? it->file_size(ec) : 0;
+            if (size != 0x100000 && size != 0x100200) continue;
+            std::vector<uint8_t> image = readWhole(it->path().string());
+            if (image.size() == 0x100200) image.erase(image.begin(), image.begin() + 0x200);
+            if (isBsxBios(image)) return image;
+        }
+    }
+    return {};
+}
+
+std::string bsxTitle(const std::vector<uint8_t>& flash) {
+    for (std::size_t at : {kLoROMHeader, kHiROMHeader}) {
+        if (at + 0x40 > flash.size()) continue;
+        const uint8_t* h = &flash[at];
+        if (h[0x1A] == 0x33 || h[0x15] == 0x20 || h[0x15] == 0x21 || h[0x15] == 0x30 || h[0x15] == 0x31) {
+            std::string t(reinterpret_cast<const char*>(h), 16);
+            for (char& ch : t) if ((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7E) ch = ' ';
+            while (!t.empty() && t.back() == ' ') t.pop_back();
+            if (!t.empty()) return t;
+        }
+    }
+    return {};
+}
+
+bool Cartridge::loadBsx(std::vector<uint8_t> bios, std::vector<uint8_t> flash, std::string& error) {
+    if ((bios.size() & 0x3FF) == 0x200) bios.erase(bios.begin(), bios.begin() + 0x200);
+    if ((flash.size() & 0x3FF) == 0x200) flash.erase(flash.begin(), flash.begin() + 0x200);
+    if (!isBsxBios(bios)) {
+        error = "not a BS-X BIOS image";
+        return false;
+    }
+    meta = Info{};
+    msu.reset();
+    slot_a.clear();
+    appended_firmware.clear();
+    rom = std::move(bios);
+    bsx_flash = std::move(flash);
+    parseHeader();
+    meta.mapper = Mapper::BSX;
+    meta.chip = Chip::BSX;
+    meta.ram_size = 32 * 1024;
+    meta.battery = true;
+    if (!bsx_flash.empty()) {
+        const std::string t = bsxTitle(bsx_flash);
+        if (!t.empty()) meta.title = t;
+        meta.rom_size = bsx_flash.size();
+    }
+    setUpBoard();
+    reset();
+    return true;
 }
 
 namespace {
@@ -265,6 +349,10 @@ bool Cartridge::probe(const std::string& path, Info& out) {
         c.rom.erase(c.rom.begin(), c.rom.begin() + 0x200);
         c.meta.copier_header = true;
     }
+    if (isSufamiBios(c.rom) && c.rom.size() >= 0x108000) {
+        std::vector<uint8_t> game(c.rom.begin() + 0x100000, c.rom.begin() + (std::ptrdiff_t)std::min<std::size_t>(c.rom.size(), 0x200000));
+        if (isSufamiGame(game)) c.rom = std::move(game);
+    }
     if (isSufamiGame(c.rom)) {
         out = Info{};
         out.title = sufamiTitle(c.rom);
@@ -272,6 +360,19 @@ bool Cartridge::probe(const std::string& path, Info& out) {
         out.rom_size = c.rom.size();
         out.ram_size = (std::size_t)c.rom[0x37] * 2048;
         out.battery = out.ram_size > 0;
+        out.checksum_ok = true;
+        return true;
+    }
+    std::string ext = std::filesystem::path(path).extension().string();
+    for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+    if (ext == ".bs") {
+        out = Info{};
+        out.title = bsxTitle(c.rom);
+        out.mapper = Mapper::BSX;
+        out.chip = Chip::BSX;
+        out.rom_size = c.rom.size();
+        out.ram_size = 32 * 1024;
+        out.battery = true;
         out.checksum_ok = true;
         return true;
     }
@@ -410,10 +511,16 @@ void Cartridge::parseHeader() {
         meta.battery = true;
     }
     if (meta.chip == Chip::OBC1 && meta.ram_size < 8 * 1024) meta.ram_size = 8 * 1024;
+    if (meta.chip == Chip::BSX) {
+        meta.mapper = Mapper::BSX;
+        meta.ram_size = 32 * 1024;
+        meta.battery = true;
+    }
     if (meta.chip == Chip::SPC7110) {
         meta.mapper = Mapper::HiROM;
         if (meta.ram_size < 8 * 1024) meta.ram_size = 8 * 1024;
     }
+    if (rom.size() == 0x40000 && isSufamiBios(rom)) meta.mapper = Mapper::SufamiTurbo;
 }
 
 void Cartridge::setUpBoard() {
@@ -426,6 +533,7 @@ void Cartridge::setUpBoard() {
     rtc.reset();
     spc.reset();
     cx4.reset();
+    bsx.reset();
     obc1.fill(0);
     missing.clear();
     dsp_high_banks = meta.mapper == Mapper::LoROM && rom.size() > 0x100000;
@@ -456,22 +564,30 @@ void Cartridge::setUpBoard() {
         break;
     }
     case Chip::CX4: cx4 = std::make_unique<Cx4>(rom); break;
+    case Chip::BSX: bsx = std::make_unique<BSX>(rom, sram, bsx_flash); break;
     case Chip::None: case Chip::OBC1: break;
     default: missing = std::string("The ") + chipName(meta.chip) + " chip in this cartridge isn't emulated yet."; break;
     }
 }
 
-std::string Cartridge::mapperName() const {
+std::string Cartridge::mapperLabel(const Info& info) {
     std::string name;
-    switch (meta.mapper) {
+    switch (info.mapper) {
     case Mapper::LoROM: name = "LoROM"; break;
     case Mapper::HiROM: name = "HiROM"; break;
     case Mapper::ExHiROM: name = "ExHiROM"; break;
     case Mapper::SuperFX: name = "SuperFX"; break;
     case Mapper::SA1: name = "SA-1"; break;
     case Mapper::SufamiTurbo: name = "Sufami Turbo"; break;
+    case Mapper::BSX: name = "BS-X"; break;
     }
-    if (meta.chip != Chip::None) name += std::string(" + ") + chipName(meta.chip);
+    if (info.chip != Chip::None && !(info.mapper == Mapper::BSX && info.chip == Chip::BSX))
+        name += std::string(" + ") + chipName(info.chip);
+    return name;
+}
+
+std::string Cartridge::mapperName() const {
+    std::string name = mapperLabel(meta);
     if (msu) name += " + MSU-1";
     return name;
 }
@@ -486,12 +602,20 @@ void Cartridge::reset() {
     if (rtc) rtc->reset();
     if (spc) spc->reset();
     if (cx4) cx4->reset();
+    if (bsx) bsx->reset();
+}
+
+bool Cartridge::clocked() const {
+    return gsu || sa1chip || nec || bsx || rtc || (spc && spc->rtc());
 }
 
 void Cartridge::run(int64_t master_clocks) {
     if (gsu) gsu->run(master_clocks);
     if (sa1chip) sa1chip->run(master_clocks);
     if (nec) nec->run(master_clocks);
+    if (bsx) bsx->run(master_clocks);
+    if (rtc) rtc->run(master_clocks);
+    if (spc && spc->rtc()) spc->rtc()->run(master_clocks);
 }
 
 void Cartridge::dmaBegin(int channel, uint32_t source) {
@@ -598,11 +722,15 @@ bool Cartridge::read(uint32_t address, uint8_t& value) {
     if (msu && !(bank & 0x40) && (a & 0xFFF8) == 0x2000) { value = msu->read(a); return true; }
     if (sa1chip) return sa1chip->snesRead(address, value);
     if (spc) return spc->read(address, value);
+    if (bsx) return bsx->read(address, value);
     if ((dsp || nec) && dspAccess(bank, a, false, value)) return true;
     if (rtc && !(bank & 0x40) && a == 0x2800) { value = (uint8_t)((value & 0xF0) | rtc->read()); return true; }
     if (sdd1) {
         if (!(bank & 0x40) && sdd1->readIO(a, value)) return true;
-        if (bank >= 0xC0) { value = sdd1->romRead(address); return true; }
+        if (bank >= 0xC0 || (!(bank & 0x40) && a >= 0x8000)) {
+            value = sdd1->romRead(address);
+            return true;
+        }
     }
     if (meta.chip == Chip::OBC1 && b < 0x40 && a >= 0x6000 && a < 0x8000) return obc1Access(a, false, value);
     if (cx4 && b < 0x40 && a >= 0x6000 && a < 0x8000) { value = cx4->read(a); return true; }
@@ -681,6 +809,7 @@ bool Cartridge::write(uint32_t address, uint8_t value) {
     if (msu && !(bank & 0x40) && (a & 0xFFF8) == 0x2000) { msu->write(a, value); return true; }
     if (sa1chip) return sa1chip->snesWrite(address, value);
     if (spc) return spc->write(address, value);
+    if (bsx) return bsx->write(address, value);
     if ((dsp || nec) && dspAccess(bank, a, true, value)) return true;
     if (rtc && !(bank & 0x40) && a == 0x2801) { rtc->write(value); return true; }
     if (sdd1 && !(bank & 0x40) && sdd1->writeIO(a, value)) return true;
@@ -715,6 +844,14 @@ bool Cartridge::write(uint32_t address, uint8_t value) {
     }
 }
 
+bool Cartridge::readB(uint8_t reg, uint8_t& value) {
+    return bsx && bsx->readB(reg, value);
+}
+
+bool Cartridge::writeB(uint8_t reg, uint8_t value) {
+    return bsx && bsx->writeB(reg, value);
+}
+
 bool Cartridge::loadSave(const std::string& path) {
     if (sram.empty()) return false;
     std::ifstream in(path, std::ios::binary);
@@ -726,6 +863,7 @@ bool Cartridge::loadSave(const std::string& path) {
         int64_t offset = 0;
         for (int i = 0; i < 8; ++i) offset |= (int64_t)data[sram.size() + i] << (i * 8);
         if (rtc) rtc->setOffset(offset);
+        if (bsx) bsx->setClockOffset(offset);
         if (spc && spc->rtc()) {
             spc->rtc()->setOffset(offset);
             if (data.size() >= sram.size() + 12) spc->rtc()->restoreSettings(&data[sram.size() + 8]);
@@ -736,6 +874,7 @@ bool Cartridge::loadSave(const std::string& path) {
 
 int64_t Cartridge::clockOffset() const {
     if (rtc) return rtc->offset();
+    if (bsx) return bsx->clockOffset();
     if (spc && spc->rtc()) return spc->rtc()->offset();
     return 0;
 }
@@ -747,7 +886,7 @@ bool Cartridge::writeSave(const std::string& path) const {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
         out.write(reinterpret_cast<const char*>(sram.data()), (std::streamsize)sram.size());
-        if (rtc || (spc && spc->rtc())) {
+        if (rtc || bsx || (spc && spc->rtc())) {
             const int64_t offset = clockOffset();
             uint8_t clock[8];
             for (int i = 0; i < 8; ++i) clock[i] = (uint8_t)(offset >> (i * 8));
@@ -763,6 +902,38 @@ bool Cartridge::writeSave(const std::string& path) const {
     return std::rename(temp.c_str(), path.c_str()) == 0;
 }
 
+const std::vector<uint8_t>& Cartridge::flashData() const {
+    static const std::vector<uint8_t> empty;
+    return bsx ? bsx->flashData() : empty;
+}
+
+void Cartridge::loadFlashSave(const std::string& path) {
+    if (!bsx || !bsx->hasFlash()) return;
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const auto size = (std::streamsize)bsx->flashData().size();
+    if (!in || in.tellg() != size) return;
+    std::vector<uint8_t> data((std::size_t)size);
+    in.seekg(0);
+    if (in.read(reinterpret_cast<char*>(data.data()), size)) bsx->restoreFlash(data);
+}
+
+bool Cartridge::writeFlashSave(const std::string& path) const {
+    if (!bsx || !bsx->hasFlash()) return false;
+    const std::string temp = path + ".tmp";
+    const auto& data = bsx->flashData();
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)data.size());
+    out.close();
+    std::error_code ec;
+    if (out) {
+        std::filesystem::rename(temp, path, ec);
+        if (!ec) return true;
+    }
+    std::filesystem::remove(temp, ec);
+    return false;
+}
+
 void Cartridge::serialize(State& s) {
     s.tag("CART");
     s.io(sram);
@@ -774,6 +945,12 @@ void Cartridge::serialize(State& s) {
     if (rtc) rtc->serialize(s);
     if (spc) spc->serialize(s);
     if (cx4) cx4->serialize(s);
+    if (bsx) bsx->serialize(s);
     s.io(obc1);
     if (msu) msu->serialize(s);
+}
+
+void Cartridge::serializeClock(State& s) {
+    if (rtc) rtc->serializeClock(s);
+    if (spc && spc->rtc()) spc->rtc()->serializeClock(s);
 }

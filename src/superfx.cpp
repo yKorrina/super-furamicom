@@ -177,8 +177,10 @@ void SuperFX::start() {
 
 void SuperFX::stop() {
     sfr &= (uint16_t)~GO;
-    sfr |= IRQ;
-    if (!(cfgr & 0x80)) irq_line = true;
+    if (!(cfgr & 0x80)) {
+        sfr |= IRQ;
+        irq_line = true;
+    }
     pipe = 0x01;
     pixel_row = 0xFFFFFFFF;
     ++counters.stops;
@@ -642,7 +644,10 @@ void SuperFX::writeIO(uint16_t address, uint8_t value) {
         break;
     }
     case 0x33: bramr = value & 1; break;
-    case 0x34: pbr = value & 0x7F; break;
+    case 0x34:
+        pbr = value & 0x7F;
+        flushCache();
+        break;
     case 0x37:
         cfgr = value;
         if (cfgr & 0x80) irq_line = false;

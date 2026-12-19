@@ -1,53 +1,42 @@
 #include "srtc.hpp"
 
+#include "clock.hpp"
 #include "state.hpp"
 
-#include <ctime>
-
-namespace {
-
-int64_t daysFromCivil(int64_t y, int m, int d) {
-    y -= m <= 2;
-    const int64_t era = (y >= 0 ? y : y - 399) / 400;
-    const int64_t yoe = y - era * 400;
-    const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + doe - 719468;
+SRTC::SRTC() {
+    sim_seconds = hostSeconds();
 }
-
-void civilFromDays(int64_t z, int64_t& y, int& m, int& d) {
-    z += 719468;
-    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    const int64_t doe = z - era * 146097;
-    const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const int64_t mp = (5 * doy + 2) / 153;
-    d = (int)(doy - (153 * mp + 2) / 5 + 1);
-    m = (int)(mp < 10 ? mp + 3 : mp - 9);
-    y = yoe + era * 400 + (m <= 2);
-}
-
-} // namespace
 
 void SRTC::reset() {
     mode = Mode::Idle;
     index = -1;
 }
 
+void SRTC::setOffset(int64_t seconds) {
+    offset_seconds = seconds;
+    sim_seconds = hostSeconds() + offset_seconds;
+    sim_clocks = 0;
+}
+
+void SRTC::run(int64_t master_clocks) {
+    sim_clocks += master_clocks;
+    while (sim_clocks >= clock_util::kMasterClockHz) {
+        sim_clocks -= clock_util::kMasterClockHz;
+        ++sim_seconds;
+    }
+}
+
 int64_t SRTC::hostSeconds() {
-    const std::time_t t = std::time(nullptr);
-    const std::tm* lt = std::localtime(&t);
-    if (!lt) return (int64_t)t;
-    return daysFromCivil(lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday) * 86400 + lt->tm_hour * 3600 + lt->tm_min * 60 + lt->tm_sec;
+    return clock_util::hostSeconds();
 }
 
 void SRTC::latch() {
-    const int64_t now = hostSeconds() + offset_seconds;
+    const int64_t now = sim_seconds;
     const int64_t days = now >= 0 ? now / 86400 : (now - 86399) / 86400;
     const int64_t secs = now - days * 86400;
     int64_t year;
     int month, day;
-    civilFromDays(days, year, month, day);
+    clock_util::civilFromDays(days, year, month, day);
     const int s = (int)(secs % 60), mi = (int)(secs / 60 % 60), h = (int)(secs / 3600);
     digits = {{(uint8_t)(s % 10), (uint8_t)(s / 10), (uint8_t)(mi % 10), (uint8_t)(mi / 10), (uint8_t)(h % 10), (uint8_t)(h / 10),
                (uint8_t)(day % 10), (uint8_t)(day / 10), (uint8_t)month, (uint8_t)(year % 10), (uint8_t)(year / 10 % 10),
@@ -59,7 +48,9 @@ void SRTC::commit() {
     const int day = digits[6] + digits[7] * 10, month = digits[8];
     const int64_t year = 1000 + digits[11] * 100 + digits[10] * 10 + digits[9];
     if (month < 1 || month > 12 || day < 1 || day > 31) return;
-    const int64_t when = daysFromCivil(year, month, day) * 86400 + h * 3600 + mi * 60 + s;
+    const int64_t when = clock_util::daysFromCivil(year, month, day) * 86400 + h * 3600 + mi * 60 + s;
+    sim_seconds = when;
+    sim_clocks = 0;
     offset_seconds = when - hostSeconds();
 }
 
@@ -98,4 +89,15 @@ void SRTC::write(uint8_t v) {
 void SRTC::serialize(State& s) {
     s.tag("SRTC");
     s.all(mode, index, digits, offset_seconds);
+    if (!s.saving) {
+        if (index < -1 || index >= 13) index = -1;
+        sim_seconds = hostSeconds() + offset_seconds;
+        sim_clocks = 0;
+    }
+}
+
+void SRTC::serializeClock(State& s) {
+    s.tag("SCLK");
+    s.all(sim_seconds, sim_clocks);
+    if (!s.saving && (sim_clocks < 0 || sim_clocks >= clock_util::kMasterClockHz)) s.ok = false;
 }

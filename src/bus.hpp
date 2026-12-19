@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 class State;
@@ -33,6 +34,26 @@ public:
         bool finished = true;
     };
 
+    struct Trace {
+        struct Port {
+            uint8_t addr = 0, data = 0;
+            bool write = false, seen = false;
+        };
+        uint32_t last_addr = 0;
+        uint8_t last_data = 0, last_b_addr = 0, last_b_data = 0, dma_mask_frame = 0;
+        bool last_write = false, last_b_write = false, nmi_seen = false, irq_seen = false;
+        bool has_access = false, has_b_access = false, reset_seen = false;
+        Port ppu, apu;
+        std::array<uint8_t, 4096> wram_r{}, wram_w{};
+        std::array<uint8_t, 65536> bus_r{}, bus_w{};
+        std::array<uint8_t, 256> bbus_r{}, bbus_w{};
+    };
+
+    void setTraceEnabled(bool on);
+    bool traceEnabled() const { return trace_enabled; }
+    const Trace& trace() const;
+    void decayTrace();
+
     Bus(PPU& ppu, APU& apu);
 
     void attach(Cartridge* cart);
@@ -50,11 +71,12 @@ public:
     // CPUBus
     uint8_t read(uint32_t address) override;
     void write(uint32_t address, uint8_t value) override;
+    void cpuWrite(uint32_t address, uint8_t value) override;
     uint8_t readVector(uint32_t address) override;
     int accessClocks(uint32_t address) const override;
-    void cycle(int clocks) override { advance(clocks); }
+    void cycle(int clocks) override;
 
-    void advance(int clocks);
+    int advance(int clocks);
     bool irqLine() const;
     bool takeNMI() { const bool n = nmi_edge; nmi_edge = false; return n; }
     bool frameDone() const { return frame_ready; }
@@ -72,6 +94,7 @@ public:
     ControllerPort& port(int n) { return ports[n & 1]; }
     // the controller ports' state, kept after everything else in a save state
     void serializePorts(State& s);
+    void serializeAutoJoy(State& s);
 
     const uint8_t* wramData() const { return wram.data(); }
     const DMAChannel& dma(int n) const { return channels[n & 7]; }
@@ -79,6 +102,8 @@ public:
     uint8_t nmitimen() const { return irq_control; }
     uint8_t openBus() const { return mdr; }
     bool fastROM() const { return fast_rom; }
+    bool hBlank() const { return h < 4 || h >= 1096; }
+    bool vBlank() const { return in_vblank; }
     // peek without side effects (for the debugger views)
     uint8_t peek(uint32_t address);
 
@@ -109,7 +134,9 @@ private:
     uint16_t htime = 0x1FF, vtime = 0x1FF;
     bool nmi_flag = false;         // $4210 bit 7
     bool irq_flag = false;         // $4211 bit 7
+    uint16_t irq_hold_until = 0;    // h-clock when TIMEUP can acknowledge it
     bool nmi_edge = false;
+    bool nmi_poll_pending = false;
 
     // math unit
     uint8_t mul_a = 0xFF;
@@ -119,17 +146,29 @@ private:
     // I/O
     uint8_t wrio = 0xFF;
     bool fast_rom = false;
+    bool trace_enabled = false;
+    std::unique_ptr<Trace> trace_data;
+    void traceAccess(uint32_t address, uint8_t value, bool write);
+    void traceBAccess(uint8_t reg, uint8_t value, bool write);
+    void raiseNMI();
     uint8_t hdma_enable = 0;
     std::array<DMAChannel, 8> channels{};
+    uint8_t cpu_dma_request = 0;
+    bool cpu_dma_armed = false;
     uint8_t dma_pending = 0;
+    bool dma_transferring = false;
+    int hdma_request = 0;
 
     // controller ports
     std::array<ControllerPort, 2> ports;
     std::array<uint16_t, 4> auto_read{};   // JOY1, JOY2, JOY3, JOY4
     bool strobe = false;
-    void autoRead();
+    void setJoyLatch(bool auto_latch);
+    int autoJoyClock() const;
+    void autoJoyStep(int phase);
     void scopeCheck();
-    int autojoy_busy_until = -1;   // h-clock count within the frame, or -1
+    bool autojoy_active = false;
+    uint8_t autojoy_sample = 0;
 
     uint8_t readIO(uint16_t a);
     void writeIO(uint16_t a, uint8_t value);
@@ -137,11 +176,15 @@ private:
     void writeB(uint8_t reg, uint8_t value);
     uint8_t readA(uint32_t address);
     void writeA(uint32_t address, uint8_t value);
+    bool transferDMA(uint32_t address, uint8_t reg, bool to_a, uint8_t dma_mask = 0);
     uint8_t readCart(uint32_t address);
 
-    void runDMA(uint8_t mask);
-    void hdmaInit();
-    void hdmaLine();
+    int runDMA(uint8_t mask, int alignment = 0);
+    int serviceDMAHDMA(bool during_dma_startup = false);
+    void cancelDMA(uint8_t mask);
+    void hdmaInit(bool bus_owned = false);
+    void hdmaLine(bool bus_owned = false);
+    void hdmaReload(int n);
     void startVBlank();
     void startFrame();
     int irqPoint() const;

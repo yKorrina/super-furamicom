@@ -6,6 +6,7 @@
 
 #include "analog.hpp"
 #include "app.hpp"
+#include "crt.hpp"
 #include "netplay.hpp"
 #include "system.hpp"
 #include "version.hpp"
@@ -16,6 +17,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -43,14 +45,18 @@ void usage() {
         "\n"
         "testing without a window:\n"
         "  --load-state FILE      start from a save state\n"
-        "  --headless N           run N frames and exit\n"
+        "  --headless [N]         run without a window and exit\n"
+        "  --frames N             number of headless frames to run\n"
         "  --screenshot FILE      with --headless: save the last frame (.bmp)\n"
         "  --pad1-script SPEC     with --headless: pad input, e.g. \"60:1000,70:0\"\n"
         "                         (frame:hex mask; 1000 = Start, 0080 = A, 8000 = B)\n"
         "  --wav FILE             with --headless: record the sound output\n"
         "  --screenshot-every N   with --headless: also save every Nth frame\n"
-        "  --video-out KIND       rgb, component, svideo or composite: screenshots go\n"
+        "  --video KIND           rgb, component, svideo or composite: screenshots go\n"
         "                         through that signal and back, like a TV shows it\n"
+        "                         (--video-out is an alias)\n"
+        "  --crt                  apply the CRT filter to headless screenshots\n"
+        "  --crt-preset KIND      consumer, pvm, arcade or living (implies --crt)\n"
         "  --signal FILE          with --headless: write the raw analog signal\n"
         "                         (32-bit floats, volts, one sample per master clock)\n"
         "  --port1 KIND           pad or mouse\n"
@@ -98,8 +104,10 @@ void writeWav(const std::string& path, const std::vector<int16_t>& samples) {
 struct Headless {
     std::string rom, shot, script, script2, wav, trace, signal, state;
     std::string port1 = "pad", port2 = "pad", mouse_script, scope_script;
-    int frames = 0, shot_every = 0;
+    int frames = 1, shot_every = 0;
     int video_out = -1;
+    bool crt = false;
+    crt::Preset crt_preset = crt::Preset::ConsumerTV;
     std::string net_host, net_join;
 };
 
@@ -125,7 +133,16 @@ std::map<int, std::array<int, 3>> parseTriples(const std::string& spec) {
     return out;
 }
 
-void saveFrame(System& sys, const std::string& path, const uint32_t* picture) {
+bool saveBitmap(const std::string& path, uint32_t* pixels, int width, int height) {
+    SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormatFrom(pixels, width, height, 32, width * 4,
+                                                              SDL_PIXELFORMAT_ARGB8888);
+    const bool saved = surface && SDL_SaveBMP(surface, path.c_str()) == 0;
+    if (!saved) std::fprintf(stderr, "can't save %s: %s\n", path.c_str(), SDL_GetError());
+    if (surface) SDL_FreeSurface(surface);
+    return saved;
+}
+
+bool saveFrame(System& sys, const std::string& path, const uint32_t* picture) {
     const int lines = sys.ppu.visibleLines();
     const bool hires = picture || sys.ppu.frameUsedHiRes();
     const uint32_t* src = picture ? picture : sys.ppu.frame();
@@ -133,11 +150,7 @@ void saveFrame(System& sys, const std::string& path, const uint32_t* picture) {
     std::vector<uint32_t> px((std::size_t)w * lines);
     for (int y = 0; y < lines; ++y)
         for (int x = 0; x < w; ++x) px[(std::size_t)y * w + x] = src[y * PPU::kWidth + (hires ? x : x * 2)];
-    SDL_Surface* s = SDL_CreateRGBSurfaceWithFormatFrom(px.data(), w, lines, 32, w * 4, SDL_PIXELFORMAT_ARGB8888);
-    if (s) {
-        SDL_SaveBMP(s, path.c_str());
-        SDL_FreeSurface(s);
-    }
+    return saveBitmap(path, px.data(), w, lines);
 }
 
 void writeSignalInfo(const std::string& path, const analog::Signal& s, int frames) {
@@ -155,7 +168,8 @@ void writeSignalInfo(const std::string& path, const analog::Signal& s, int frame
 }
 
 int runHeadless(const Headless& h) {
-    System sys;
+    auto sys_ptr = std::make_unique<System>();
+    System& sys = *sys_ptr;
     std::string error;
     if (!sys.load(h.rom, error)) {
         std::fprintf(stderr, "can't load %s: %s\n", h.rom.c_str(), error.c_str());
@@ -182,13 +196,29 @@ int runHeadless(const Headless& h) {
     analog::Decoder decoder;
     analog::Signal signal;
     std::vector<uint32_t> picture;
+    crt::Filter crt_filter;
+    std::vector<uint32_t> crt_picture;
+    const auto crt_params = crt::presetParams(h.crt_preset);
     FILE* signal_file = h.signal.empty() ? nullptr : std::fopen(h.signal.c_str(), "wb");
     const int video_out = h.video_out >= 0 ? h.video_out : (signal_file ? 3 : -1);
-    const auto analogFrame = [&] {
+    const auto analogFrame = [&](bool decode_picture) {
         encoder.encode(sys.ppu.rawFrame(), sys.ppu.visibleLines(), sys.ppu.interlace(), (analog::Output)video_out, signal);
-        picture.assign((std::size_t)PPU::kWidth * PPU::kHeight, 0xFF000000u);
-        decoder.decode(signal, sys.ppu.visibleLines(), picture.data(), PPU::kWidth);
+        if (decode_picture) {
+            picture.resize((std::size_t)PPU::kWidth * sys.ppu.visibleLines());
+            decoder.decode(signal, sys.ppu.visibleLines(), picture.data(), PPU::kWidth);
+        }
     };
+    const auto savePicture = [&](const std::string& path, int frame) {
+        const uint32_t* src = video_out >= 0 ? picture.data() : nullptr;
+        if (!h.crt) return saveFrame(sys, path, src);
+        const int lines = sys.ppu.visibleLines();
+        const int w = PPU::kWidth * 2, height = lines * 3;
+        crt_picture.resize((std::size_t)w * height);
+        crt_filter.apply(src ? src : sys.ppu.frame(), PPU::kWidth, lines, PPU::kWidth,
+                         crt_picture.data(), w, height, w, crt_params, sys.ppu.interlace(), uint32_t(frame));
+        return saveBitmap(path, crt_picture.data(), w, height);
+    };
+    bool shots_ok = true;
     const int frames = h.frames;
     Netplay net;
     if (!h.net_host.empty() || !h.net_join.empty()) {
@@ -256,7 +286,8 @@ int runHeadless(const Headless& h) {
             if (got < 2048) break;
         }
         const bool want_shot = h.shot_every > 0 && !h.shot.empty() && (f + 1) % h.shot_every == 0;
-        if (video_out >= 0 && (signal_file || want_shot || f + 1 == frames)) analogFrame();
+        const bool decode_picture = want_shot || (!h.shot.empty() && f + 1 == frames);
+        if (video_out >= 0 && (signal_file || decode_picture)) analogFrame(decode_picture);
         if (signal_file) {
             std::vector<float> interleaved((std::size_t)analog::kFrameLines * analog::kLineSamples * signal.channels);
             for (std::size_t n = 0; n < (std::size_t)analog::kFrameLines * analog::kLineSamples; ++n)
@@ -267,7 +298,7 @@ int runHeadless(const Headless& h) {
             char suffix[32];
             std::snprintf(suffix, sizeof suffix, "_%05d.bmp", f + 1);
             const std::size_t dot = h.shot.find_last_of('.');
-            saveFrame(sys, (dot == std::string::npos ? h.shot : h.shot.substr(0, dot)) + suffix, video_out >= 0 ? picture.data() : nullptr);
+            shots_ok &= savePicture((dot == std::string::npos ? h.shot : h.shot.substr(0, dot)) + suffix, f);
         }
     }
     if (signal_file) {
@@ -281,23 +312,34 @@ int runHeadless(const Headless& h) {
     std::printf("%s | %s | %d frames | PC %06X | RAM %08X\n", info.title.c_str(), sys.cart->mapperName().c_str(), frames,
                 sys.cpu.getProgramCounter(), sum);
     if (!h.wav.empty()) writeWav(h.wav, wav);
-    if (!h.shot.empty()) saveFrame(sys, h.shot, video_out >= 0 ? picture.data() : nullptr);
-    return 0;
+    if (!h.shot.empty()) {
+        if (video_out >= 0 && picture.empty()) analogFrame(true);
+        shots_ok &= savePicture(h.shot, frames > 0 ? frames - 1 : 0);
+    }
+    return shots_ok ? 0 : 1;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
-    // a GUI program has no console; borrow the one we were started from, if any
-    if (argc > 1 && AttachConsole(ATTACH_PARENT_PROCESS)) {
-        std::freopen("CONOUT$", "w", stdout);
-        std::freopen("CONOUT$", "w", stderr);
+    // a GUI program has no console; borrow the one we were started from unless output is already redirected
+    if (argc > 1) {
+        auto hasStream = [](DWORD which) {
+            HANDLE h = GetStdHandle(which);
+            return h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+        };
+        const bool out_ok = hasStream(STD_OUTPUT_HANDLE);
+        const bool err_ok = hasStream(STD_ERROR_HANDLE);
+        if ((!out_ok || !err_ok) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+            if (!out_ok) std::freopen("CONOUT$", "w", stdout);
+            if (!err_ok) std::freopen("CONOUT$", "w", stderr);
+        }
     }
 #endif
     App::Options options;
     Headless h;
-    int headless = -1;
+    bool headless = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
@@ -308,7 +350,23 @@ int main(int argc, char** argv) {
         else if (a == "--manipulator") options.manipulator = true;
         else if (a == "--trace") options.trace_path = next();
         else if (a == "--load-state") options.state_path = next();
-        else if (a == "--headless" || a == "--headless-frames") headless = std::atoi(next().c_str());
+        else if (a == "--headless") {
+            headless = true;
+            if (i + 1 < argc) {
+                const std::string count = argv[i + 1];
+                if (!count.empty() && count.find_first_not_of("0123456789") == std::string::npos)
+                    h.frames = std::atoi(next().c_str());
+            }
+        }
+        else if (a == "--headless-frames" || a == "--frames") {
+            if (a == "--headless-frames") headless = true;
+            const auto count = next();
+            if (count.empty() || count.find_first_not_of("0123456789") != std::string::npos) {
+                std::fprintf(stderr, "%s needs a nonnegative frame count\n", a.c_str());
+                return 2;
+            }
+            h.frames = std::atoi(count.c_str());
+        }
         else if (a == "--screenshot" || a == "--dump-frame") h.shot = next();
         else if (a == "--pad1-script") h.script = next();
         else if (a == "--pad2-script") h.script2 = next();
@@ -321,21 +379,40 @@ int main(int argc, char** argv) {
         else if (a == "--signal") h.signal = next();
         else if (a == "--netplay-host") h.net_host = next();
         else if (a == "--netplay-join") h.net_join = next();
-        else if (a == "--video-out") {
+        else if (a == "--video-out" || a == "--video") {
             const std::string k = next();
-            h.video_out = k == "rgb" ? 0 : k == "component" ? 1 : k == "svideo" || k == "s-video" ? 2 : 3;
+            if (k == "rgb") h.video_out = 0;
+            else if (k == "component") h.video_out = 1;
+            else if (k == "svideo" || k == "s-video") h.video_out = 2;
+            else if (k == "composite") h.video_out = 3;
+            else { std::fprintf(stderr, "unknown video signal '%s' (try --help)\n", k.c_str()); return 2; }
+        }
+        else if (a == "--crt") h.crt = true;
+        else if (a == "--crt-preset") {
+            const std::string p = next();
+            if (p == "consumer") h.crt_preset = crt::Preset::ConsumerTV;
+            else if (p == "pvm") h.crt_preset = crt::Preset::PVM;
+            else if (p == "arcade") h.crt_preset = crt::Preset::Arcade;
+            else if (p == "living") h.crt_preset = crt::Preset::LivingRoom;
+            else { std::fprintf(stderr, "unknown CRT preset '%s' (try --help)\n", p.c_str()); return 2; }
+            h.crt = true;
         }
         else if (!a.empty() && a[0] == '-') { std::fprintf(stderr, "unknown option %s (try --help)\n", a.c_str()); return 2; }
         else options.rom = a;
     }
-    if (headless >= 0) {
+    std::string base;
+    if (char* p = SDL_GetBasePath()) {
+        base = p;
+        SDL_free(p);
+    }
+    Cartridge::setFirmwareFolders({base, base + "firmware/"});
+    if (headless) {
         if (options.rom.empty()) { std::fprintf(stderr, "--headless needs a ROM\n"); return 2; }
         h.rom = options.rom;
-        h.frames = headless;
         h.trace = options.trace_path;
         h.state = options.state_path;
         return runHeadless(h);
     }
-    App app;
-    return app.run(options);
+    auto app = std::make_unique<App>();
+    return app->run(options);
 }

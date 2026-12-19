@@ -50,7 +50,12 @@ two extra tool windows for poking at what the console is doing.
 - **Sufami Turbo**: mini cartridges (`.st` files) run on the adaptor's BIOS,
   which is found by its contents in the game's folder or the `firmware`
   folder, whatever the file is called. Images that already have the BIOS in
-  front of the game work too. Saves go to `game.srm`.
+  front of the game work too (including patched headers). Saves go to `game.srm`.
+- **BS-X Satellaview**: boots the BS-X BIOS into BS-X Town with 512 KB PSRAM,
+  32 KB battery SRAM, the MCC mapper and the `$2188-$219F` time channel.
+  Memory pack images (`.bs` files) load with the BS-X BIOS from the game's
+  folder or `firmware`. Memory pack writes are saved next to the original
+  image as `game.bs.<pack-crc>.flash`, without modifying the `.bs` or `.srm` format.
 - **MSU-1**: put `game.msu` and `game-N.pcm` next to `game.sfc`.
 - **Save states** in 9 slots, **rewind** (up to a few minutes back),
   **netplay** for two players.
@@ -69,8 +74,8 @@ Zero, Momotarou Dentetsu Happy and Super Power League 4.
 
 ### Not done yet
 
-- ST018, BS-X and the Super Game Boy. Games that need them load and tell
-  you so, but won't run properly.
+- ST018 and the Super Game Boy. Games that need them load and tell you so,
+  but won't run properly.
 
 ### Chip firmware
 
@@ -203,10 +208,13 @@ Super Furamicom cuts each of those down:
   the one after it, so the response lands on the very next frame. The frames
   run ahead are kept, sound included: while the buttons stay the same they
   are exactly what the game does next, so only a change of input costs
-  extra time. If your PC can't keep up it turns itself down. (Settings >
+  extra time. Use the lowest setting that removes a game's delay: higher
+  settings can show a response earlier than the game would. Run-ahead can
+  be off or set to one through four frames, and turns itself down if your
+  PC can't keep up. (Settings >
   Video > *Run-ahead*, under advanced settings.)
 - **Short queues.** On Windows only one finished frame may wait in the
-  graphics driver (the default is three). The sound buffer starts at 24 ms;
+  graphics driver (the default is three). The sound buffer starts at 20 ms;
   if it ever runs dry it gets a little deeper, and it shrinks back after a
   quiet minute (Settings > Sound > *Buffer*, under advanced settings).
 - The pad is read when the console's own automatic read finishes, early in
@@ -223,6 +231,26 @@ same size and scrolling doesn't shimmer, without the blur of **Smooth**.
 **Pixelated** is the raw look; with **Integer scaling** on, the two are the
 same.
 
+### CRT display model
+
+The CRT filter treats the decoded RGB codes as drive voltages. The gamma
+control sets a voltage-to-light power law, following the zero-black form of
+[ITU-R BT.1886](https://www.itu.int/rec/R-REC-BT.1886). The simulated red,
+green and blue phosphors use the SMPTE RP 145 (SMPTE-C) primaries with a D65
+white point, converted to sRGB for presentation.
+
+Three neighboring beam traces overlap in linear light. The vertical spot
+gets wider as beam current rises; the horizontal spot, phosphor mask and
+glass halo are sampled at finite resolution. The Gaussian spot is an
+[approximation to the measured bell-shaped profile](https://doi.org/10.5594/j09404),
+not a calibration of a specific tube. The filter also keeps a small afterglow
+between frames. Actual [P22 decay curves](https://doi.org/10.1016/j.jneumeth.2010.06.018)
+vary with the tube and phosphor mix; this filter models only the residual
+tail at frame cadence, not the light pulse at each beam strike.
+
+See [CRT display model](docs/crt-model.md) for sources, numerical parameters
+and the limits of the approximation.
+
 ### Settings
 
 ![Settings](docs/screenshots/settings.png)
@@ -232,7 +260,8 @@ same.
 - **Sound**: on/off and volume.
 - **Controls**: the pad and the hotkeys.
 - **Games**: ROM folders, fast-forward speed, rewind, pausing in the
-  background.
+  background. Games keep running when you switch away unless you turn on
+  **Pause in the background**.
 
 **Show advanced settings** adds the rest: video signal, run-ahead, frame
 delay, vsync, integer scaling and the menu bar while playing; the sound

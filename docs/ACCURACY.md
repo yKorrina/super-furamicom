@@ -17,9 +17,9 @@ sees the counters at that exact cycle. A line is 1364 clocks, with the
 
 The PPU works out which sprites are on a line at its start and then draws the
 line in pieces: before every write to a PPU register it draws the pixels the
-beam has already passed (dot x sits at clock 88 + 4x). Scroll, color, window
-and mode changes in the middle of a line land on the right pixel. The rest of
-the line is drawn at clock 1100, just before HDMA runs.
+beam has already passed (dot x sits at clock 88 + 4x). Scroll, color, window,
+mode and mid-line OAM/OBSEL changes land on the right pixel. The rest of the
+line is drawn at clock 1100, just before HDMA runs.
 
 The SPC700 and S-DSP run on their own clock (1.024 MHz) and are caught up
 with the CPU whenever the CPU touches the sound ports, and at the end of each
@@ -139,8 +139,9 @@ values can be off by one in the last bit; Super Mario Kart races work.
   modes, the context model and the probability state machine). Compressed
   data is produced as DMA reads it, the way the chip does it.
 - OBC1: the sprite attribute helper in Metal Combat.
-- S-RTC: the nibble command protocol; the clock follows the computer's clock
-  and its offset is stored with the battery save.
+- S-RTC: the nibble command protocol; the clock starts from real time plus its
+  saved offset and advances from emulated master clocks during a session so
+  replays, rewind, run-ahead and netplay stay deterministic.
 
 ## Cx4
 
@@ -168,7 +169,8 @@ end as soon as it is started, since the chip's timing isn't known.
 - Banks $D0-$FF map 1 MB pieces of the data ROM through $4831-$4833;
   save RAM only answers once $4830 bit 7 is set.
 - The RTC-4513 for Far East of Eden Zero: command, index and data nibbles,
-  12/24-hour modes, and the control registers kept with the save.
+  12/24-hour modes, emulated-time ticking during a session, and the control
+  registers kept with the save.
 - A fresh save RAM gets the "SPC7110 CHECK OK" mark that the factory test
   leaves, so the games start instead of running the test.
 
@@ -176,7 +178,17 @@ end as soon as it is started, since the chip's timing isn't known.
 
 BIOS at $00-$1F, slot A ROM at $20-$3F and its save RAM at $60-$63 (all in
 the upper half of each bank), sized from the mini cartridge's header. Slot B
-is empty.
+is empty. Tested with Poi Poi Ninja World, SD Gundam Generation and SD Ultra
+Battle (both `.st` files and combined BIOS+game images).
+
+## BS-X Satellaview
+
+MCC mapper at `$00-$0F:5000-$5FFF` (staged writes committed on `$0E`), 512 KB
+PSRAM, 32 KB battery SRAM at `$10-$17:5000-$5FFF`, 8M Sharp flash memory pack
+commands (array read, status `$70`, vendor info `$75`, byte program `$10`,
+sector/chip erase `$20`/`$A7` + `$D0`), and the expansion-port base unit
+registers at `$2188-$219F` with the broadcast time channel on emulated time.
+Tested with Japanese and English BS-X BIOS dumps into BS-X Town.
 
 ## Save states, rewind, netplay
 
@@ -213,11 +225,7 @@ See [VIDEO_SIGNAL.md](VIDEO_SIGNAL.md).
 ## Known problems
 
 - The DSP-1 fallback (without `dsp1b.rom`) is not bit exact.
-- Chips that are missing entirely: ST018, BS-X, Super Game Boy.
+- Chips that are missing entirely: ST018, Super Game Boy.
 - The Cx4 and the SPC7110's multiply/divide unit finish instantly.
-- The game clock of S-RTC and SPC7110 games follows the computer's clock, so
-  replays of those two games across a second boundary can differ.
-- Sprites for a line are picked at the start of the line, so OAM changes in
-  the middle of a line are seen one line late.
 - The sound chip is caught up when the CPU touches its ports and once per
   frame, not cycle by cycle against the CPU.

@@ -1,0 +1,43 @@
+# build output
+build/
+out/
+dist/
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.so
+*.dylib
+/furamicom
+/furamicom.exe
+*.exe
+
+# user data that lives next to the program
+furamicom.ini
+*.srm
+*.srm.tmp
+*.sav
+*.sav.tmp
+*.flash
+*.flash.tmp
+*.st[1-9]
+*.st[1-9].tmp
+saves/
+/screenshots/
+
+# test downloads
+tests/vectors/
+
+# never commit games
+*.sfc
+*.smc
+*.swc
+*.fig
+*.st
+*.bs
+*.rom
+*.zip
+*.7z
+*.bin
+firmware/

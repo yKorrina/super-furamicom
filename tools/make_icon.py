@@ -1,65 +1,30 @@
 #!/usr/bin/env python3
-"""Draws the program icon (assets/furamicom.ico and assets/furamicom.png).
+"""Render assets/furamicom.svg to the app's PNG, Windows ICO, and SDL icon.
 
-A game cartridge on a blue tile. Run from the repository root; needs Pillow.
+Regeneration requires CairoSVG (with Cairo) and Pillow.
 """
-import os
-from PIL import Image, ImageDraw
+from io import BytesIO
+from pathlib import Path
 
-S = 256
-
-
-def draw(size):
-    k = size / S
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-
-    def r(x0, y0, x1, y1):
-        return [round(x0 * k), round(y0 * k), round(x1 * k), round(y1 * k)]
-
-    # tile: vertical gradient inside a rounded square
-    shade = Image.new("RGBA", (size, size))
-    for y in range(size):
-        t = y / max(1, size - 1)
-        c = tuple(round(a + (b - a) * t) for a, b in zip((52, 110, 160), (16, 40, 62))) + (255,)
-        ImageDraw.Draw(shade).line([(0, y), (size, y)], fill=c)
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(r(8, 8, 248, 248), radius=round(44 * k), fill=255)
-    img.paste(shade, (0, 0), mask)
-    # cartridge body
-    d.rounded_rectangle(r(52, 44, 204, 220), radius=round(14 * k), fill=(212, 208, 200, 255), outline=(64, 64, 64, 255),
-                        width=max(1, round(4 * k)))
-    # grip ridges
-    for y in (58, 70):
-        d.rectangle(r(70, y, 186, y + 5), fill=(160, 156, 150, 255))
-    # label
-    d.rectangle(r(72, 88, 184, 176), fill=(10, 36, 106, 255))
-    d.rectangle(r(72, 150, 184, 160), fill=(255, 174, 115, 255))
-    d.rectangle(r(72, 162, 184, 168), fill=(103, 169, 216, 255))
-    # a little star on the label
-    cx, cy = 128, 118
-    pts = []
-    import math
-    for i in range(10):
-        rad = 22 if i % 2 == 0 else 9
-        a = -math.pi / 2 + i * math.pi / 5
-        pts.append((round((cx + rad * math.cos(a)) * k), round((cy + rad * math.sin(a)) * k)))
-    d.polygon(pts, fill=(255, 240, 180, 255))
-    # contacts
-    d.rectangle(r(84, 198, 172, 214), fill=(120, 120, 120, 255))
-    return img
+import cairosvg
+from PIL import Image
 
 
 def main():
-    here = os.path.dirname(os.path.abspath(__file__))
-    out = os.path.join(here, "..", "assets")
-    os.makedirs(out, exist_ok=True)
-    big = draw(256)
-    big.save(os.path.join(out, "furamicom.png"))
-    sizes = [16, 24, 32, 48, 64, 128, 256]
-    big.save(os.path.join(out, "furamicom.ico"), sizes=[(s, s) for s in sizes])
-    # 32x32 copy compiled into the program for the window icon
-    small = draw(256).resize((32, 32), Image.LANCZOS)
+    root = Path(__file__).resolve().parents[1]
+    out = root / "assets"
+    svg = (out / "furamicom.svg").read_bytes()
+    sizes = (16, 24, 32, 48, 64, 128, 256)
+    frames = {}
+    for size in sizes:
+        png = cairosvg.svg2png(bytestring=svg, output_width=size, output_height=size)
+        with Image.open(BytesIO(png)) as image:
+            frames[size] = image.convert("RGBA")
+    big = frames[256]
+    big.save(out / "furamicom.png")
+    big.save(out / "furamicom.ico", sizes=[(s, s) for s in sizes],
+             append_images=[frames[s] for s in sizes[:-1]])
+    small = frames[32]
     words = []
     for y in range(32):
         for x in range(32):
@@ -69,8 +34,7 @@ def main():
     for i in range(0, len(words), 8):
         lines.append("    " + ", ".join(words[i:i + 8]) + ",")
     lines.append("};")
-    with open(os.path.join(here, "..", "src", "icon_data.inc"), "w") as f:
-        f.write("\n".join(lines) + "\n")
+    (root / "src" / "icon_data.inc").write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
     print("wrote assets/furamicom.png, assets/furamicom.ico and src/icon_data.inc")
 
 

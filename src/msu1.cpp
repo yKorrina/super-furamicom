@@ -7,7 +7,7 @@
 namespace {
 constexpr uint32_t kCacheSize = 64 * 1024;
 constexpr uint32_t kChunkFrames = 4096;
-constexpr double kStep = 44100.0 / 32000.0;
+constexpr double kStep = 44100.0 / APU::kSampleRate;
 }
 
 bool MSU1::presentFor(const std::string& b) {
@@ -161,12 +161,21 @@ void MSU1::mixSample(int& left, int& right) {
 }
 
 void MSU1::serialize(State& s) {
+    constexpr double no_track = -1.0;
     s.tag("MSU1");
     bool playing = audio_playing, repeat = audio_repeat;
-    double at = position;
+    double at = open_track < 0 ? no_track : position;
     s.all(data_offset, seek_target, track_number, track_latch, playing, repeat, volume, at);
     if (!s.saving) {
-        if (open_track != track_number) openTrack();
+        if (at == no_track) {
+            if (audio.is_open()) audio.close();
+            open_track = -1;
+            audio_ok = audio_error = false;
+            chunk.clear();
+            at = 0.0;
+        } else if (open_track != track_number) {
+            openTrack();
+        }
         audio_playing = audio_ok && playing;
         audio_repeat = repeat;
         position = at;

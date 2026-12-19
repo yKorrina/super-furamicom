@@ -5,10 +5,12 @@
 
 #include "analog.hpp"
 #include "audioout.hpp"
+#include "crt.hpp"
 #include "library.hpp"
 #include "manipulator.hpp"
 #include "netplay.hpp"
 #include "pacer.hpp"
+#include "perf.hpp"
 #include "rewind.hpp"
 #include "runahead.hpp"
 #include "settings.hpp"
@@ -17,6 +19,7 @@
 #include "visualizer.hpp"
 
 #include <SDL2/SDL.h>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,9 +35,23 @@ public:
     };
 
     int run(const Options& options);
+#ifdef _WIN32
+    App();
+    ~App();
+#endif
 
 private:
     enum class Dialog { None, Settings, About, Pause, Message, PathEntry, Netplay, Setup };
+    enum MenuId {
+        MOpenRom = 1, MAddFolder, MRefresh, MCloseGame, MExit,
+        MPlay, MPause, MReset, MPower, MSaveState, MLoadState, MNextSlot, MRewind,
+        MIntegerScale, MAspect87, MAspect43, MAspectSquare, MFullscreen, MShowFps, MCrt,
+        MSettings, MSetup, MVisualizer, MManipulator, MScreenshot, MControls, MAbout, MNetplay, MNetStop,
+        MShowFrametime,
+        MFilter = 420,
+        MSignal = 430,
+        MRecent = 1000,
+    };
 
     Settings settings;
     std::string settings_file;
@@ -42,6 +59,8 @@ private:
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* game_tex = nullptr;
+    SDL_Texture* crt_tex = nullptr;
+    int crt_tex_w = 0, crt_tex_h = 0;
     SDL_Texture* ui_tex = nullptr;
     int ui_tex_w = 0, ui_tex_h = 0;
     int ui_rows_top = 0, ui_rows_bottom = 0;
@@ -54,6 +73,7 @@ private:
     int audio_ms_now = 0;
     AudioOut audio_out;
     Pacer pacer;
+    PerfStats perf;
     bool display_changed = true;
     int run_ahead_now = 0;
     bool sound_held = false;
@@ -70,7 +90,6 @@ private:
     System sys;
     bool in_game = false;
     bool user_paused = false;
-    bool focused = true;
     bool running = true;
     bool new_frame = false;
     std::string trace_path;
@@ -87,6 +106,7 @@ private:
     Dialog dialog = Dialog::None;
     Settings edit;
     int settings_tab = 0;
+    int video_advanced_group = 0;
     int binding = -1;                 // key being rebound: 0-11 buttons, 100+ hotkeys
     std::string message_title, message_text;
     std::string path_text;
@@ -107,6 +127,9 @@ private:
     analog::Decoder decoder;
     analog::Signal signal;
     std::vector<uint32_t> tv_picture;
+    crt::Filter crt_filter;
+    std::vector<uint32_t> crt_picture;
+    uint32_t crt_frame_index = 0;
 
     Netplay net;
     std::string net_address = "127.0.0.1";
@@ -134,6 +157,20 @@ private:
     void closeAudio();
     void ensureTextures();
     void openPads();
+    void openTool(ToolWindow& tool, const char* title, int width, int height);
+
+#ifdef _WIN32
+    struct Win32Ui;
+    std::unique_ptr<Win32Ui> native_ui;
+    bool native_library_visible = false;
+    struct WindowMotion;
+    Pacer drag_pacer;
+    bool pumping_native_events = false;
+    bool drag_ticking = false;
+    bool drag_advanced = false;
+    void tickWindowMotion();
+    void trackWindowMotion(void* hwnd);
+#endif
 
     void pumpEvents(bool wait);
     void handleKey(const SDL_KeyboardEvent& k);
@@ -149,6 +186,7 @@ private:
     Device auto_port[2] = {Device::Pad, Device::Pad};   // what Automatic means for this game
     float mouse_dx = 0.0f, mouse_dy = 0.0f;
     bool mouse_captured = false;
+    bool mouse_wait_release = false;
     bool scope_turbo = false, select_was = false;
     SDL_Rect picture{0, 0, 0, 0};
     SDL_Cursor* crosshair = nullptr;
@@ -157,6 +195,7 @@ private:
     Inputs gatherInput();
     void captureMouse(bool on);
     bool overPicture(int x, int y) const;
+    bool allowsGamePointer() const;
     void updateCursor();
 
     bool startGame(const std::string& path);
@@ -172,6 +211,7 @@ private:
     void notify(const std::string& text);
 
     void draw();
+    void drawGame(int width, int height);
     void drawPicture(const SDL_Rect& src, const SDL_Rect& dst);
     void present();
     ui::Rect gameRect(int out_w, int out_h, int menu_h) const;
@@ -179,16 +219,23 @@ private:
     void drawGameOverlay();
     void drawDialog();
     void settingsDialog();
+    void commitSettings();
     void optionsPage(int page, const ui::Rect& p);
     void setupDialog();
     void startSetup();
     void countSetupFolder();
+    std::string setupFolderStatus() const;
+    void cancelSetup();
+    void advanceSetup();
     void openFolder(const std::string& path);
     void aboutDialog();
+    static std::string aboutText();
     void pauseDialog();
     void messageDialog();
     void pathDialog();
     void netplayDialog();
+    void hostNetplay();
+    void joinNetplay();
     std::vector<ui::Menu> menus() const;
     void onMenu(int id);
 

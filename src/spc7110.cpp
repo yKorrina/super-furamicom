@@ -1,8 +1,8 @@
 #include "spc7110.hpp"
 
+#include "clock.hpp"
+#include "mirror.hpp"
 #include "state.hpp"
-
-#include <ctime>
 
 namespace {
 
@@ -37,34 +37,6 @@ void toFront(uint8_t* list, uint8_t value) {
     }
 }
 
-int64_t daysFromCivil(int64_t y, int m, int d) {
-    y -= m <= 2;
-    const int64_t era = (y >= 0 ? y : y - 399) / 400;
-    const int64_t yoe = y - era * 400;
-    const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
-}
-
-void civilFromDays(int64_t z, int64_t& y, int& m, int& d) {
-    z += 719468;
-    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    const int64_t doe = z - era * 146097;
-    const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const int64_t mp = (5 * doy + 2) / 153;
-    d = (int)(doy - (153 * mp + 2) / 5 + 1);
-    m = (int)(mp < 10 ? mp + 3 : mp - 9);
-    y = yoe + era * 400 + (m <= 2);
-}
-
-int64_t hostSeconds() {
-    const std::time_t t = std::time(nullptr);
-    const std::tm* lt = std::localtime(&t);
-    if (!lt) return (int64_t)t;
-    return daysFromCivil(lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday) * 86400 + lt->tm_hour * 3600 + lt->tm_min * 60 +
-           lt->tm_sec;
-}
-
 uint32_t extend16(uint16_t v) { return (uint32_t)(int32_t)(int16_t)v; }
 uint32_t extend8(uint8_t v) { return (uint32_t)(int32_t)(int8_t)v; }
 
@@ -72,18 +44,36 @@ uint32_t extend8(uint8_t v) { return (uint32_t)(int32_t)(int8_t)v; }
 
 // ---------------------------------------------------------------- RTC-4513
 
+RTC4513::RTC4513() {
+    sim_seconds = clock_util::hostSeconds();
+}
+
 void RTC4513::reset() {
     step = Step::Off;
     index = 0;
 }
 
+void RTC4513::setOffset(int64_t seconds) {
+    offset_seconds = seconds;
+    sim_seconds = clock_util::hostSeconds() + offset_seconds;
+    sim_clocks = 0;
+}
+
+void RTC4513::run(int64_t master_clocks) {
+    sim_clocks += master_clocks;
+    while (sim_clocks >= clock_util::kMasterClockHz) {
+        sim_clocks -= clock_util::kMasterClockHz;
+        ++sim_seconds;
+    }
+}
+
 void RTC4513::latch() {
-    const int64_t now = hostSeconds() + offset_seconds;
+    const int64_t now = sim_seconds;
     const int64_t days = now >= 0 ? now / 86400 : (now - 86399) / 86400;
     const int64_t secs = now - days * 86400;
     int64_t year;
     int month, day;
-    civilFromDays(days, year, month, day);
+    clock_util::civilFromDays(days, year, month, day);
     const int s = (int)(secs % 60), mi = (int)(secs / 60 % 60);
     int h = (int)(secs / 3600);
     bool pm = h >= 12;
@@ -130,8 +120,11 @@ void RTC4513::commit() {
     const int yy = regs[10] % 10 + regs[11] % 10 * 10;
     if (month < 1 || month > 12 || day < 1 || day > 31 || h > 23 || mi > 59 || s > 59) return;
     const int64_t year = yy >= 70 ? 1900 + yy : 2000 + yy;
-    const int64_t days = daysFromCivil(year, month, day);
-    offset_seconds = days * 86400 + h * 3600 + mi * 60 + s - hostSeconds();
+    const int64_t days = clock_util::daysFromCivil(year, month, day);
+    const int64_t when = days * 86400 + h * 3600 + mi * 60 + s;
+    sim_seconds = when;
+    sim_clocks = 0;
+    offset_seconds = when - clock_util::hostSeconds();
     const int ours = (int)(((days + 4) % 7 + 7) % 7);
     week_shift = (int8_t)(((regs[12] & 7) - ours + 7) % 7);
 }
@@ -205,6 +198,17 @@ void RTC4513::write(uint8_t v) {
 void RTC4513::serialize(State& s) {
     s.tag("R4513");
     s.all(step, index, regs, offset_seconds, week_shift, writing, wrote_time);
+    if (!s.saving) {
+        index &= 15;
+        sim_seconds = clock_util::hostSeconds() + offset_seconds;
+        sim_clocks = 0;
+    }
+}
+
+void RTC4513::serializeClock(State& s) {
+    s.tag("RCLK");
+    s.all(sim_seconds, sim_clocks);
+    if (!s.saving && (sim_clocks < 0 || sim_clocks >= clock_util::kMasterClockHz)) s.ok = false;
 }
 
 // ---------------------------------------------------------------- SPC7110
@@ -212,6 +216,9 @@ void RTC4513::serialize(State& s) {
 SPC7110::SPC7110(const std::vector<uint8_t>& rom, std::vector<uint8_t>& sram, bool with_rtc)
     : rom(rom), sram(sram), has_rtc(with_rtc) {
     data_size = rom.size() > 0x100000 ? rom.size() - 0x100000 : 0;
+    std::size_t window = 1;
+    while (window < data_size) window <<= 1;
+    data_mask = window - 1;
     reset();
 }
 
@@ -246,7 +253,10 @@ void SPC7110::reset() {
 
 uint8_t SPC7110::dataRom(uint32_t offset) const {
     if (data_size == 0) return 0x00;
-    return rom[0x100000 + offset % data_size];
+    const unsigned size_code = r4834 & 3;
+    if (size_code != 3 && (offset & 0x400000)) return 0x00;
+    const uint32_t mask = (0x100000u << size_code) - 1;
+    return rom[0x100000 + mirrorOffset(offset & mask & data_mask, data_size)];
 }
 
 uint8_t SPC7110::mappedRom(uint8_t bank, uint16_t addr) const {
@@ -583,5 +593,9 @@ void SPC7110::serialize(State& s) {
     s.all(sram_enable, data_bank, r4834, rtc_select);
     s.all(dec.mode, dec.src, dec.val, dec.top, dec.in_count, dec.out, dec.buf_index, dec.c, dec.plane1, dec.planes, dec.order,
           dec.ctx_index, dec.ctx_invert);
+    if (!s.saving) {
+        if (dec.mode < 0 || dec.mode > 2) dec.mode = 0;
+        for (uint8_t& idx : dec.ctx_index) if (idx >= 53) idx = 0;
+    }
     if (has_rtc) clock.serialize(s);
 }

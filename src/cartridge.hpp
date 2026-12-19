@@ -20,11 +20,12 @@ class SDD1;
 class SRTC;
 class SPC7110;
 class Cx4;
+class BSX;
 class MSU1;
 
 class Cartridge {
 public:
-    enum class Mapper : uint8_t { LoROM, HiROM, ExHiROM, SuperFX, SA1, SufamiTurbo };
+    enum class Mapper : uint8_t { LoROM, HiROM, ExHiROM, SuperFX, SA1, SufamiTurbo, BSX };
     enum class Region : uint8_t { NTSC, PAL };
     enum class Chip : uint8_t { None, DSP1, DSP2, DSP3, DSP4, ST010, ST011, ST018, OBC1, SDD1, SRTC, CX4, SPC7110, SGB, BSX };
 
@@ -62,11 +63,17 @@ public:
     static bool isSufamiGame(const std::vector<uint8_t>& image);
     static bool isSufamiBios(const std::vector<uint8_t>& image);
     static std::vector<uint8_t> findSufamiBios(const std::vector<std::string>& folders);
+    // BS-X Satellaview: the BS-X BIOS plus an optional 8M flash memory pack (.bs)
+    bool loadBsx(std::vector<uint8_t> bios, std::vector<uint8_t> flash, std::string& error);
+    static bool isBsxBios(const std::vector<uint8_t>& image);
+    static std::vector<uint8_t> findBsxBios(const std::vector<std::string>& folders);
     const Info& info() const { return meta; }
+    static std::string mapperLabel(const Info& info);
     std::string mapperName() const;
 
     void reset();
     void serialize(State& s);
+    void serializeClock(State& s);
     void run(int64_t master_clocks);
     void dmaBegin(int channel, uint32_t source);
     void dmaEnd(int channel);
@@ -75,17 +82,22 @@ public:
     // Returns false when nothing on the cart answers (open bus).
     bool read(uint32_t address, uint8_t& value);
     bool write(uint32_t address, uint8_t value);
+    bool readB(uint8_t reg, uint8_t& value);
+    bool writeB(uint8_t reg, uint8_t value);
     bool vectorOverride(uint32_t address, uint8_t& value);
 
     // battery RAM
     bool hasBattery() const { return meta.battery && !sram.empty(); }
     // seconds between the game's clock and the real one (0 without a clock)
     int64_t clockOffset() const;
-    bool clocked() const { return gsu || sa1chip || nec; }
+    bool clocked() const;
     // reading here changes the chip's state (a debugger must not)
     bool volatileAt(uint32_t address) const { return spc && (address >> 16) == 0x50; }
     bool loadSave(const std::string& path);
     bool writeSave(const std::string& path) const;
+    void loadFlashSave(const std::string& path);
+    bool writeFlashSave(const std::string& path) const;
+    const std::vector<uint8_t>& flashData() const;
     const std::vector<uint8_t>& saveRAM() const { return sram; }
 
     SuperFX* superfx() { return gsu.get(); }
@@ -98,10 +110,12 @@ public:
     const NecDSP* necDSP() const { return nec.get(); }
     const std::vector<uint8_t>& romData() const { return rom; }
     const std::vector<uint8_t>& slotData() const { return slot_a; }
+    const std::vector<uint8_t>& bsxPackData() const { return bsx_flash; }
 
 private:
     std::vector<uint8_t> rom;
     std::vector<uint8_t> slot_a;     // Sufami Turbo mini cartridge (rom holds the BIOS)
+    std::vector<uint8_t> bsx_flash;  // BS-X 8M Flash memory pack (.bs)
     std::vector<uint8_t> sram;
     Info meta;
     std::unique_ptr<SuperFX> gsu;
@@ -112,6 +126,7 @@ private:
     std::unique_ptr<SRTC> rtc;
     std::unique_ptr<SPC7110> spc;
     std::unique_ptr<Cx4> cx4;
+    std::unique_ptr<BSX> bsx;
     std::unique_ptr<MSU1> msu;
     std::array<uint8_t, 8> obc1{};
     std::string missing;

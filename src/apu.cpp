@@ -63,7 +63,8 @@ void APU::tick() {
             TimerState& t = timers[n];
             if (n < 2 && (cycle & 127) != 0) continue;   // timers 0/1 run at 8 kHz, timer 2 at 64 kHz
             if (!t.enabled) continue;
-            if (++t.stage >= t.target) {
+            t.stage = (uint8_t)(t.stage + 1);
+            if (t.stage == (uint8_t)t.target) {
                 t.stage = 0;
                 t.counter = (uint8_t)((t.counter + 1) & 0x0F);
             }
@@ -101,39 +102,43 @@ void APU::flushStage() {
 }
 
 void APU::pushFrames(const int16_t* stereo, std::size_t frames) {
+    static_assert((kFifoFrames & (kFifoFrames - 1)) == 0, "kFifoFrames must be power of two");
+    static_assert((kScopeSize & (kScopeSize - 1)) == 0, "kScopeSize must be power of two");
+    constexpr std::size_t kFifoMask = kFifoFrames - 1;
+    constexpr std::size_t kScopeMask = kScopeSize - 1;
     std::lock_guard<std::mutex> guard(fifo_lock);
+    int local_peak = peak;
     for (std::size_t i = 0; i < frames; ++i) {
         const int16_t l = stereo[i * 2], r = stereo[i * 2 + 1];
         if (fifo_count == kFifoFrames) {                  // consumer fell behind: drop oldest
-            fifo_read = (fifo_read + 1) % kFifoFrames;
+            fifo_read = (fifo_read + 1) & kFifoMask;
             --fifo_count;
             ++dropped_frames;
         }
-        const std::size_t slot = (fifo_read + fifo_count) % kFifoFrames;
+        const std::size_t slot = (fifo_read + fifo_count) & kFifoMask;
         fifo[slot * 2] = l;
         fifo[slot * 2 + 1] = r;
         ++fifo_count;
-        scope[scope_pos] = (int16_t)((l + r) / 2);
-        scope_pos = (scope_pos + 1) % kScopeSize;
-        peak = std::max(peak, std::max(std::abs((int)l), std::abs((int)r)));
+        scope[scope_pos] = (int16_t)((l + r) >> 1);
+        scope_pos = (scope_pos + 1) & kScopeMask;
+        const int al = l < 0 ? -(int)l : (int)l;
+        const int ar = r < 0 ? -(int)r : (int)r;
+        if (al > local_peak) local_peak = al;
+        if (ar > local_peak) local_peak = ar;
     }
+    peak = local_peak;
 }
 
 std::size_t APU::takeSamples(int16_t* stereo, std::size_t frames) {
+    constexpr std::size_t kFifoMask = kFifoFrames - 1;
     std::lock_guard<std::mutex> guard(fifo_lock);
     const std::size_t n = std::min(frames, fifo_count);
-    for (std::size_t i = 0; i < n; ++i) {
-        stereo[i * 2] = fifo[fifo_read * 2];
-        stereo[i * 2 + 1] = fifo[fifo_read * 2 + 1];
-        fifo_read = (fifo_read + 1) % kFifoFrames;
-    }
-    fifo_count -= n;
-    // pad an underrun with the last value to avoid a click
-    const int16_t hold_l = n ? stereo[(n - 1) * 2] : 0;
-    const int16_t hold_r = n ? stereo[(n - 1) * 2 + 1] : 0;
-    for (std::size_t i = n; i < frames; ++i) {
-        stereo[i * 2] = hold_l;
-        stereo[i * 2 + 1] = hold_r;
+    if (n > 0) {
+        const std::size_t first = std::min(n, kFifoFrames - fifo_read);
+        std::memcpy(stereo, &fifo[fifo_read * 2], first * 4);
+        if (n > first) std::memcpy(stereo + first * 2, fifo.data(), (n - first) * 4);
+        fifo_read = (fifo_read + n) & kFifoMask;
+        fifo_count -= n;
     }
     return n;
 }
@@ -156,6 +161,19 @@ void APU::copyScope(int16_t* out, std::size_t count) const {
     count = std::min(count, kScopeSize);
     for (std::size_t i = 0; i < count; ++i)
         out[i] = scope[(scope_pos + kScopeSize - count + i) % kScopeSize];
+}
+
+bool APU::recentStereoPeak(int& left, int& right) const {
+    const std::unique_lock<std::mutex> lock(fifo_lock, std::try_to_lock);
+    if (!lock || !fifo_count) return false;
+    left = right = 0;
+    const auto start = fifo_read + fifo_count - std::min<std::size_t>(128, fifo_count);
+    for (auto i = start; i < fifo_read + fifo_count; ++i) {
+        const auto j = (i & (kFifoFrames - 1)) * 2;
+        left = std::max(left, std::abs(int(fifo[j])));
+        right = std::max(right, std::abs(int(fifo[j + 1])));
+    }
+    return true;
 }
 
 uint8_t APU::read(uint16_t address) {

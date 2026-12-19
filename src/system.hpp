@@ -31,6 +31,7 @@ public:
     // game.sfc.srm, saves/game.srm, ...); otherwise game.srm next to the ROM
     static std::string findSave(const std::string& rom_path, bool* found = nullptr);
     std::string savePath() const { return save_path; }
+    bool hasFlashPack() const { return !flash_save_path.empty(); }
     bool flushSave();
     void markSaveCheck();
 
@@ -55,10 +56,13 @@ public:
 
 private:
     std::string save_path;
+    std::string flash_save_path;
     std::string base_path;
     uint32_t rom_crc = 0;
+    uint32_t legacy_rom_crc = 0;
     RegionChoice region_choice = RegionChoice::Auto;
     std::vector<uint8_t> saved_copy;
+    std::vector<uint8_t> saved_flash;
     int64_t saved_clock = 0;
     void applyRegion();
 };
