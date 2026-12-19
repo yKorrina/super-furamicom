@@ -3,6 +3,7 @@
 // timers count.
 #include "../src/apu.hpp"
 
+#include <array>
 #include <cstdio>
 #include <functional>
 #include <vector>
@@ -41,6 +42,31 @@ static void upload(APU& apu, uint16_t dest, const std::vector<uint8_t>& data, ui
     waitFor(apu, [&] { return apu.readPort(0) == (uint8_t)(index + 2); });
 }
 
+static void testVoiceMixGain() {
+    std::array<uint8_t, 0x10000> ram{};
+    DSP dsp;
+    dsp.attachRAM(ram.data());
+    dsp.reset();
+    dsp.write(0x00, 0xC0); // voice volume: left -64
+    dsp.write(0x01, 0x20); // right +32
+    dsp.write(0x07, 0x40); // direct GAIN: half envelope
+    dsp.write(0x0C, 0x80); // main volume: left -128
+    dsp.write(0x1C, 0x40); // right +64
+    dsp.write(0x3D, 0x01); // voice 0 uses noise
+    dsp.write(0x4D, 0x01); // voice 0 feeds echo
+    dsp.write(0x6D, 0x20); // echo writes at $2000
+    dsp.write(0x6C, 0x00); // noise rate zero holds the initial sample
+    dsp.write(0x4C, 0x01); // key on voice 0
+
+    int16_t left = 0, right = 0;
+    for (int i = 0; i < 12; ++i) dsp.sample(left, right);
+    const int16_t echo_left = (int16_t)(ram[0x2000] | (ram[0x2001] << 8));
+    const int16_t echo_right = (int16_t)(ram[0x2002] | (ram[0x2003] << 8));
+    CHECK(dsp.voiceInfo(0).output == -16384, "unexpected voice output: %d", dsp.voiceInfo(0).output);
+    CHECK(left == -8192 && right == -2048, "mixed sample: %d, %d", left, right);
+    CHECK(echo_left == 8192 && echo_right == -4096, "echo input: %d, %d", echo_left, echo_right);
+}
+
 static void testTimerRetarget() {
     for (uint8_t target : {1, 0}) {
         APU apu;
@@ -69,6 +95,7 @@ static void testTimerRetarget() {
 }
 
 int main() {
+    testVoiceMixGain();
     testTimerRetarget();
     APU apu;
     // program at $0200, directory at $0300, BRR sample at $0400 -> one upload of $0200-$0408
