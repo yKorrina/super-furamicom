@@ -63,10 +63,20 @@ void RunAhead::settle(System& sys) {
     forget();
 }
 
+bool RunAhead::flushSave(System& sys) {
+    if (sys.hasFlashPack()) settle(sys);
+    return sys.flushSave();
+}
+
 void RunAhead::forget() {
     valid = false;
     while (!chain.empty()) {
         spare.push_back(std::move(chain.front()));
         chain.pop_front();
     }
+}
+
+void RunAhead::powerCycle(System& sys) {
+    settle(sys);
+    sys.powerCycle();
 }

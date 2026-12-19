@@ -54,7 +54,8 @@ two extra tool windows for poking at what the console is doing.
 - **BS-X Satellaview**: boots the BS-X BIOS into BS-X Town with 512 KB PSRAM,
   32 KB battery SRAM, the MCC mapper and the `$2188-$219F` time channel.
   Memory pack images (`.bs` files) load with the BS-X BIOS from the game's
-  folder or `firmware`.
+  folder or `firmware`. Memory pack writes are saved next to the original
+  image as `game.bs.<pack-crc>.flash`, without modifying the `.bs` or `.srm` format.
 - **MSU-1**: put `game.msu` and `game-N.pcm` next to `game.sfc`.
 - **Save states** in 9 slots, **rewind** (up to a few minutes back),
   **netplay** for two players.

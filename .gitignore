@@ -19,6 +19,8 @@ furamicom.ini
 *.srm.tmp
 *.sav
 *.sav.tmp
+*.flash
+*.flash.tmp
 *.st[1-9]
 *.st[1-9].tmp
 saves/

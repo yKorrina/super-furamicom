@@ -3,10 +3,13 @@
 // deterministic emulated-time ticking.
 
 #include "../src/bsx.hpp"
+#include "../src/runahead.hpp"
 #include "../src/system.hpp"
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace {
@@ -58,9 +61,90 @@ std::vector<uint8_t> makeFlash() {
     return flash;
 }
 
+void testFlashPersistence() {
+    namespace fs = std::filesystem;
+    const fs::path dir = "bsx-flash-persistence-test";
+    std::error_code ec;
+    if (!fs::create_directory(dir, ec)) {
+        expect(false, "create flash persistence fixtures directory");
+        return;
+    }
+    const auto write = [](const fs::path& path, const std::vector<uint8_t>& bytes) {
+        std::ofstream out(path, std::ios::binary);
+        return bool(out.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size()));
+    };
+    const auto read = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    const auto pack = dir / "game.bs", sram = dir / "game.srm";
+    const auto original = makeFlash();
+    std::vector<uint8_t> battery(0x8008, 0);
+    battery[0x10] = 0x5A;
+    const auto test = [&] {
+        if (!write(dir / "bios.sfc", makeBios()) || !write(pack, original) || !write(sram, battery)) {
+            expect(false, "write synthetic flash persistence fixtures");
+            return;
+        }
+        auto sys = std::make_unique<System>();
+        std::string error;
+        if (!sys->load(pack.string(), error)) {
+            expect(false, "open original BS-X pack");
+            return;
+        }
+        const auto command = [&](uint8_t op, uint8_t data) {
+            sys->cart->write(0x015000, 0x00);
+            sys->cart->write(0x025000, 0x80);
+            sys->cart->write(0x0D5000, 0x80);
+            sys->cart->write(0x0E5000, 0x80);
+            sys->cart->write(0xC00010, op);
+            sys->cart->write(0xC00010, data);
+            sys->cart->write(0xC00010, 0xFF);
+        };
+        command(0x10, 0x3C);
+        expect(sys->flushSave(), "flush committed flash without SRAM changes");
+        fs::path sidecar;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.path().extension() == ".flash") sidecar = entry.path();
+        }
+        auto saved = read(sidecar);
+        expect(saved.size() == original.size() && saved[0x10] == 0x3C, "sidecar stores the programmed byte");
+        expect(read(pack) == original && read(sram) == battery, "flash save leaves the pack and existing SRAM file untouched");
+        if (!sys->load(pack.string(), error)) {
+            expect(false, "reopen the programmed BS-X pack");
+            return;
+        }
+        expect(sys->cart->flashData() == saved, "reopening mounts the saved flash");
+        RunAhead ahead;
+        ahead.frame(*sys, 1, 0, 0);
+        command(0x20, 0xD0);
+        expect(sys->cart->flashData()[0x10] == 0xFF, "speculative sector erase changes the live pack");
+        ahead.flushSave(*sys);
+        expect(read(sidecar) == saved && sys->cart->flashData() == saved, "speculative erase does not reach disk");
+        command(0x20, 0xD0);
+        expect(ahead.flushSave(*sys), "committed erase replaces the existing sidecar");
+        if (!sys->load(pack.string(), error)) {
+            expect(false, "reopen the erased BS-X pack");
+            return;
+        }
+        expect(sys->cart->flashData()[0x10] == 0xFF && sys->cart->flashData()[0] == 0xFF, "committed erase survives reload");
+        auto different = original;
+        different[0x10] = 0xA5;
+        if (!write(pack, different) || !sys->load(pack.string(), error)) {
+            expect(false, "open a replacement pack at the same path");
+            return;
+        }
+        expect(sys->cart->flashData() == different, "a replacement pack does not mount the old sidecar");
+    };
+    test();
+    fs::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
+    testFlashPersistence();
+
     // 1. MCC staging/commit, SRAM, PSRAM, Flash commands
     {
         const auto bios = makeBios();

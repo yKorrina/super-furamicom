@@ -31,8 +31,10 @@ public:
 
     // put the console back on the real frame and stop running ahead
     void settle(System& sys);
+    bool flushSave(System& sys);
     // something replaced the console's state (load, reset): start over
     void forget();
+    void powerCycle(System& sys);
 
     int reruns() const { return rerun_count; }
 

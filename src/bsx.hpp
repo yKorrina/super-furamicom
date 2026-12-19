@@ -28,6 +28,8 @@ public:
     int64_t clockOffset() const;
     void setClockOffset(int64_t seconds);
     bool hasFlash() const { return !flash.empty(); }
+    const std::vector<uint8_t>& flashData() const { return flash; }
+    void restoreFlash(std::vector<uint8_t>& data) { if (data.size() == flash.size()) flash.swap(data); }
 
 private:
     const std::vector<uint8_t>& bios;

@@ -95,6 +95,9 @@ public:
     bool volatileAt(uint32_t address) const { return spc && (address >> 16) == 0x50; }
     bool loadSave(const std::string& path);
     bool writeSave(const std::string& path) const;
+    void loadFlashSave(const std::string& path);
+    bool writeFlashSave(const std::string& path) const;
+    const std::vector<uint8_t>& flashData() const;
     const std::vector<uint8_t>& saveRAM() const { return sram; }
 
     SuperFX* superfx() { return gsu.get(); }
