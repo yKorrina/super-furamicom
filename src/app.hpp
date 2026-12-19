@@ -10,6 +10,7 @@
 #include "manipulator.hpp"
 #include "netplay.hpp"
 #include "pacer.hpp"
+#include "perf.hpp"
 #include "rewind.hpp"
 #include "runahead.hpp"
 #include "settings.hpp"
@@ -46,6 +47,7 @@ private:
         MPlay, MPause, MReset, MPower, MSaveState, MLoadState, MNextSlot, MRewind,
         MIntegerScale, MAspect87, MAspect43, MAspectSquare, MFullscreen, MShowFps, MCrt,
         MSettings, MSetup, MVisualizer, MManipulator, MScreenshot, MControls, MAbout, MNetplay, MNetStop,
+        MShowFrametime,
         MFilter = 420,
         MSignal = 430,
         MRecent = 1000,
@@ -71,6 +73,7 @@ private:
     int audio_ms_now = 0;
     AudioOut audio_out;
     Pacer pacer;
+    PerfStats perf;
     bool display_changed = true;
     int run_ahead_now = 0;
     bool sound_held = false;

@@ -1,5 +1,6 @@
 #include "app.hpp"
 
+#include "perf_graph.hpp"
 #include "sa1.hpp"
 #include "superfx.hpp"
 #include "version.hpp"
@@ -130,6 +131,7 @@ struct App::WindowMotion {
             KillTimer(hwnd, timer_id);
             if (app.drag_advanced) {
                 app.pacer.restart(seconds());
+                app.perf.interrupt();
                 app.drag_advanced = false;
             }
             break;
@@ -240,10 +242,11 @@ int App::run(const Options& options) {
         bool active = canRun();
         if (active && !was_active) pacer.restart(seconds());
 
-        double wait = 0.0;
+        double wait = 0.0, wait_start = 0.0;
         if (active) {
             // start the frame as late as is safe, then read the freshest input
-            wait = pacer.waitTime(seconds());
+            wait_start = seconds();
+            wait = pacer.waitTime(wait_start);
             if (wait > 0.0) {
                 sleepFor(wait);
                 pumpEvents(false);
@@ -254,10 +257,15 @@ int App::run(const Options& options) {
         if (active != was_active) audio_out.restart();
         was_active = active;
 
+        const bool measure = active && (settings.show_frametime || vis.showingPerf());
+        if (!measure) perf.interrupt();
         double work_start = 0.0;
+        bool measure_frame = false;
         if (active) {
             work_start = seconds();
-            emulate(pacer.framesDue(work_start));
+            const int frames = pacer.framesDue(work_start);
+            emulate(frames);
+            measure_frame = measure && frames > 0 && new_frame;
         }
         if (mouse_captured && !allowsGamePointer()) captureMouse(false);
         draw();
@@ -267,7 +275,12 @@ int App::run(const Options& options) {
         if (active) pacer.workDone(submitted - work_start);
         present();
         if (active) {
-            pacer.presented(seconds(), submitted, wait);
+            const double presented = seconds();
+            pacer.presented(presented, submitted, wait);
+            if (measure_frame)
+                perf.record(presented, submitted - work_start,
+                            (wait > 0.0 ? work_start - wait_start : 0.0) + presented - submitted,
+                            audio_dev && !sound_held ? float(audio_out.depthMs()) : 0.0f);
             watchSpeed();
         }
 #ifdef SF_DEV_HOOKS
@@ -278,7 +291,14 @@ int App::run(const Options& options) {
             last_tool_draw = now;
             vis.setTheme(*ctx.theme);
             man.setTheme(*ctx.theme);
-            if (vis.isOpen()) vis.draw(sys);
+            if (vis.isOpen()) {
+                PerfDisplay timing{};
+                if (vis.showingPerf()) {
+                    timing = {in_game ? sys.frameRate() : 0.0, pacer.frameDelay() * 1000.0, pacer.videoSync(),
+                              !sound_held && trace_path.empty() && !net.active() ? run_ahead_now : 0};
+                }
+                vis.draw(sys, perf, settings, timing);
+            }
             if (man.isOpen()) man.draw(sys, settings);
         }
         if (in_game && now - last_save_check >= (uint32_t)settings.save_interval * 1000u) {
@@ -658,6 +678,7 @@ bool App::startGame(const std::string& path) {
     if (!trace_path.empty()) sys.cpu.enableTrace(trace_path);
     in_game = true;
     user_paused = false;
+    perf.reset();
     settings.addRecent(path);
     applySettings();
     sys.apu.clearAudio();
@@ -687,6 +708,7 @@ void App::stopGame() {
     ahead.settle(sys);
     sys.flushSave();
     in_game = false;
+    perf.reset();
     sys.apu.clearAudio();
     SDL_SetWindowTitle(window, "Super Furamicom");
 }
@@ -1457,6 +1479,7 @@ std::vector<ui::Menu> App::menus() const {
     view.items.push_back({"", "", 0});
     view.items.push_back({"Fullscreen", SDL_GetScancodeName(settings.hotkeys[HotFullscreen]), MFullscreen, settings.fullscreen});
     view.items.push_back({"Show Frame Rate", "", MShowFps, settings.show_fps});
+    view.items.push_back({"Show Frametime Graph", "", MShowFrametime, settings.show_frametime});
     m.push_back(view);
 
     ui::Menu tools{"Tools", {}};
@@ -1535,6 +1558,7 @@ void App::onMenu(int id) {
 
     case MFullscreen: settings.fullscreen = !settings.fullscreen; applySettings(); break;
     case MShowFps: settings.show_fps = !settings.show_fps; break;
+    case MShowFrametime: settings.show_frametime = !settings.show_frametime; break;
     case MSettings:
         edit = settings;
         dialog = Dialog::Settings;
@@ -1708,6 +1732,7 @@ void App::drawGameOverlay() {
         top = kMenuHeight;
         if (menu) onMenu(menu);
     }
+    int badge_right = 0;
     if (settings.show_fps || user_paused || net.active()) {
         char text[160];
         if (net.active()) std::snprintf(text, sizeof text, "%s", net.status().c_str());
@@ -1718,6 +1743,24 @@ void App::drawGameOverlay() {
         canvas.fill(box, t.face);
         canvas.thinBevel(box, t, false);
         canvas.textIn(box, text, t.text);
+        badge_right = box.x + box.w;
+    }
+    if (settings.show_frametime && W >= 160) {
+        const int width = std::min(268, W - 12);
+        const int x = W - width - 6;
+        const Rect box{x, top + (x < badge_right + 6 ? 30 : 6), width, 76};
+        const double target_ms = 1000.0 / sys.frameRate();
+        canvas.fill(box, 0xFF101010u);
+        canvas.frame(box, 0xFF7E7E7Eu);
+        if (perf.size()) {
+            const auto s = perf.summary(target_ms);
+            char text[80];
+            std::snprintf(text, sizeof text, "%.1f FPS  %.2f ms avg  1%% low %.1f", s.fps, s.avg_ms, s.low_fps);
+            canvas.textIn({x + 6, box.y + 2, width - 12, 17}, text, 0xFFE6E6E6u, ui::FontId::Regular, -1);
+        } else {
+            canvas.text(x + 6, box.y + 4, "Waiting for frame timings", 0xFFE6E6E6u);
+        }
+        drawPerfGraph(canvas, {x + 6, box.y + 23, width - 12, 47}, perf, 120, target_ms, &PerfSample::frame_ms, false);
     }
     if (SDL_GetTicks() < toast_until) {
         const int tw = ui::Canvas::textWidth(toast) + 16;
@@ -2003,13 +2046,15 @@ void App::optionsPage(int page, const Rect& p) {
             if (combo("set.crt_preset", "CRT preset:", edit.crt_preset, {"Custom", "Consumer TV", "PVM", "Arcade", "Living Room"}))
                 edit.applyCrtPreset(edit.crt_preset);
         });
-        const int row = y, column = w / 3;
-        w = column;
+        const int row = y, column = w / 2;
+        w = column / 2;
         check("set.crt", "CRT filter", edit.crt);
-        x += column; y = row;
+        x += w; y = row;
         check("set.full", "Fullscreen", edit.fullscreen);
-        x += column; y = row;
+        x += w; y = row;
         check("set.fps", "Show frame rate", edit.show_fps);
+        x = p.x + column; w = p.w - column;
+        check("set.frametime", "Show frametime graph", edit.show_frametime);
         x = p.x; w = p.w;
         if (adv) {
             beginAdvanced();
