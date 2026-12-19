@@ -37,6 +37,8 @@ set(FRONTEND_SOURCES
 if(WIN32)
   enable_language(RC)
   list(APPEND FRONTEND_SOURCES src/win32_ui.cpp assets/furamicom.rc)
+  set_source_files_properties(assets/furamicom.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/furamicom.ico;${CMAKE_CURRENT_SOURCE_DIR}/assets/furamicom.manifest")
 endif()
 
 add_executable(furamicom WIN32 ${FRONTEND_SOURCES})
@@ -46,7 +48,7 @@ if(TARGET SDL2::SDL2main)
 endif()
 target_link_libraries(furamicom PRIVATE SDL2::SDL2)
 if(WIN32)
-  target_link_libraries(furamicom PRIVATE comctl32 comdlg32 ole32 shell32 uuid ws2_32 winmm)
+  target_link_libraries(furamicom PRIVATE comctl32 comdlg32 ole32 shell32 uuid ws2_32 winmm uxtheme)
 endif()
 
 if(FURAMICOM_TESTS)
