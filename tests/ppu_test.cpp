@@ -44,6 +44,46 @@ static int testHiddenSpriteTiles() {
     return failures;
 }
 
+static int testWRAMPortDMA() {
+    int failures = 0;
+    for (bool hdma : {false, true}) {
+        for (bool reverse : {false, true}) {
+            PPU ppu;
+            APU apu;
+            Bus bus(ppu, apu);
+            const uint32_t source = hdma ? 0x801000 : 0x7F1000;
+            const uint32_t target = source + (hdma ? 1 : 0);
+            bus.write(target, 0x5A);
+            bus.write(0x7E0000, 0xA5);
+            bus.write(0x7E0001, 0xC3);
+            bus.write(0x4300, reverse ? 0x80 : 0);
+            bus.write(0x4301, 0x80);
+            bus.write(0x4302, (uint8_t)source);
+            bus.write(0x4303, (uint8_t)(source >> 8));
+            bus.write(0x4304, (uint8_t)(source >> 16));
+            if (hdma) {
+                bus.write(source, 1);
+                bus.write(source + 2, 0);
+                bus.write(0x420C, 1);
+                bus.advance(262 * 1364 + 1104);
+            } else {
+                bus.write(0x4305, 1);
+                bus.write(0x4306, 0);
+                bus.write(0x420B, 1);
+            }
+            const uint8_t port = bus.read(0x2180);
+            const uint8_t data = bus.peek(target);
+            const uint8_t expected = reverse ? 1 : 0x5A;
+            if (port != 0xA5 || data != expected) {
+                std::printf("FAIL: %s WRAM conflict (%s): port %02X, A-bus WRAM %02X (expected %02X)\n",
+                            hdma ? "HDMA" : "DMA", reverse ? "B to A" : "A to B", port, data, expected);
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 int main() {
     std::vector<uint8_t> rom(0x8000, 0xEA);
     auto put = [&](uint32_t offset, std::initializer_list<int> bytes) {
@@ -70,7 +110,8 @@ int main() {
     sys.powerCycle();
     for (int f = 0; f < 4; ++f) sys.runFrame();
 
-    int failures = testHiddenSpriteTiles();
+    int failures = testWRAMPortDMA();
+    failures += testHiddenSpriteTiles();
     for (int row = 20; row < 200; row += 30) {
         const uint32_t* line = sys.ppu.frame() + row * PPU::kWidth;
         int red = 0, blue = 0;

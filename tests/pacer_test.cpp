@@ -29,7 +29,7 @@ struct Result {
 
 // display at `hz`; present waits for the next refresh when `blocking` and
 // returns up to `jitter` seconds late, like a busy OS waking the thread
-Result simulate(double hz, bool blocking, double work, double seconds, double jitter = 0.0) {
+Result simulate(double hz, bool blocking, double work, double seconds, double jitter = 0.0, double present_work = 0.0) {
     std::mt19937 rng(1);
     std::uniform_real_distribution<double> late(0.0, jitter);
     Pacer p;
@@ -47,6 +47,7 @@ Result simulate(double hz, bool blocking, double work, double seconds, double ji
         now += work * n + 0.0002;
         p.workDone(now - start);
         if (now > 2.0) frames += n;
+        now += present_work;
         if (blocking) {
             const double next = std::ceil(now / period + 1e-9) * period;
             if (next - last_refresh > period * 1.5 && last_refresh > 0 && now > 2.0) ++missed;
@@ -84,6 +85,67 @@ void pacing() {
     const Result f = simulate(60.0, true, 0.003, 20.0, 0.0015);
     expect(f.video && f.missed == 0, "wake-up jitter doesn't cost refreshes");
     expect(f.delay > 0.007, "frame delay holds up under jitter");
+}
+
+void frameDelayRecovery() {
+    constexpr double period = 1.0 / 60.0;
+    Pacer p;
+    p.setDisplay(60.0, true);
+    double now = 1.0;
+    p.restart(now);
+    const auto present = [&](int count, double interval) {
+        for (int i = 0; i < count; ++i) {
+            p.workDone(0.003);
+            p.presented(now += interval);
+        }
+    };
+    present(300, period);
+    const double steady = p.frameDelay();
+    expect(p.videoSync() && steady > 0.008, "frame delay is active before the missed refresh");
+
+    present(1, 2 * period);
+    const double backed_off = p.frameDelay();
+    expect(steady - backed_off > 0.0019, "a missed refresh backs off frame delay");
+    present(45, period);
+    expect(p.frameDelay() <= backed_off, "frame delay waits for steady refreshes before recovering");
+
+    present(1, 2 * period);
+    const double second_backoff = p.frameDelay();
+    present(45, period);
+    expect(p.frameDelay() <= second_backoff, "another miss restarts the recovery wait");
+    present(120, period);
+    const double recovered = p.frameDelay();
+    expect(p.videoSync() && std::abs(recovered - steady) < 0.0001, "frame delay recovers after stable refreshes");
+    std::printf("frame delay: steady %.2f ms, after two misses %.2f ms, recovered %.2f ms\n",
+                steady * 1000, second_backoff * 1000, recovered * 1000);
+
+    const auto costly_present = simulate(60.0, true, 0.003, 20.0, 0.0, 0.0043);
+    expect(costly_present.video && costly_present.missed <= 2, "frame delay stops re-testing a missed deadline");
+    expect(costly_present.delay > 0.006, "the safe frame delay is still used");
+    std::printf("frame delay with present work: %d missed refreshes after warmup, %.2f ms final delay\n",
+                costly_present.missed, costly_present.delay * 1000);
+}
+
+void frameDelayRecoversAfterHeavyWork() {
+    constexpr double period = 1.0 / 60.0;
+    Pacer p;
+    p.setDisplay(60.0, true);
+    double now = 1.0;
+    p.restart(now);
+    const auto present = [&](int count, double work) {
+        for (int i = 0; i < count; ++i) {
+            p.workDone(work);
+            p.presented(now += period);
+        }
+    };
+    present(120, 0.013);
+    expect(p.videoSync() && p.frameDelay() == 0.0, "heavy work leaves no room for frame delay");
+    p.presented(now += 2 * period);
+    present(90, 0.013);
+    p.presented(now += 2 * period);
+    present(300, 0.003);
+    expect(p.videoSync() && p.frameDelay() > 0.008, "misses without frame delay do not prevent recovery");
+    std::printf("frame delay after heavy work clears: %.2f ms\n", p.frameDelay() * 1000);
 }
 
 void audio() {
@@ -157,6 +219,8 @@ void audio24ms() {
 
 int main() {
     pacing();
+    frameDelayRecovery();
+    frameDelayRecoversAfterHeavyWork();
     audio();
     audioStall();
     audio24ms();
