@@ -125,6 +125,8 @@ private:
     uint8_t hdma_enable = 0;
     std::array<DMAChannel, 8> channels{};
     uint8_t dma_pending = 0;
+    bool dma_write_pending = false;
+    int hdma_after_dma_write = 0;
 
     // controller ports
     std::array<ControllerPort, 2> ports;

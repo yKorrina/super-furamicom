@@ -276,6 +276,38 @@ static int testDMASourceReadPhase() {
     return 0;
 }
 
+static int testDMASourceReadAcrossHDMA() {
+    PPU ppu;
+    APU apu;
+    Bus bus(ppu, apu);
+    bus.write(0x2121, 0);
+    bus.write(0x2122, 0x34);
+    bus.write(0x2122, 0x12);
+    bus.write(0x2121, 0);
+    bus.write(0x1000, 2);
+    bus.write(0x1001, 0xEE);
+    bus.write(0x7E2010, 0xEE);
+    bus.write(0x4300, 0x80);
+    bus.write(0x4301, 0x3B);
+    bus.write(0x4302, 0);
+    bus.write(0x4303, 0x10);
+    bus.write(0x4304, 0x7E);
+    bus.write(0x420C, 1);
+    while (bus.hClock() < 1082) bus.advance(1);
+    bus.write(0x4302, 0x10);
+    bus.write(0x4303, 0x20);
+    bus.write(0x4305, 1);
+    bus.write(0x4306, 0);
+    bus.write(0x420B, 1);
+    const uint8_t dma = bus.peek(0x7E2010);
+    const uint8_t hdma = bus.peek(0x7E1001);
+    if (dma != 0x34 || hdma != 0x12) {
+        std::printf("FAIL: HDMA interrupted a CGRAM byte: DMA=%02X HDMA=%02X (expected 34 12)\n", dma, hdma);
+        return 1;
+    }
+    return 0;
+}
+
 static int testIndirectHDMATerminator() {
     int failures = 0;
     for (bool at_init : {true, false}) {
@@ -475,6 +507,7 @@ int main() {
 
     int failures = testWRAMPortDMA();
     failures += testDMASourceReadPhase();
+    failures += testDMASourceReadAcrossHDMA();
     failures += testIndirectHDMATerminator();
     failures += testHDMAChannelOrder();
     failures += testHDMASetupPosition();
