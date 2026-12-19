@@ -41,6 +41,7 @@ constexpr wchar_t kLibraryClass[] = L"SuperFuramicomLibrary";
 
 SDL_Scancode keyScancode(WPARAM key, LPARAM state) {
     if (key == VK_PAUSE) return SDL_SCANCODE_PAUSE;
+    if (key == VK_NUMLOCK) return SDL_SCANCODE_NUMLOCKCLEAR;
     if (key == VK_SNAPSHOT) return SDL_SCANCODE_PRINTSCREEN;
     const bool extended = (state & (1L << 24)) != 0;
     const auto scan = static_cast<unsigned>((state >> 16) & 0xff);

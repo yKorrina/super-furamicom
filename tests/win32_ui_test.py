@@ -82,8 +82,8 @@ def set_text(hwnd, text):
     data = c.create_unicode_buffer(text)
     u.SendMessageW(hwnd, 0xC, 0, c.addressof(data))
 
-def press(hwnd, key):
-    scan = u.MapVirtualKeyW(key, 0) << 16
+def press(hwnd, key, extended=False):
+    scan = (u.MapVirtualKeyW(key, 0) << 16) | (int(extended) << 24)
     u.PostMessageW(hwnd, 0x100, key, scan | 1)
     u.PostMessageW(hwnd, 0x101, key, scan | 0xC0000001)
 
@@ -208,6 +208,13 @@ with tempfile.TemporaryDirectory() as test:
         settings = dialog("Settings")
         tabs = child(settings, cls="SysTabControl32")
         assert u.SendMessageW(tabs, 0x1304, 0, 0) == 5  # Cancel kept the value last applied
+        press(tabs, 0x27)  # Sound to Controls
+        eventually(lambda: child(settings, "Default Keys"))
+        key = next(h for h in enumerate_windows(settings) if get_class(h) == "Button" and get_title(h) == "X")
+        click(key)
+        eventually(lambda: get_title(key) == "press a key...")
+        press(key, 0x90, extended=True)
+        eventually(lambda: get_title(key).lower() == "numlock")
         press(tabs, 0x1B)
         eventually(lambda: settings not in owned(proc.pid))
         print("modeless Settings switches tabs, updates volume, applies changes and cancels unapplied edits")
