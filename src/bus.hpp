@@ -96,6 +96,7 @@ public:
     void serializeAutoJoy(State& s);
 
     const uint8_t* wramData() const { return wram.data(); }
+    uint8_t* wramData() { return wram.data(); }
     const DMAChannel& dma(int n) const { return channels[n & 7]; }
     uint8_t hdmaEnabled() const { return hdma_enable; }
     uint8_t nmitimen() const { return irq_control; }
