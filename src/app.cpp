@@ -142,6 +142,10 @@ struct App::WindowMotion {
     }
 };
 
+void App::trackWindowMotion(void* hwnd) {
+    SetWindowSubclass(static_cast<HWND>(hwnd), WindowMotion::proc, 0, reinterpret_cast<DWORD_PTR>(this));
+}
+
 void App::tickWindowMotion() {
     if (!pumping_native_events || drag_ticking || !running || !canRun()) return;
     const int frames = drag_pacer.framesDue(seconds());
@@ -291,8 +295,19 @@ int App::run(const Options& options) {
 bool App::canRun() const {
     if (!in_game) return false;
     if (net.active()) return true;
+#ifdef _WIN32
+    const bool modeless = native_ui && native_ui->hasModelessDialog();
+    if (user_paused || (modeless ? dialog == Dialog::Pause : dialog != Dialog::None || ctx.popupOpen()))
+        return false;
+    if (!settings.pause_unfocused) return true;
+    DWORD foreground_process = 0;
+    if (HWND foreground = GetForegroundWindow())
+        GetWindowThreadProcessId(foreground, &foreground_process);
+    return foreground_process == GetCurrentProcessId();
+#else
     return !user_paused && dialog == Dialog::None && !ctx.popupOpen() &&
            (!settings.pause_unfocused || SDL_GetKeyboardFocus() == window || vis.isOpen() || man.isOpen());
+#endif
 }
 
 double App::displayRefresh() const {
@@ -1249,8 +1264,6 @@ Rect App::gameRect(int out_w, int out_h, int menu_h) const {
 void App::draw() {
 #ifdef _WIN32
     if (native_ui) {
-        if (dialog == Dialog::Message) messageDialog();
-        if (dialog == Dialog::About) aboutDialog();
         native_library_visible = native_ui->sync();
         if (native_library_visible) {
             ctx.in.beginFrame();
@@ -1283,7 +1296,10 @@ void App::draw() {
 #endif
         drawLibrary();
     }
-    drawDialog();
+#ifdef _WIN32
+    if (!native_ui || !native_ui->hasModelessDialog())
+#endif
+        drawDialog();
     ctx.endFrame();
     ctx.in.beginFrame();
 
@@ -1716,13 +1732,6 @@ void App::drawDialog() {
 }
 
 void App::messageDialog() {
-#ifdef _WIN32
-    if (native_ui) {
-        native_ui->message(message_title, message_text);
-        dialog = Dialog::None;
-        return;
-    }
-#endif
     bool close = false;
     const int w = std::min(std::max(340, ui::Canvas::textWidth(message_text) + 48), std::min(520, canvas.width() - 20));
     // break the text into lines that fit
@@ -1755,10 +1764,9 @@ void App::messageDialog() {
         dialog = Dialog::None;
 }
 
-void App::aboutDialog() {
-    const char* const title = "About Super Furamicom";
-    const char* const version = "Super Furamicom " SF_VERSION_STRING;
-    const char* lines[] = {
+namespace {
+constexpr const char* aboutVersion = "Super Furamicom " SF_VERSION_STRING;
+constexpr const char* aboutLines[] = {
         "A Super Nintendo / Super Famicom emulator.",
         "",
         "65C816, SPC700 and S-DSP, PPU with all eight modes,",
@@ -1769,21 +1777,22 @@ void App::aboutDialog() {
         "tested against public test ROMs.",
         "",
         "MIT license. Uses SDL2 (zlib license).",
-    };
-#ifdef _WIN32
-    if (native_ui) {
-        std::string text = std::string(version) + "\r\n";
-        for (const char* line : lines) text += std::string("\r\n") + line;
-        native_ui->message(title, text);
-        dialog = Dialog::None;
-        return;
-    }
-#endif
+};
+}
+
+std::string App::aboutText() {
+    std::string text = std::string(aboutVersion) + "\r\n";
+    for (const char* line : aboutLines) text += std::string("\r\n") + line;
+    return text;
+}
+
+void App::aboutDialog() {
+    const char* const title = "About Super Furamicom";
     bool close = false;
     const Rect c = ctx.beginDialog(title, 480, 340, &close);
-    canvas.textIn({c.x, c.y + 4, c.w, 24}, version, ctx.theme->text, ui::FontId::Bold, 0);
+    canvas.textIn({c.x, c.y + 4, c.w, 24}, aboutVersion, ctx.theme->text, ui::FontId::Bold, 0);
     int y = c.y + 36;
-    for (const char* l : lines) {
+    for (const char* l : aboutLines) {
         ctx.label({c.x, y, c.w, 20}, l, 0);
         y += l[0] ? 20 : 10;
     }
@@ -1836,26 +1845,14 @@ void App::netplayDialog() {
     ctx.label({c.x + 14, y + 30, 50, 26}, "Port:");
     field(1, {c.x + 64, y + 30, 90, 26}, net_port);
     if (ctx.button(ui::id("net.host"), {c.x + c.w - 150, y + 29, 136, 28}, "Host Game", in_game && !net.active())) {
-        std::string error;
-        net.superfx_speed = settings.superfx_speed;
-        net.sprite_limit = settings.sprite_limit;
-        net.echo = settings.echo;
-        if (!net.host((uint16_t)std::atoi(net_port.c_str()), error)) showMessage("Netplay", error);
+        hostNetplay();
     }
     y += 86;
     ctx.groupBox({c.x, y, c.w, 76}, "Join (player 2)");
     ctx.label({c.x + 14, y + 30, 64, 26}, "Address:");
     field(0, {c.x + 84, y + 30, 200, 26}, net_address);
     if (ctx.button(ui::id("net.join"), {c.x + c.w - 150, y + 29, 136, 28}, "Join Game", in_game && !net.active())) {
-        std::string error;
-        std::string address = net_address;
-        int port = std::atoi(net_port.c_str());
-        const std::size_t colon = address.rfind(':');
-        if (colon != std::string::npos && address.find(':') == colon) {
-            port = std::atoi(address.c_str() + colon + 1);
-            address.resize(colon);
-        }
-        if (!net.join(address, (uint16_t)port, error)) showMessage("Netplay", error);
+        joinNetplay();
     }
     y += 84;
     const std::string status = !in_game ? "Start the game first." : net.active() ? net.status() : "Not connected.";
@@ -1864,6 +1861,26 @@ void App::netplayDialog() {
     if (ctx.button(ui::id("net.close"), {c.x + c.w - 92, c.y + c.h - 32, 88, 28}, "Close", true, true) || close ||
         ctx.in.key(SDLK_ESCAPE))
         if (dialog == Dialog::Netplay) dialog = Dialog::None;
+}
+
+void App::hostNetplay() {
+    std::string error;
+    net.superfx_speed = settings.superfx_speed;
+    net.sprite_limit = settings.sprite_limit;
+    net.echo = settings.echo;
+    if (!net.host((uint16_t)std::atoi(net_port.c_str()), error)) showMessage("Netplay", error);
+}
+
+void App::joinNetplay() {
+    std::string error;
+    std::string address = net_address;
+    int port = std::atoi(net_port.c_str());
+    const std::size_t colon = address.rfind(':');
+    if (colon != std::string::npos && address.find(':') == colon) {
+        port = std::atoi(address.c_str() + colon + 1);
+        address.resize(colon);
+    }
+    if (!net.join(address, (uint16_t)port, error)) showMessage("Netplay", error);
 }
 
 void App::askForPath(int purpose) {
@@ -2153,17 +2170,19 @@ void App::settingsDialog() {
     const bool cancel = ctx.button(ui::id("set.cancel"), {c.x + c.w - 186, c.y + c.h - 32, 88, 28}, "Cancel") || close ||
                         (binding < 0 && ctx.in.key(SDLK_ESCAPE));
     const bool apply = ctx.button(ui::id("set.apply"), {c.x + c.w - 90, c.y + c.h - 32, 88, 28}, "Apply");
-    if (ok || apply) {
-        const bool folders_changed = edit.rom_folders != settings.rom_folders;
-        settings = edit;
-        applySettings();
-        settings.save(settings_file);
-        if (folders_changed) refreshLibrary();
-    }
+    if (ok || apply) commitSettings();
     if (ok || cancel) {
         binding = -1;
         dialog = Dialog::None;
     }
+}
+
+void App::commitSettings() {
+    const bool folders_changed = edit.rom_folders != settings.rom_folders;
+    settings = edit;
+    applySettings();
+    settings.save(settings_file);
+    if (folders_changed) refreshLibrary();
 }
 
 void App::startSetup() {
