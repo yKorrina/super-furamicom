@@ -213,7 +213,9 @@ void CPU::amDirectIndirectX() {
     idle();
     const uint16_t ptr = dpIndexed(off, X);
     const uint8_t lo = rd(ptr);
-    const uint8_t hi = rd(dpNext(ptr));
+    // In emulation mode the high byte stays in the pointer's page, even with D unaligned.
+    const uint16_t next = E ? (uint16_t)((ptr & 0xFF00) | (uint8_t)(ptr + 1)) : (uint16_t)(ptr + 1);
+    const uint8_t hi = rd(next);
     ea = ((uint32_t)DB << 16) | (uint16_t)(lo | (hi << 8));
     wrap_bank = false;
 }
