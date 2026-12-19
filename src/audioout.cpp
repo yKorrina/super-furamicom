@@ -69,8 +69,7 @@ void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
         const std::size_t reserve = need + need / 2;
         recovery_room = std::min(recovery_room, queued > reserve ? queued - reserve : 0);
         if ((calm_frames += frames) >= (std::size_t)out_rate * 60) {
-            const int reduction = std::min(kTargetStep, target - base_target);
-            if (recovery_room >= (std::size_t)reduction) target -= reduction;
+            target -= std::min(target - base_target, (int)recovery_room);
             calm_frames = 0;
             recovery_room = kTargetStep;
         }

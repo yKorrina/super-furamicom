@@ -369,6 +369,7 @@ int audioWithPalTimerPacing(bool blocking, bool transient_stall = false) {
     std::printf("PAL / 60 Hz %s: %.2f ms largest audio batch gap, %d underruns, %d ms final target\n",
                 blocking ? "blocking" : transient_stall ? "single stall" : "nonblocking",
                 largest_gap * 1000, out.underruns(), out.depthMs());
+    if (blocking) expect(out.depthMs() > 20 && out.depthMs() < 28, "audio recovers part of the added buffer");
     if (transient_stall) expect(out.depthMs() == 20, "audio recovers its low target after a single stall");
     return out.underruns();
 }
