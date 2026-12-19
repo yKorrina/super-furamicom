@@ -285,7 +285,9 @@ int App::run(const Options& options) {
         }
         if (in_game && now - last_save_check >= (uint32_t)settings.save_interval * 1000u) {
             last_save_check = now;
-            if (ahead.flushSave(sys)) notify("Game saved to " + fs::path(sys.savePath()).filename().string());
+            if (ahead.flushSave(sys)) {
+                notify(sys.hasFlashPack() ? "Game saved" : "Game saved to " + fs::path(sys.savePath()).filename().string());
+            }
         }
     }
     shutdown();

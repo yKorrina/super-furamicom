@@ -60,7 +60,7 @@ void RunAhead::frame(System& sys, int ahead, const Inputs& in) {
 
 bool RunAhead::flushSave(System& sys) const {
     if (!valid) return sys.flushSave();
-    if (!sys.cart || !sys.cart->hasBattery()) return false;
+    if (!sys.cart || (!sys.cart->hasBattery() && !sys.hasFlashPack())) return false;
     const auto shown = sys.saveState();
     sys.restoreState(real);
     const bool saved = sys.flushSave();
