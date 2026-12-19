@@ -118,7 +118,7 @@ uint8_t CPU::rd(uint32_t address) {
 void CPU::wr(uint32_t address, uint8_t value) {
     address &= 0xFFFFFF;
     tick(bus->accessClocks(address));
-    bus->write(address, value);
+    bus->cpuWrite(address, value);
 }
 
 uint8_t CPU::fetch() {

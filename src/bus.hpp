@@ -50,11 +50,12 @@ public:
     // CPUBus
     uint8_t read(uint32_t address) override;
     void write(uint32_t address, uint8_t value) override;
+    void cpuWrite(uint32_t address, uint8_t value) override;
     uint8_t readVector(uint32_t address) override;
     int accessClocks(uint32_t address) const override;
-    void cycle(int clocks) override { advance(clocks); }
+    void cycle(int clocks) override;
 
-    void advance(int clocks);
+    int advance(int clocks);
     bool irqLine() const;
     bool takeNMI() { const bool n = nmi_edge; nmi_edge = false; return n; }
     bool frameDone() const { return frame_ready; }
@@ -124,6 +125,8 @@ private:
     bool fast_rom = false;
     uint8_t hdma_enable = 0;
     std::array<DMAChannel, 8> channels{};
+    uint8_t cpu_dma_request = 0;
+    bool cpu_dma_armed = false;
     uint8_t dma_pending = 0;
     bool dma_transferring = false;
     int hdma_request = 0;
@@ -148,8 +151,8 @@ private:
     bool transferDMA(uint32_t address, uint8_t reg, bool to_a, uint8_t dma_mask = 0);
     uint8_t readCart(uint32_t address);
 
-    void runDMA(uint8_t mask);
-    void serviceDMAHDMA();
+    int runDMA(uint8_t mask);
+    int serviceDMAHDMA();
     void hdmaInit();
     void hdmaLine();
     void hdmaReload(int n);
