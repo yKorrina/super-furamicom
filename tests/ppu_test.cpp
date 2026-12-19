@@ -254,6 +254,94 @@ static int testWRAMPortDMA() {
     return failures;
 }
 
+static int testCPUResumeAfterDMA() {
+    // bsnes 115 latch intervals (dots), indexed by pre-trigger read-end phase
+    // 0/2/4/6 and by transfer size. The second latch calibrates that phase.
+    constexpr int expected[2][4][9] = {
+        {
+            {42, 52, 54, 56, 58, 60, 62, 64, 66},
+            {42, 50, 52, 54, 56, 58, 60, 62, 64},
+            {42, 50, 52, 54, 56, 58, 60, 62, 64},
+            {42, 50, 52, 54, 56, 58, 60, 62, 64},
+        },
+        {
+            {33, 42, 44, 47, 48, 50, 53, 54, 56},
+            {34, 43, 44, 46, 49, 50, 52, 55, 56},
+            {33, 41, 44, 45, 47, 50, 51, 53, 56},
+            {34, 41, 43, 46, 47, 49, 52, 53, 55},
+        },
+    };
+    const uint8_t program[] = {
+        0xAD, 0x3F, 0x21, 0xAD, 0x37, 0x21, 0xAD, 0x3C, 0x21, 0x8D, 0x02, 0x01,
+        0xAD, 0x3F, 0x21, 0xAD, 0x37, 0x21, 0xAD, 0x3C, 0x21, 0x8D, 0x00, 0x01,
+        0xA9, 0x01, 0x8D, 0x0B, 0x42,
+        0xAD, 0x3F, 0x21, 0xAD, 0x37, 0x21, 0xAD, 0x3C, 0x21, 0x8D, 0x01, 0x01,
+    };
+    std::vector<uint8_t> rom(0x8000, 0xEA);
+    std::memcpy(rom.data(), program, sizeof program);
+    rom[0x7FD5] = 0x30;
+    rom[0x7FFC] = 0x00;
+    rom[0x7FFD] = 0x80;
+    System sys;
+    sys.cart = std::make_unique<Cartridge>();
+    std::string error;
+    if (!sys.cart->loadFromMemory(rom, error)) {
+        std::printf("FAIL: CPU resume test ROM: %s\n", error.c_str());
+        return 1;
+    }
+    sys.bus.attach(sys.cart.get());
+    int failures = 0;
+    for (int fast = 0; fast < 2; ++fast) {
+        const int latch_spacing = fast ? 98 : 122;
+        unsigned phases = 0;
+        for (int offset = 0; offset < 8; offset += 2) {
+            for (int size = 0; size <= 8; ++size) {
+                sys.powerCycle();
+                auto regs = sys.cpu.getRegisters();
+                regs.pb = 0x80;
+                sys.cpu.setRegisters(regs);
+                auto& bus = sys.bus;
+                bus.write(0x420D, fast);
+                bus.write(0x4300, 0x08);
+                bus.write(0x4301, 0x22);
+                bus.write(0x4302, 0);
+                bus.write(0x4303, 0);
+                bus.write(0x4304, 0x7E);
+                bus.write(0x4305, size);
+                bus.write(0x4306, 0);
+                while (bus.vLine() == 0) bus.advance(2);
+                bus.advance(16 + offset);
+                for (int i = 0; i < 9; ++i) sys.cpu.step();
+                if (!size) {
+                    regs = sys.cpu.getRegisters();
+                    regs.a = 0;
+                    sys.cpu.setRegisters(regs);
+                }
+                sys.cpu.step();  // STA $420B
+                const bool pending = bus.dma(0).count == size;
+                if (size == 1) sys.restoreState(sys.saveState());
+                for (int i = 0; i < 4; ++i) sys.cpu.step();
+                const int before = bus.peek(0x100), after = bus.peek(0x101), calibration = bus.peek(0x102);
+                const int low = before - calibration > latch_spacing / 4 ? 2 : 0;
+                const int phase = (4 * calibration + low + latch_spacing) & 7;
+                phases |= 1u << (phase / 2);
+                const int interval = after - before;
+                if (!pending || bus.dma(0).count != 0 || interval != expected[fast][phase / 2][size]) {
+                    std::printf("FAIL: %sROM DMA size %d phase %d: %d dots, expected %d; pending=%d count=%u\n",
+                                fast ? "Fast" : "Slow", size, phase, interval, expected[fast][phase / 2][size],
+                                pending, bus.dma(0).count);
+                    ++failures;
+                }
+            }
+        }
+        if (phases != 0xF) {
+            std::printf("FAIL: %sROM DMA probe tested phase mask %X\n", fast ? "Fast" : "Slow", phases);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 static int testDMASourceReadPhase() {
     PPU ppu;
     APU apu;
@@ -406,6 +494,56 @@ static int testHDMAChannelOrder() {
     return failures;
 }
 
+static int testHDMADuringDMAAlignment() {
+    int failures = 0;
+    for (bool overlap : {false, true}) {
+        PPU ppu;
+        APU apu;
+        Bus bus(ppu, apu);
+        bus.write(0x2121, 0);
+        bus.write(0x2122, 0x34);
+        bus.write(0x2122, 0x12);
+        bus.write(0x2121, 0);
+        bus.write(0x1000, 0x82);
+        bus.write(0x1002, 0xEE);
+        bus.write(0x7E2010, 0xEE);
+        bus.write(0x4300, 0x80);
+        bus.write(0x4301, 0x3B);
+        bus.write(0x4302, 0x00);
+        bus.write(0x4303, 0x10);
+        bus.write(0x4304, 0x7E);
+        bus.write(0x420C, 1);
+        while (bus.vLine() == 0 || bus.hClock() < 1096) bus.advance(1);
+        bus.write(0x4302, 0x10);
+        bus.write(0x4303, 0x20);
+        bus.write(0x4305, 1);
+        bus.write(0x4306, 0);
+        bus.write(0x4310, 0x80);
+        bus.write(0x4311, 0x37);
+        bus.write(0x4312, 0x11);
+        bus.write(0x4313, 0x20);
+        bus.write(0x4314, 0x7E);
+        bus.write(0x4315, 1);
+        bus.write(0x4316, 0);
+        if (!overlap) bus.write(0x420C, 0);
+        bus.cpuWrite(0x420B, 3);
+        bus.cycle(6);
+        bus.cycle(8);
+        const uint8_t hdma = bus.peek(0x1002), dma = bus.peek(0x7E2010);
+        const uint8_t low = bus.read(0x213C);
+        const int latched = low | ((bus.read(0x213C) & 1) << 8);
+        const int resume = bus.hClock();
+        if (hdma != (overlap ? 0x12 : 0xEE) || (dma == 0xEE) != overlap ||
+            bus.dma(0).count != overlap || bus.dma(1).count != 0 || latched != (overlap ? 288 : 286) ||
+            resume != (overlap ? 1166 : 1158)) {
+            std::printf("FAIL: HDMA during DMA alignment (overlap=%d): HDMA=%02X DMA=%02X DAS0=%04X DAS1=%04X H=%d resume=%d\n",
+                        overlap, hdma, dma, bus.dma(0).count, bus.dma(1).count, latched, resume);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 static int testHDMARequestDuringDMA() {
     int failures = 0;
     for (uint16_t count : {1, 7}) {
@@ -538,10 +676,12 @@ int main() {
     for (int f = 0; f < 4; ++f) sys.runFrame();
 
     int failures = testWRAMPortDMA();
+    failures += testCPUResumeAfterDMA();
     failures += testDMASourceReadPhase();
     failures += testDMASourceReadAcrossHDMA();
     failures += testIndirectHDMATerminator();
     failures += testHDMAChannelOrder();
+    failures += testHDMADuringDMAAlignment();
     failures += testHDMARequestDuringDMA();
     failures += testHDMASetupPosition();
     failures += testHiddenSpriteTiles();

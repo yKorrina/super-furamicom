@@ -16,6 +16,7 @@ public:
     virtual ~CPUBus() = default;
     virtual uint8_t read(uint32_t address) = 0;
     virtual void write(uint32_t address, uint8_t value) = 0;
+    virtual void cpuWrite(uint32_t address, uint8_t value) { write(address, value); }
 
     // Vector fetches go through here so a coprocessor can redirect them.
     virtual uint8_t readVector(uint32_t address) { return read(address); }

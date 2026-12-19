@@ -151,6 +151,8 @@ void Bus::resetRegisters() {
     wrio = 0xFF;
     fast_rom = false;
     hdma_enable = 0;
+    cpu_dma_request = 0;
+    cpu_dma_armed = false;
     dma_pending = 0;
     dma_transferring = false;
     hdma_request = 0;
@@ -224,6 +226,33 @@ void Bus::write(uint32_t address, uint8_t value) {
     } else if (cartridge) {
         cartridge->write(address, value);
     }
+}
+
+void Bus::cpuWrite(uint32_t address, uint8_t value) {
+    if ((address & 0x40FFFF) != 0x420B) {
+        write(address, value);
+        return;
+    }
+    mdr = value;
+    cpu_dma_request = value;
+    cpu_dma_armed = false;
+}
+
+void Bus::cycle(int clocks) {
+    if (cpu_dma_armed) {
+        const uint8_t request = cpu_dma_request;
+        cpu_dma_armed = false;
+        cpu_dma_request = 0;
+        const auto line = (frames - in_vblank) * lines_per_frame + v;
+        const int alignment = 8 - ((line * kLineClocks + h) & 7);
+        const int dma_clocks = runDMA(request, alignment);
+        // The first resumed CPU cycle starts on the next edge, even at an exact multiple.
+        advance(clocks - dma_clocks % clocks);
+    } else if (cpu_dma_request) {
+        // A request lets one more CPU cycle complete before DMA takes the bus.
+        cpu_dma_armed = true;
+    }
+    advance(clocks);
 }
 
 uint8_t Bus::readVector(uint32_t address) {
@@ -455,11 +484,17 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
     }
 }
 
-void Bus::runDMA(uint8_t mask) {
-    if (!mask) return;
+int Bus::runDMA(uint8_t mask, int alignment) {
+    if (!mask) return 0;
     if (trace_enabled) trace_data->dma_mask_frame |= mask;
     dma_pending = mask;
-    advance(8);
+    dma_transferring = alignment != 0;
+    int dma_clocks = advance(alignment + 8);
+    if (alignment) {
+        // Service HDMA at the end of global setup, before any channel starts.
+        dma_transferring = false;
+        dma_clocks += serviceDMAHDMA(true);
+    }
     dma_transferring = true;
     for (int n = 0; n < 8; ++n) {
         if (!(dma_pending & (1 << n))) continue;
@@ -468,17 +503,18 @@ void Bus::runDMA(uint8_t mask) {
         const bool to_a = c.control & 0x80;
         const bool fixed = c.control & 0x08;
         const int step = (c.control & 0x10) ? -1 : 1;
-        advance(8);
-        serviceDMAHDMA();
+        dma_clocks += advance(8);
+        dma_clocks += serviceDMAHDMA();
         if (!(dma_pending & (1 << n))) continue;
         if (cartridge && !to_a) cartridge->dmaBegin(n, (uint32_t)c.a_bank << 16 | c.a_addr);
         int i = 0;
         do {
             const uint8_t reg = (uint8_t)(c.bbus + kPattern[mode][i & 3]);
             const uint32_t addr = ((uint32_t)c.a_bank << 16) | c.a_addr;
+            dma_clocks += 8;
             if (!transferDMA(addr, reg, to_a, (uint8_t)(1 << n))) break;
             if (!fixed) c.a_addr = (uint16_t)(c.a_addr + step);
-            serviceDMAHDMA();
+            dma_clocks += serviceDMAHDMA();
             if (!(dma_pending & (1 << n))) break;
             --c.count;
             ++i;
@@ -488,28 +524,28 @@ void Bus::runDMA(uint8_t mask) {
     }
     dma_pending = 0;
     dma_transferring = false;
-    serviceDMAHDMA();
+    return dma_clocks + serviceDMAHDMA();
 }
 
-void Bus::serviceDMAHDMA() {
-    if (!hdma_request || (dma_transferring && h - hdma_request < kHDMADMARequestDelay)) return;
+int Bus::serviceDMAHDMA(bool during_dma_startup) {
+    if (!hdma_request || (dma_transferring && h - hdma_request < kHDMADMARequestDelay)) return 0;
     const int point = hdma_request;
     hdma_request = 0;
-    if (point == kHDMASetupPoint) hdmaInit();
-    else hdmaLine();
+    if (point == kHDMASetupPoint) hdmaInit(during_dma_startup);
+    else hdmaLine(during_dma_startup);
     const int clocks = stall;
     stall = 0;
-    advance(clocks);
+    return advance(clocks);
 }
 
-void Bus::hdmaInit() {
+void Bus::hdmaInit(bool bus_owned) {
     for (auto& c : channels) {
         c.finished = false;
         c.do_transfer = false;
     }
     if (!hdma_enable) return;
     dma_pending &= (uint8_t)~hdma_enable;
-    stall += 18;
+    stall += bus_owned ? 8 : 18;
     for (int n = 0; n < 8; ++n) {
         if (!(hdma_enable & (1 << n))) continue;
         DMAChannel& c = channels[n];
@@ -519,7 +555,7 @@ void Bus::hdmaInit() {
     }
 }
 
-void Bus::hdmaLine() {
+void Bus::hdmaLine(bool bus_owned) {
     if (!hdma_enable) return;
     uint8_t active = 0;
     for (int n = 0; n < 8; ++n) {
@@ -547,7 +583,7 @@ void Bus::hdmaLine() {
         c.do_transfer = c.line & 0x80;
         if ((c.line & 0x7F) == 0) hdmaReload(n);
     }
-    if (active) stall += 18;
+    if (active) stall += bus_owned ? 8 : 18;
 }
 
 void Bus::hdmaReload(int n) {
@@ -685,7 +721,8 @@ int Bus::nextEvent() const {
     return next;
 }
 
-void Bus::advance(int clocks) {
+int Bus::advance(int clocks) {
+    int bus_clocks = clocks;
     while (clocks > 0) {
         if (event_at <= h) event_at = nextEvent();
         const int step = std::min(clocks, event_at - h);
@@ -697,10 +734,12 @@ void Bus::advance(int clocks) {
             const int point = event_at;
             event_at = 0;
             handleEvent(point);
+            if (stall && point != refreshPoint(v)) bus_clocks += stall;
             clocks += stall;
             stall = 0;
         }
     }
+    return bus_clocks;
 }
 
 void Bus::serialize(State& s) {
@@ -709,10 +748,13 @@ void Bus::serialize(State& s) {
     s.all(wram_addr, mdr, h, v, lines_per_frame, visible_lines, stall, frames, frame_ready, in_vblank);
     s.all(irq_control, htime, vtime, nmi_flag, irq_flag, nmi_edge, mul_a, dividend, quotient, product);
     std::array<uint16_t, 2> joy12 = {auto_read[0], auto_read[1]};
-    uint16_t hold = h < irq_hold_until ? irq_hold_until : 0, nmi_poll = nmi_poll_pending;
-    s.all(wrio, fast_rom, hdma_enable, dma_pending, channels, hold, nmi_poll, joy12, strobe);
+    uint16_t hold = h < irq_hold_until ? irq_hold_until : 0;
+    // Older states have only the NMI bit and always saved a zero DMA mask.
+    uint16_t pending = nmi_poll_pending | (cpu_dma_armed << 1);
+    s.all(wrio, fast_rom, hdma_enable, cpu_dma_request, channels, hold, pending, joy12, strobe);
     irq_hold_until = hold;
-    nmi_poll_pending = nmi_poll != 0;
+    nmi_poll_pending = pending & 1;
+    cpu_dma_armed = (pending & 2) && cpu_dma_request;
     auto_read[0] = joy12[0];
     auto_read[1] = joy12[1];
     if (!s.saving) {
