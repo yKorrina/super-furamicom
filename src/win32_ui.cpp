@@ -160,8 +160,26 @@ void App::Win32Ui::updateFonts() {
 }
 
 void App::Win32Ui::setMenuVisible(bool show) {
-    if (show == attached || !SetMenu(window, show ? menu : nullptr)) return;
+    if (show == attached) return;
+    RECT client{};
+    const bool preserve_size = !IsZoomed(window) && !IsIconic(window) &&
+                               !(SDL_GetWindowFlags(app.window) & SDL_WINDOW_FULLSCREEN) &&
+                               GetClientRect(window, &client);
+    if (!SetMenu(window, show ? menu : nullptr)) return;
     attached = show;
+    if (preserve_size) {
+        RECT bounds = client;
+        const auto style = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE));
+        const auto ex_style = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE));
+        AdjustWindowRectEx(&bounds, style, show, ex_style);
+        int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+        RECT outer{}, adjusted_client{};
+        if (GetWindowRect(window, &outer) && GetClientRect(window, &adjusted_client)) {
+            width = outer.right - outer.left + client.right - adjusted_client.right;
+            height = outer.bottom - outer.top + client.bottom - adjusted_client.bottom;
+        }
+        SetWindowPos(window, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     DrawMenuBar(window);
 }
 

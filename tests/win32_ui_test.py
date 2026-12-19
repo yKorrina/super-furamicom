@@ -16,6 +16,7 @@ for name, result, args in (
     ("GetWindowThreadProcessId", w.DWORD, [w.HWND, c.POINTER(w.DWORD)]),
     ("GetWindowTextW", c.c_int, [w.HWND, w.LPWSTR, c.c_int]),
     ("GetClassNameW", c.c_int, [w.HWND, w.LPWSTR, c.c_int]),
+    ("GetClientRect", w.BOOL, [w.HWND, c.POINTER(w.RECT)]),
     ("GetMenu", w.HMENU, [w.HWND]),
     ("GetSubMenu", w.HMENU, [w.HMENU, c.c_int]),
     ("GetMenuItemID", w.UINT, [w.HMENU, c.c_int]),
@@ -82,6 +83,9 @@ with tempfile.TemporaryDirectory() as test:
         main = eventually(lambda: next((h for h in owned(proc.pid) if get_title(h) == "Super Furamicom"), None))
         menu = eventually(lambda: u.GetMenu(main))
         lib = eventually(lambda: next((h for h in enumerate_windows(main) if get_class(h) == "SuperFuramicomLibrary" and u.IsWindowVisible(h)), None))
+        client = w.RECT()
+        assert u.GetClientRect(main, c.byref(client))
+        assert (client.right, client.bottom) == (1000, 640)
         controls = enumerate_windows(lib)
         edit = next(h for h in controls if get_class(h) == "Edit")
         listing = next(h for h in controls if get_class(h) == "SysListView32")
@@ -121,6 +125,8 @@ with tempfile.TemporaryDirectory() as test:
         u.PostMessageW(main, 0x10, 0, 0)
         exit_code = proc.wait(timeout=5)
         assert exit_code == 0, hex(exit_code)
+        saved = (fixture / "furamicom.ini").read_text(encoding="utf-8").splitlines()
+        assert "window_w=1000" in saved and "window_h=640" in saved
     finally:
         if proc.poll() is None:
             proc.kill()
