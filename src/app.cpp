@@ -21,6 +21,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "windows_path.hpp"
 #include <commdlg.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -2078,15 +2079,6 @@ std::wstring utf8ToWide(const std::string& s) {
     return out;
 }
 
-std::string wideToUtf8(const wchar_t* s) {
-    if (!s || !*s) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return {};
-    std::string out((std::size_t)(n - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s, -1, out.data(), n - 1, nullptr, nullptr);
-    return out;
-}
-
 } // namespace
 #endif
 
@@ -2116,7 +2108,7 @@ bool App::nativeOpenFile(std::string& out) {
     ofn.lpstrTitle = L"Open ROM";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetOpenFileNameW(&ofn)) {
-        out = wideToUtf8(file.c_str());
+        out = windows_path::wideToUtf8(file.c_str());
         return !out.empty();
     }
     return false;
@@ -2143,7 +2135,7 @@ bool App::nativePickFolder(std::string& out) {
             if (SUCCEEDED(dlg->GetResult(&item)) && item) {
                 PWSTR path = nullptr;
                 if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                    out = wideToUtf8(path);
+                    out = windows_path::wideToUtf8(path);
                     ok = !out.empty();
                     CoTaskMemFree(path);
                 }
@@ -2162,7 +2154,7 @@ bool App::nativePickFolder(std::string& out) {
     wchar_t path[MAX_PATH] = L"";
     const bool ok = SHGetPathFromIDListW(id, path);
     CoTaskMemFree(id);
-    if (ok) out = wideToUtf8(path);
+    if (ok) out = windows_path::wideToUtf8(path);
     return ok && !out.empty();
 #else
     (void)out;
