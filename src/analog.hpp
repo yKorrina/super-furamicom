@@ -49,9 +49,11 @@ public:
     void decode(const Signal& s, int visible_lines, uint32_t* argb, int pitch);
     Levels levels;
     float sharpness = 0.5f;
-
-private:
-    std::vector<float> y, u, v;
+    float hue_deg = 0.0f;        // -45..45 (NTSC)
+    float saturation = 1.0f;     // 0..2
+    bool comb_filter = true;
+    float noise = 0.0f;          // 0..1
+    bool rgb_bandwidth = false;
 };
 
 } // namespace analog
