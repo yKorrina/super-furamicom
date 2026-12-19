@@ -61,6 +61,11 @@ private:
     double delay_resume_at = 0.0;
     double missed_delay = 0.0;
     double work_peak = 0.0;
+    int clean_presents = 0;
+    int probe_presents = 0;
+    int probe_backoff = 1;
+    bool probing_delay = false;
 
     void chooseMode();
+    void observeDelay(double now, bool missed);
 };

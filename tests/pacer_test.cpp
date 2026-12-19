@@ -29,7 +29,8 @@ struct Result {
 
 // display at `hz`; present waits for the next refresh when `blocking` and
 // returns up to `jitter` seconds late, like a busy OS waking the thread
-Result simulate(double hz, bool blocking, double work, double seconds, double jitter = 0.0, double present_work = 0.0) {
+Result simulate(double hz, bool blocking, double work, double seconds, double jitter = 0.0, double present_work = 0.0,
+                int present_work_every = 1) {
     std::mt19937 rng(1);
     std::uniform_real_distribution<double> late(0.0, jitter);
     Pacer p;
@@ -38,7 +39,7 @@ Result simulate(double hz, bool blocking, double work, double seconds, double ji
     double now = 0.0;
     p.restart(now);
     const double period = 1.0 / hz;
-    int frames = 0, missed = 0;
+    int frames = 0, missed = 0, presents = 0;
     double last_refresh = 0.0;
     while (now < seconds) {
         now += p.waitTime(now);
@@ -47,7 +48,7 @@ Result simulate(double hz, bool blocking, double work, double seconds, double ji
         now += work * n + 0.0002;
         p.workDone(now - start);
         if (now > 2.0) frames += n;
-        now += present_work;
+        if (++presents % present_work_every == 0) now += present_work;
         if (blocking) {
             const double next = std::ceil(now / period + 1e-9) * period;
             if (next - last_refresh > period * 1.5 && last_refresh > 0 && now > 2.0) ++missed;
@@ -126,6 +127,17 @@ void frameDelayRecovery() {
                 costly_present.missed, costly_present.delay * 1000);
 }
 
+void frameDelayHandlesRecurringPresentWork() {
+    const auto early = simulate(60.0, true, 0.003, 600.0, 0.0, 0.0043);
+    const auto late = simulate(60.0, true, 0.003, 1200.0, 0.0, 0.0043);
+    expect(early.video && late.video && early.missed <= 5 && late.missed - early.missed < early.missed,
+           "failed probes space misses farther apart under steady present work");
+    const auto periodic = simulate(60.0, true, 0.003, 20.0, 0.0, 0.00335, 240);
+    expect(periodic.video && periodic.missed <= 2, "misses four seconds apart still teach a ceiling");
+    std::printf("present load: %d misses in first 600 s, %d in next 600 s; %d with four-second spikes\n",
+                early.missed, late.missed - early.missed, periodic.missed);
+}
+
 void frameDelayForgetsStaleCeiling() {
     constexpr double period = 1.0 / 60.0;
     Pacer p;
@@ -147,10 +159,17 @@ void frameDelayForgetsStaleCeiling() {
     present(600);
     const double capped = p.frameDelay();
     expect(steady - capped > 0.0004, "a second miss at the same delay lowers the ceiling");
-    present(1800);
+    p.restart(now += 120.0);
+    present(60);
+    const double resumed = p.frameDelay();
+    expect(std::abs(resumed - capped) < 0.00005, "a pause does not advance the ceiling probe");
+    present(1260);
+    expect(p.frameDelay() - capped > 0.00005 && p.frameDelay() - capped < 0.00015,
+           "the first ceiling probe tries only one delay step");
+    present(60 * 240);
     expect(std::abs(p.frameDelay() - steady) < 0.0001, "a stale ceiling is lifted after sustained stable refreshes");
-    std::printf("frame delay ceiling: steady %.2f ms, capped %.2f ms, recovered %.2f ms\n",
-                steady * 1000, capped * 1000, p.frameDelay() * 1000);
+    std::printf("frame delay ceiling: steady %.2f ms, capped %.2f ms, resumed %.2f ms, recovered %.2f ms\n",
+                steady * 1000, capped * 1000, resumed * 1000, p.frameDelay() * 1000);
 }
 
 void frameDelayRecoversAfterHeavyWork() {
@@ -247,6 +266,7 @@ void audio24ms() {
 int main() {
     pacing();
     frameDelayRecovery();
+    frameDelayHandlesRecurringPresentWork();
     frameDelayForgetsStaleCeiling();
     frameDelayRecoversAfterHeavyWork();
     audio();

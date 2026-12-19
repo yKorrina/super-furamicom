@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <cmath>
 
+namespace {
+constexpr double kDelayStep = 0.0001;
+}
+
 void Pacer::setDisplay(double refresh_hz, bool vsync_on) {
     vsync = vsync_on;
     refresh_period = refresh_hz > 1.0 ? 1.0 / refresh_hz : 0.0;
@@ -28,6 +32,9 @@ void Pacer::chooseMode() {
     delay_ceiling = refresh_period;
     delay_resume_at = 0.0;
     missed_delay = 0.0;
+    clean_presents = probe_presents = 0;
+    probe_backoff = 1;
+    probing_delay = false;
     mode = Mode::Timer;
     if (!vsync || vsync_failed || refresh_period <= 0.0) return;
     const int k = (int)std::lround(frame_period / refresh_period);
@@ -78,6 +85,36 @@ void Pacer::workDone(double seconds) {
     else work_peak += (seconds - work_peak) * 0.01;
 }
 
+void Pacer::observeDelay(double now, bool missed) {
+    if (missed) {
+        constexpr double margin = 0.0005;
+        if (probing_delay && delay > delay_ceiling) {
+            probe_backoff = std::min(probe_backoff * 2, 32);
+        } else if (delay > 0.0 && missed_delay > 0.0 && now >= delay_resume_at &&
+                   delay >= missed_delay - margin) {
+            delay_ceiling = std::min(delay_ceiling, std::max(0.0, delay - margin));
+        }
+        probing_delay = false;
+        clean_presents = probe_presents = 0;
+        missed_delay = delay;
+        delay_limit = std::max(0.0, delay - 0.002);
+        delay_resume_at = now + 1.0;
+    } else if (probing_delay) {
+        // Only confirm a step that has actually been used for ten seconds of refreshes.
+        if (delay + 1e-9 < delay_ceiling + kDelayStep) {
+            probe_presents = 0;
+        } else if (++probe_presents >= (int)std::ceil(10.0 / probed_period)) {
+            delay_ceiling += kDelayStep;
+            probing_delay = false;
+            clean_presents = probe_presents = 0;
+            probe_backoff = 1;
+        }
+    } else if (delay_ceiling < probed_period - 0.004 &&
+               ++clean_presents >= probe_backoff * (int)std::ceil(30.0 / probed_period)) {
+        probing_delay = true;
+    }
+}
+
 void Pacer::presented(double now) {
     if (last_present > 0.0) {
         const double dt = now - last_present;
@@ -104,17 +141,12 @@ void Pacer::presented(double now) {
                     vsync_failed = true;
                     chooseMode();
                     next_due = now;
-                } else if (dt > refresh_period * 1.5) {
-                    // Back off until the display has had a second of steady refreshes.
-                    constexpr double margin = 0.0005;
-                    if (delay > 0.0 && missed_delay > 0.0 && now >= delay_resume_at &&
-                        now < delay_resume_at + 2.0 && delay >= missed_delay - margin)
-                        delay_ceiling = std::min(delay_ceiling, std::max(0.0, delay - margin));
-                    missed_delay = delay;
-                    delay_limit = std::max(0.0, delay - 0.002);
-                    delay_resume_at = now + 1.0;
+                } else {
+                    observeDelay(now, dt > refresh_period * 1.5);
                 }
             }
+        } else {
+            clean_presents = probe_presents = 0;
         }
     }
     last_present = now;
@@ -129,10 +161,8 @@ void Pacer::presented(double now) {
         } else {
             vblank = now;
         }
-        if (now >= delay_resume_at) {
-            if (now >= delay_resume_at + 30.0) delay_ceiling = refresh_period;
-            delay_limit = std::min(delay_ceiling, delay_limit + 0.0001);
-        }
+        if (now >= delay_resume_at)
+            delay_limit = std::min(delay_ceiling + (probing_delay ? kDelayStep : 0.0), delay_limit + kDelayStep);
         const double room = refresh_period - work_peak * 1.2 - 0.0025;
         delay = delay_on ? std::clamp(std::min(room, delay_limit), 0.0, std::max(0.0, refresh_period - 0.004)) : 0.0;
     }
