@@ -1,5 +1,6 @@
 // The serial protocols of the things that plug into the controller ports.
 
+#include "../src/rewind.hpp"
 #include "../src/system.hpp"
 
 #include <cstdio>
@@ -100,11 +101,29 @@ void testAutoJoyTiming() {
     expect(!busy() && joy(0) == 1, "auto-joy: re-enabling after cancellation does not restart the poll");
 }
 
+void testAutoJoyRewind() {
+    System sys;
+    Bus& bus = sys.bus;
+    Rewind rewind;
+    bus.write(0x4200, 1);
+    rewind.push(sys.saveState());
+    bus.advance(1);
+    const auto idle = sys.saveState();
+    rewind.push(idle);
+    while (bus.vLine() < 225 || bus.hClock() < 300) bus.advance(1);
+    expect((bus.read(0x4212) & 1) != 0, "auto-joy: rewind fixture reaches an active poll");
+    rewind.push(sys.saveState());
+    std::vector<uint8_t> previous;
+    expect(rewind.count() == 3 && rewind.pop(previous) && previous == idle,
+           "auto-joy: in-flight checkpoint does not discard rewind history");
+}
+
 } // namespace
 
 int main() {
     testCounterLatch();
     testAutoJoyTiming();
+    testAutoJoyRewind();
     System sys;
     Bus& bus = sys.bus;
     bus.reset();

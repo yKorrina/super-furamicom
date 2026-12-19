@@ -591,10 +591,14 @@ void Bus::serializePorts(State& s) {
 }
 
 void Bus::serializeAutoJoy(State& s) {
-    if (s.saving ? !autojoy_active : !s.more()) return;
+    if (!s.saving && !s.more()) return;
     s.tag("AJOY");
-    s.io(autojoy_sample);
-    if (!s.saving) autojoy_active = true;
+    uint8_t sample = autojoy_active ? autojoy_sample : 0x80;
+    s.io(sample);
+    if (!s.saving) {
+        autojoy_active = !(sample & 0x80);
+        autojoy_sample = sample & 0x0F;
+    }
 }
 
 int Bus::autoJoyClock() const {
