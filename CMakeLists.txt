@@ -44,7 +44,7 @@ if(TARGET SDL2::SDL2main)
 endif()
 target_link_libraries(furamicom PRIVATE SDL2::SDL2)
 if(WIN32)
-  target_link_libraries(furamicom PRIVATE comdlg32 ole32 shell32 uuid ws2_32 winmm)
+  target_link_libraries(furamicom PRIVATE comctl32 comdlg32 ole32 shell32 uuid ws2_32 winmm)
 endif()
 
 if(FURAMICOM_TESTS)
