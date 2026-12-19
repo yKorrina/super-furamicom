@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
     const char* path = argv[1];
     const Settings defaults;
     expect(defaults.audio_ms == 20, "fresh settings start with a 20 ms audio buffer");
-    expect(videoFields(defaults) == std::make_tuple(0, false, 1, 2, 45, 30, 23, 22, 19, 16, 235,
+    expect(videoFields(defaults) == std::make_tuple(0, false, 1, 2, 45, 52, 23, 22, 19, 16, 235,
                                                   0, 100, 103, 2, 50, 0, true, false),
            "fresh settings use the documented video defaults");
     const auto consumer = crt::presetParams(crt::Preset::ConsumerTV);

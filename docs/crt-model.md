@@ -13,13 +13,16 @@ actual moving light pulse.
   elliptical measured spots and explains why a real spot is not exactly
   Gaussian: aberrations, space charge and masking matter. No measured
   current-versus-spot curve for a particular consumer set is used here.
-- **In the filter.** At normalized linear-light current `L` and scanline setting
-  `s`, the vertical standard deviation in input line pitches is
-  `σy = 0.44 − 0.24s + (0.11 + 0.12s)L`. At Consumer TV's `s = 0.45` this is
-  **0.332** at the dim limit and **0.496** at full current (about **0.78** and
-  **1.17** line pitches at full width at half maximum). These limits are model
-  choices, not laboratory measurements. The three nearest same-field traces
-  contribute `exp(−dy² / (2σy²))`, with center-peak gain adjusted for neighbors.
+- **In the filter.** The square of normalized linear-light current `L` interpolates the
+  vertical standard deviation `σy` between `0.43 − 0.25f` (dim) and
+  `0.50 − 0.06f` (bright), where the effective scanline setting `s` controls
+  focus through `f = s / (0.18 + 0.82s)`. At Consumer TV's `s = 0.45` the
+  limits are **0.225** and **0.451** input line pitches (about **0.53** and
+  **1.06** at full width at half maximum). These limits are model choices,
+  not laboratory measurements. The three nearest same-field traces
+  contribute `exp(−dy² / (2σy²))`. Each width is normalized to unit mean
+  across the sampled line pitch before mask and output clipping, so narrower
+  traces concentrate light rather than simply darkening the field.
   Horizontally, the filter blends `[0, 1, 0]` toward the linear-light
   `[0.15, 0.70, 0.15]` kernel with effective scanline strength. The full
   kernel is a sampled Gaussian-like spot (about **0.57 input pixels**
@@ -91,14 +94,19 @@ At full mask strength the stripes use gains **1.76** (selected gun) and
 The slot's bridge gain is **0.55** and its open stripe gain is scaled by
 **1.15**; the shadow mask's gap gain is **0.70**, its open positions scale by
 **1.30**. This compensates for the sampled black matrix; it does not predict
-absolute luminance or physical mask transmission.
+absolute luminance or physical mask transmission. These gains are blended
+with a neutral screen: at **52%** strength on Consumer TV, **58%** on PVM,
+**62%** on Arcade and **40%** on Living Room. Existing saved mask strengths
+are preserved; reselect a named preset to apply its new default.
 
 [*Performance tests and quality control of cathode ray tube displays*](https://doi.org/10.1007/BF03167599)
 describes glass scatter as a shallow, long point-spread tail; reported veiling
 glare examples differ with the pattern (**0.35%** and **1.36%**). The current
 Bloom setting adds a separable linear-light `[¼, ½, ¼]` halo at source
-resolution, with gain `0.65 × bloom`. It is an image-space proxy mixed into the
-trace, not a measured faceplate point-spread function or an optical ray trace.
+resolution, with gain `0.05 × bloom` (about **1.2%** on Consumer TV). Keeping
+this contribution weak avoids obscuring the dark gaps. It is an image-space
+proxy mixed into the trace, not a measured
+faceplate point-spread function or an optical ray trace.
 It captures near-feature light spread, not the full low-frequency glare tail.
 
 ## Interlace and the composite comb filter
@@ -124,9 +132,12 @@ relationship of a generic broadcast NTSC receiver.
 ## CPU budget and validation limits
 
 The voltage and output transfer functions use **256** and **4,096** entries
-respectively. The Gaussian weights use **64** quantized current levels with
-**three** vertical samples per input line; curvature and convergence then use
-bilinear sampling. Geometry is cached per field. Large traces and targets
+respectively. The Gaussian weights use **64** quantized current levels and
+**three to twelve** vertical samples per input line, depending on render
+height. The desktop's 3× texture keeps its three samples per line; a direct
+8× render evaluates eight rather than interpolating a three-sample trace.
+Curvature and convergence use bilinear sampling. Geometry is cached per
+field. Large traces and targets
 render independent row bands in parallel when worker threads are available;
 the bands retain the same deterministic noise sequence. There is no
 per-tube calibration, continuous raster timing, or host-panel optical model.
@@ -134,3 +145,11 @@ For a quantitative physical comparison, measure the intended tube's spot
 profile at multiple drive levels, the three phosphor decays, mask pitch and
 faceplate scatter. Gameplay captures show the model's rendered effects, not
 agreement to those measurements.
+
+The desktop renders the CRT to a fixed **1024 × 672** texture for 224-line
+content before scaling it into the aspect-correct game rectangle. At 1:1
+texture sampling the mask's pixel tile is retained. SDL's linear filtering
+blends neighboring samples at fractional scales: color stripes and scanline
+gaps vary in contrast with pixel phase, and their repeated pattern can
+produce moiré. A larger window displaying the 3× texture cannot recover
+the finer beam profile of a direct 8× render.
