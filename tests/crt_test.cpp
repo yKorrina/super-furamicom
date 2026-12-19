@@ -97,6 +97,12 @@ void scanlines() {
     const auto edge = draw(filter, {black, white, black}, 3, 1, 3, 9, p);
     expect(red(edge[12]) > 0 && red(edge[13]) > red(edge[12]) && edge[12] == edge[14],
            "the horizontal spot spreads light symmetrically");
+    p.scanline_strength = 0.0f;
+    const auto sharp = draw(filter, {black, white, black}, 3, 1, 3, 9, p);
+    p.scanline_strength = 0.01f;
+    const auto faint = draw(filter, {black, white, black}, 3, 1, 3, 9, p);
+    expect(sharp[12] == black && red(faint[12]) > 0 && red(faint[12]) < red(edge[12]) / 4 &&
+           faint[12] == faint[14], "the first scanline step adds only a small horizontal spot with bloom off");
 }
 
 void masks() {

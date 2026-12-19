@@ -337,12 +337,13 @@ void Filter::prepareTrace(int w, int h, float scan, float bloom, uint32_t frame_
         }
         spot_.resize(picture_.size());
         current_.resize(picture_.size());
+        const float horizontal_spread = 0.30f * scan;
         for (int y = 0; y < h; ++y) {
             const auto* row = picture_.data() + std::size_t(y) * stride;
             auto* spot = spot_.data() + std::size_t(y) * stride;
             auto* current = current_.data() + std::size_t(y) * stride;
             for (int x = 0; x < w; ++x) {
-                const auto p = mix(row[x], mix(row[std::max(0, x - 1)], row[x + 1], 0.5f), 0.30f);
+                const auto p = mix(row[x], mix(row[std::max(0, x - 1)], row[x + 1], 0.5f), horizontal_spread);
                 spot[x] = p;
                 current[x] = uint8_t(std::min(1.0f, luma(p.r, p.g, p.b)) * (levels - 1) + 0.5f);
             }

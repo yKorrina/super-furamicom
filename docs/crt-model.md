@@ -20,10 +20,11 @@ actual moving light pulse.
   **1.17** line pitches at full width at half maximum). These limits are model
   choices, not laboratory measurements. The three nearest same-field traces
   contribute `exp(−dy² / (2σy²))`, with center-peak gain adjusted for neighbors.
-  Horizontally, `[0.15, 0.70, 0.15]` in linear light is a sampled Gaussian-like
-  spot (about **0.57 input pixels** standard deviation before truncation,
-  inferred from the side-to-center ratio). The two axes need not have the same
-  spot size.
+  Horizontally, the filter blends `[0, 1, 0]` toward the linear-light
+  `[0.15, 0.70, 0.15]` kernel with effective scanline strength. The full
+  kernel is a sampled Gaussian-like spot (about **0.57 input pixels**
+  standard deviation before truncation, inferred from the side-to-center
+  ratio). The two axes need not have the same spot size.
 - **EOTF.** [ITU-R BT.1886](https://www.itu.int/rec/R-REC-BT.1886) specifies a
   reference display curve derived from CRT behavior. The zero-black,
   unit-white case is `L = V^2.4`. The filter uses `L = V^gamma` for normalized
