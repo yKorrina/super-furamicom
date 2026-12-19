@@ -898,6 +898,38 @@ bool Cartridge::writeSave(const std::string& path) const {
     return std::rename(temp.c_str(), path.c_str()) == 0;
 }
 
+const std::vector<uint8_t>& Cartridge::flashData() const {
+    static const std::vector<uint8_t> empty;
+    return bsx ? bsx->flashData() : empty;
+}
+
+void Cartridge::loadFlashSave(const std::string& path) {
+    if (!bsx || !bsx->hasFlash()) return;
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const auto size = (std::streamsize)bsx->flashData().size();
+    if (!in || in.tellg() != size) return;
+    std::vector<uint8_t> data((std::size_t)size);
+    in.seekg(0);
+    if (in.read(reinterpret_cast<char*>(data.data()), size)) bsx->restoreFlash(data);
+}
+
+bool Cartridge::writeFlashSave(const std::string& path) const {
+    if (!bsx || !bsx->hasFlash()) return false;
+    const std::string temp = path + ".tmp";
+    const auto& data = bsx->flashData();
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)data.size());
+    out.close();
+    std::error_code ec;
+    if (out) {
+        std::filesystem::rename(temp, path, ec);
+        if (!ec) return true;
+    }
+    std::filesystem::remove(temp, ec);
+    return false;
+}
+
 void Cartridge::serialize(State& s) {
     s.tag("CART");
     s.io(sram);

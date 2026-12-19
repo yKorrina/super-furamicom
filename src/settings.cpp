@@ -1,6 +1,7 @@
 #include "settings.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -91,6 +92,32 @@ bool Settings::importOld(const std::string& folder) {
     return found;
 }
 
+crt::Params Settings::crtParams() const {
+    return {crt, static_cast<crt::Mask>(crt_mask), crt_scanlines / 100.0f, crt_mask_strength / 100.0f,
+            crt_bloom / 100.0f, crt_curvature / 100.0f, crt_vignette / 100.0f, crt_convergence / 100.0f,
+            crt_gamma / 100.0f, crt_brightness / 100.0f, crt_contrast / 100.0f, crt_saturation / 100.0f,
+            crt_noise / 100.0f};
+}
+
+void Settings::applyCrtPreset(int preset) {
+    if (preset < 1 || preset > 4) return;
+    const auto p = crt::presetParams(static_cast<crt::Preset>(preset));
+    const auto percent = [](float v) { return int(std::lround(v * 100.0f)); };
+    crt_preset = preset;
+    crt_mask = static_cast<int>(p.mask);
+    crt_scanlines = percent(p.scanline_strength);
+    crt_mask_strength = percent(p.mask_strength);
+    crt_bloom = percent(p.bloom);
+    crt_curvature = percent(p.curvature);
+    crt_vignette = percent(p.vignette);
+    crt_convergence = percent(p.convergence);
+    crt_gamma = percent(p.gamma);
+    crt_brightness = percent(p.brightness);
+    crt_contrast = percent(p.contrast);
+    crt_saturation = percent(p.saturation);
+    crt_noise = percent(p.noise);
+}
+
 bool Settings::load(const std::string& path) {
     std::array<bool, HotCount> seen{};
     std::ifstream in(path);
@@ -111,6 +138,24 @@ bool Settings::load(const std::string& path) {
         else if (k == "ui_scale") ui_scale = n <= 3 ? (n <= 1 ? 0 : n * 100) : std::clamp(n, 100, 300);
         else if (k == "show_advanced") show_advanced = asBool(v);
         else if (k == "video_out") video_out = std::clamp(n, 0, 3);
+        else if (k == "crt") crt = asBool(v);
+        else if (k == "crt_preset") crt_preset = std::clamp(n, 0, 4);
+        else if (k == "crt_mask") crt_mask = std::clamp(n, 0, 3);
+        else if (k == "crt_scanlines") crt_scanlines = std::clamp(n, 0, 100);
+        else if (k == "crt_mask_strength") crt_mask_strength = std::clamp(n, 0, 100);
+        else if (k == "crt_bloom") crt_bloom = std::clamp(n, 0, 100);
+        else if (k == "crt_curvature") crt_curvature = std::clamp(n, 0, 100);
+        else if (k == "crt_vignette") crt_vignette = std::clamp(n, 0, 100);
+        else if (k == "crt_convergence") crt_convergence = std::clamp(n, 0, 100);
+        else if (k == "crt_gamma") crt_gamma = std::clamp(n, 180, 280);
+        else if (k == "crt_brightness") crt_brightness = std::clamp(n, -50, 50);
+        else if (k == "crt_contrast") crt_contrast = std::clamp(n, 50, 150);
+        else if (k == "crt_saturation") crt_saturation = std::clamp(n, 0, 200);
+        else if (k == "crt_noise") crt_noise = std::clamp(n, 0, 100);
+        else if (k == "video_sharpness") video_sharpness = std::clamp(n, 0, 100);
+        else if (k == "video_hue") video_hue = std::clamp(n, -45, 45);
+        else if (k == "video_comb") video_comb = asBool(v);
+        else if (k == "video_rgb_bw") video_rgb_bw = asBool(v);
         else if (k == "rewind") rewind = asBool(v);
         else if (k == "rewind_seconds") rewind_seconds = std::clamp(n, 5, 300);
         else if (k == "state_slot") state_slot = std::clamp(n, 1, 9);
@@ -178,7 +223,14 @@ bool Settings::save(const std::string& path) const {
     if (!out) return false;
     out << "# Super Furamicom settings\n";
     out << "theme=" << theme << "\nui_scale=" << ui_scale << "\nshow_advanced=" << show_advanced
-        << "\nvideo_out=" << video_out << "\n\n";
+        << "\n\n";
+    out << "video_out=" << video_out << "\nvideo_sharpness=" << video_sharpness << "\nvideo_hue=" << video_hue
+        << "\nvideo_comb=" << video_comb << "\nvideo_rgb_bw=" << video_rgb_bw << "\n\n";
+    out << "crt=" << crt << "\ncrt_preset=" << crt_preset << "\ncrt_mask=" << crt_mask
+        << "\ncrt_scanlines=" << crt_scanlines << "\ncrt_mask_strength=" << crt_mask_strength
+        << "\ncrt_bloom=" << crt_bloom << "\ncrt_curvature=" << crt_curvature << "\ncrt_vignette=" << crt_vignette
+        << "\ncrt_convergence=" << crt_convergence << "\ncrt_gamma=" << crt_gamma << "\ncrt_brightness=" << crt_brightness
+        << "\ncrt_contrast=" << crt_contrast << "\ncrt_saturation=" << crt_saturation << "\ncrt_noise=" << crt_noise << "\n\n";
     out << "aspect=" << aspect << "\ninteger_scale=" << integer_scale << "\nfilter=" << filter
         << "\nvsync=" << vsync << "\nframe_delay=" << frame_delay << "\nrun_ahead=" << run_ahead
         << "\nfullscreen=" << fullscreen << "\nshow_fps=" << show_fps
