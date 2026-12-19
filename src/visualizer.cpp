@@ -1,6 +1,7 @@
 #include "visualizer.hpp"
 
 #include "dsp1.hpp"
+#include "heatmap_grid.hpp"
 #include "necdsp.hpp"
 #include "perf_graph.hpp"
 #include "sa1.hpp"
@@ -553,38 +554,39 @@ void Visualizer::drawMemoryHeat(const Bus& bus, Rect a) {
     if (side <= 0) return;
     const Rect map{a.x + 10, a.y + 54, side, side};
     ctx.groupBox({a.x, a.y + 32, side + 20, side + 30},
-                 bbus ? "B-Bus registers" : wram ? "WRAM activity (32-byte blocks)" : "24-bit bus (rows: banks, columns: pages)");
+                 bbus ? "B-Bus registers" : wram ? "WRAM activity (32-byte blocks)" :
+                 side < 256 ? "24-bit bus (bank / page)" : "24-bit bus (rows: banks, columns: pages)");
     blackBox(map);
     const int cells = std::min(dim, side);
+    const HeatmapGrid grid{dim, cells};
     const bool hot = !ctx.popupOpen() && ctx.hovered(map);
     int hovered = -1;
     for (int y = 0; y < cells; ++y) {
+        const auto rows = grid.span(y);
         const int top = map.y + y * side / cells;
         const int bottom = map.y + (y + 1) * side / cells;
         for (int x = 0; x < cells; ++x) {
+            const auto cols = grid.span(x);
             const int left = map.x + x * side / cells;
             const int right = map.x + (x + 1) * side / cells;
             const Rect cell{left, top, right - left, bottom - top};
             uint8_t r = 0, w = 0;
-            int best = y * dim / cells * dim + x * dim / cells;
-            for (int cy = y * dim / cells; cy < (y + 1) * dim / cells; ++cy) {
-                for (int cx = x * dim / cells; cx < (x + 1) * dim / cells; ++cx) {
+            for (int cy = rows.begin; cy < rows.end; ++cy) {
+                for (int cx = cols.begin; cx < cols.end; ++cx) {
                     const int i = cy * dim + cx;
                     r = std::max(r, reads[i]);
                     w = std::max(w, writes[i]);
-                    if (reads[i] + writes[i] > reads[best] + writes[best]) best = i;
                 }
             }
             canvas.fill(cell, activityColor(r, w));
             if (bbus) canvas.frame(cell, 0xFF2B343Du);
-            if (hot && cell.contains(ctx.in.mx, ctx.in.my)) hovered = best;
+            if (hot && cell.contains(ctx.in.mx, ctx.in.my)) hovered = rows.begin * dim + cols.begin;
         }
     }
     if (hovered >= 0 && ctx.in.pressed) mem_trace_cell = hovered;
     const int selected = hovered >= 0 ? hovered : mem_trace_cell;
     if (selected >= 0) {
-        const auto bucket = [&](int value) { return ((value + 1) * cells - 1) / dim; };
-        const int x = bucket(selected % dim), y = bucket(selected / dim);
+        const int x = grid.cell(selected % dim), y = grid.cell(selected / dim);
         canvas.frame({map.x + x * side / cells, map.y + y * side / cells,
                       (x + 1) * side / cells - x * side / cells, (y + 1) * side / cells - y * side / cells}, 0xFFFFFFFFu);
     }
@@ -604,13 +606,18 @@ void Visualizer::drawMemoryHeat(const Bus& bus, Rect a) {
     if (selected < 0) {
         lines = {"Hover to inspect.", "Click to pin an address."};
     } else {
+        const auto rows = grid.span(grid.cell(selected / dim));
+        const auto cols = grid.span(grid.cell(selected % dim));
         if (bbus) lines = {fmt("$21%02X  %s", selected, bbusName(selected).c_str())};
-        else {
+        else if (!wram && (rows.end - rows.begin > 1 || cols.end - cols.begin > 1)) {
+            lines = {fmt("Bank %02X-%02X Page %02X-%02X", rows.begin, rows.end - 1, cols.begin, cols.end - 1)};
+        } else {
             const int bank = wram ? 0x7E + (selected >> 11) : selected >> 8;
             const int start = wram ? ((selected & 0x7FF) << 5) : ((selected & 0xFF) << 8);
             lines = {fmt("$%02X:%04X-%04X", bank, start, start + (wram ? 31 : 255))};
         }
-        lines.push_back(fmt("Read %3u   Write %3u", reads[selected], writes[selected]));
+        const auto counts = grid.totals(rows, cols, reads, writes);
+        lines.push_back(fmt("Read %u   Write %u", counts.reads, counts.writes));
         if (hovered < 0) lines.emplace_back("Pinned");
     }
     textLines({left + 10, top + 122, info_w - 20, 58}, lines);

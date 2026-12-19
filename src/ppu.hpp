@@ -48,11 +48,15 @@ public:
     uint8_t layerMaskSub() const { return user_sub; }
     void setSpriteLimit(bool on) { sprite_limit = on; }
     void setColorMath(bool on) { color_math_on = on; }
+    bool colorMath() const { return color_math_on; }
 
     const uint8_t* vramBytes() const { return reinterpret_cast<const uint8_t*>(vram.data()); }
     const uint16_t* vramWords() const { return vram.data(); }
     const uint16_t* cgramWords() const { return cgram.data(); }
     const uint8_t* oamBytes() const { return oam.data(); }
+    uint16_t* vramWords() { return vram.data(); }
+    uint16_t* cgramWords() { return cgram.data(); }
+    uint8_t* oamBytes() { return oam.data(); }
     uint8_t bgMode() const { return bgmode & 7; }
     uint8_t inidisp() const { return display; }
     uint8_t mainLayers() const { return tm; }

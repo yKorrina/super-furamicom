@@ -179,11 +179,12 @@ int App::run(const Options& options) {
     if (options.manipulator) settings.manipulator = true;
     if (in_game) {
         if (settings.visualizer) openTool(vis, "Visualizer", 980, 720);
-        if (settings.manipulator) openTool(man, "Manipulator", 640, 400);
+        if (settings.manipulator) openTool(man, "Manipulator", 720, 480);
     }
 
     fps_since = SDL_GetTicks();
 #ifdef SF_DEV_HOOKS
+    if (const char* mt = std::getenv("SF_MANTAB")) man.selectTab(std::atoi(mt));
     if (const char* vt = std::getenv("SF_VISTAB")) {
         const char* view = std::getenv("SF_VISVIEW");
         vis.selectTab(std::atoi(vt), view ? std::atoi(view) : 0);
@@ -260,7 +261,7 @@ int App::run(const Options& options) {
         if (active != was_active) audio_out.restart();
         was_active = active;
 
-        const bool measure = active && (settings.show_frametime || vis.showingPerf());
+        const bool measure = active && (settings.show_frametime || vis.showingPerf() || man.showingPerf());
         if (!measure) perf.interrupt();
         double work_start = 0.0;
         bool measure_frame = false;
@@ -298,11 +299,11 @@ int App::run(const Options& options) {
                 PerfDisplay timing{};
                 if (vis.showingPerf()) {
                     timing = {in_game ? sys.frameRate() : 0.0, pacer.frameDelay() * 1000.0, pacer.videoSync(),
-                              !sound_held && trace_path.empty() && !net.active() ? run_ahead_now : 0};
+                              !sound_held && trace_path.empty() && !net.active() && !man.hasFreezes() ? run_ahead_now : 0};
                 }
                 vis.draw(sys, perf, settings, timing, in_game);
             }
-            if (man.isOpen()) man.draw(sys, settings);
+            if (man.isOpen() && man.draw(sys, settings, perf, ahead, in_game, net.active())) applySettings();
         }
         if (in_game && now - last_save_check >= (uint32_t)settings.save_interval * 1000u) {
             last_save_check = now;
@@ -368,7 +369,7 @@ void App::shortenSwapQueue() {
 
 void App::watchSpeed() {
     // input changes make run-ahead redo frames; drop it if this PC can't keep up
-    if (run_ahead_now == 0) return;
+    if (run_ahead_now == 0 || man.hasFreezes()) return;
     const double budget = 1.0 / sys.frameRate();
     if (pacer.workPeak() > budget * 0.8) {
         if (++slow_frames > 180) {
@@ -573,6 +574,7 @@ void App::openPads() {
 
 void App::openTool(ToolWindow& tool, const char* title, int width, int height) {
     if (!tool.open(title, width, height, window)) return;
+    if (&tool == &man) SDL_SetWindowMinimumSize(SDL_GetWindowFromID(tool.windowID()), (int)(600 * scale), (int)(408 * scale));
 #ifdef _WIN32
     WindowMotion::watch(*this, SDL_GetWindowFromID(tool.windowID()));
 #endif
@@ -714,6 +716,7 @@ void App::stopGame() {
     sys.flushSave();
     in_game = false;
     perf.reset();
+    man.clearFreezes();
     sys.bus.setTraceEnabled(false);
     sys.apu.clearAudio();
     SDL_SetWindowTitle(window, "Super Furamicom");
@@ -1155,7 +1158,7 @@ void App::handleKey(const SDL_KeyboardEvent& k) {
         return;
     }
     if (sc == settings.hotkeys[HotManipulator]) {
-        if (man.isOpen()) man.close(); else openTool(man, "Manipulator", 640, 400);
+        if (man.isOpen()) man.close(); else openTool(man, "Manipulator", 720, 480);
         return;
     }
     if ((k.keysym.mod & KMOD_CTRL) && sc == SDL_SCANCODE_O) {
@@ -1193,7 +1196,11 @@ void App::handleKey(const SDL_KeyboardEvent& k) {
 }
 
 void App::runFrame(const Inputs& in) {
-    const int frames_ahead = (trace_path.empty() && !net.active()) ? run_ahead_now : 0;
+    int frames_ahead = (trace_path.empty() && !net.active()) ? run_ahead_now : 0;
+    if (man.hasFreezes() && !net.active()) {
+        man.applyFreezes(sys);
+        frames_ahead = 0;
+    }
     ahead.frame(sys, frames_ahead, in);
     if (settings.rewind && !net.active() && ++rewind_tick >= 2) {
         rewind_tick = 0;
@@ -1240,6 +1247,7 @@ void App::emulate(int frames) {
             const Inputs in = gatherInput();
             sys.bus.setInput(0, in[0]);
             sys.bus.setInput(1, in[1]);
+            if (man.hasFreezes()) man.applyFreezes(sys);
             sys.runFrame();
             ++fps_frames;
         }
@@ -1581,7 +1589,7 @@ void App::onMenu(int id) {
         if (vis.isOpen()) vis.close(sys.bus); else openTool(vis, "Visualizer", 980, 720);
         break;
     case MManipulator:
-        if (man.isOpen()) man.close(); else openTool(man, "Manipulator", 640, 400);
+        if (man.isOpen()) man.close(); else openTool(man, "Manipulator", 720, 480);
         break;
     case MScreenshot: takeScreenshot(); break;
     case MControls:
@@ -1733,7 +1741,12 @@ void App::drawLibrary() {
 }
 
 void App::drawGameOverlay() {
-    const ui::Theme& t = *ctx.theme;
+    constexpr uint32_t hud_fill = 0xFF101318u, hud_border = 0xFF3A424Eu, hud_text = 0xFFE6E6E6u;
+    const auto badge = [&](Rect box, const std::string& text) {
+        canvas.fill(box, hud_fill);
+        canvas.frame(box, hud_border);
+        canvas.textIn(box, text, hud_text, ui::FontId::Mono);
+    };
     const int W = canvas.width();
     bool menu_shown = settings.menu_in_game && !settings.fullscreen;
 #ifdef _WIN32
@@ -1750,12 +1763,10 @@ void App::drawGameOverlay() {
         char text[160];
         if (net.active()) std::snprintf(text, sizeof text, "%s", net.status().c_str());
         else if (user_paused) std::snprintf(text, sizeof text, "Paused");
-        else std::snprintf(text, sizeof text, "%.1f fps", fps);
-        const int tw = ui::Canvas::textWidth(text) + 12;
+        else std::snprintf(text, sizeof text, "%.1f FPS", fps);
+        const int tw = ui::Canvas::textWidth(text, ui::FontId::Mono) + 12;
         const Rect box{6, top + 6, tw, 18};
-        canvas.fill(box, t.face);
-        canvas.thinBevel(box, t, false);
-        canvas.textIn(box, text, t.text);
+        badge(box, text);
         badge_right = box.x + box.w;
     }
     if (settings.show_frametime && W >= 160) {
@@ -1763,8 +1774,8 @@ void App::drawGameOverlay() {
         const int x = W - width - 6;
         const Rect box{x, top + (x < badge_right + 6 ? 30 : 6), width, 76};
         const double target_ms = 1000.0 / sys.frameRate();
-        canvas.fill(box, 0xFF101010u);
-        canvas.frame(box, 0xFF7E7E7Eu);
+        canvas.fill(box, hud_fill);
+        canvas.frame(box, hud_border);
         if (perf.size()) {
             const auto s = perf.summary(target_ms);
             char text[80];
@@ -1776,11 +1787,9 @@ void App::drawGameOverlay() {
         drawPerfGraph(canvas, {x + 6, box.y + 23, width - 12, 47}, perf, 120, target_ms, &PerfSample::frame_ms, false);
     }
     if (SDL_GetTicks() < toast_until) {
-        const int tw = ui::Canvas::textWidth(toast) + 16;
+        const int tw = ui::Canvas::textWidth(toast, ui::FontId::Mono) + 16;
         const Rect box{6, canvas.height() - 28, tw, 22};
-        canvas.fill(box, t.face);
-        canvas.bevel(box, t, false);
-        canvas.textIn(box, toast, t.text);
+        badge(box, toast);
     }
 }
 

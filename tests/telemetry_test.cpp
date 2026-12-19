@@ -1,5 +1,6 @@
 #include "apu.hpp"
 #include "bus.hpp"
+#include "heatmap_grid.hpp"
 #include "ppu.hpp"
 
 #include <cstdio>
@@ -87,6 +88,22 @@ int main() {
     apu.queueSamples({-32768, 23, 500, -1024});
     expect(apu.recentStereoPeak(left, right) && left == 32768 && right == 1024 &&
            apu.bufferedFrames() == 2, "stereo peaks preserve separate channels without consuming samples");
+
+    const HeatmapGrid compact{5, 2}, full{5, 5};
+    uint8_t reads[25]{}, writes[25]{};
+    reads[12] = 255;
+    reads[14] = 10;
+    writes[24] = 11;
+    reads[11] = writes[8] = 255;
+    const auto bucket = compact.span(1);
+    const auto busy = compact.totals(bucket, bucket, reads, writes);
+    expect(bucket.begin == 2 && bucket.end == 5 && compact.cell(bucket.begin) == 1 && compact.cell(4) == 1,
+           "compact grid maps every page back to its displayed bucket");
+    expect(busy.reads == 265 && busy.writes == 11, "compact totals include every covered page and exclude neighbors");
+    const auto empty = compact.totals(compact.span(0), compact.span(0), reads, writes);
+    expect(!empty.reads && !empty.writes, "inactive cells have zero totals");
+    const auto single = full.totals(full.span(2), full.span(2), reads, writes);
+    expect(single.reads == 255 && !single.writes, "one page per cell retains exact counts");
     if (!failures) std::puts("telemetry_test: ok");
     return failures != 0;
 }

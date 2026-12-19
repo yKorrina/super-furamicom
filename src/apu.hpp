@@ -72,6 +72,7 @@ public:
     const DSP& sound() const { return dsp; }
     uint8_t dspRegister(uint8_t r) const { return dsp.read(r); }
     const uint8_t* ram() const { return aram.data(); }
+    uint8_t* ram() { return aram.data(); }
     const std::array<uint8_t, 4>& portsToSMP() const { return to_smp; }
     const std::array<uint8_t, 4>& portsToCPU() const { return to_cpu; }
     const TimerState& timer(int n) const { return timers[n % 3]; }
