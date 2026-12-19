@@ -206,6 +206,10 @@ with tempfile.TemporaryDirectory() as test:
         advanced = child(settings, "Show advanced settings")
         tabs = child(settings, cls="SysTabControl32")
         assert u.SendMessageW(tabs, 0x1304, 0, 0) == 4  # TCM_GETITEMCOUNT
+        frametime = child(settings, "Show frametime graph", "Button")
+        assert frametime and u.SendMessageW(frametime, 0xF0, 0, 0) == 0  # BM_GETCHECK
+        click(frametime)
+        assert u.SendMessageW(frametime, 0xF0, 0, 0) == 1
         preset = eventually(lambda: combo_with_option(settings, "Consumer TV"))
         u.SendMessageW(settings, 0x28, preset, 1)  # WM_NEXTDLGCTL
         eventually(lambda: keyboard_focus(settings) == preset)
@@ -230,6 +234,7 @@ with tempfile.TemporaryDirectory() as test:
         ini = fixture / "furamicom.ini"
         click(child(settings, "Apply"))
         eventually(lambda: "audio_buffer_ms=24" in ini.read_text(encoding="utf-8").splitlines())
+        assert "show_frametime=1" in ini.read_text(encoding="utf-8").splitlines()
         press(buffer, 0x26)  # Up selects 20 ms again
         eventually(lambda: u.SendMessageW(buffer, 0x147, 0, 0) == default_buffer)
         eventually(lambda: is_above(track, tabs))
@@ -333,6 +338,8 @@ with tempfile.TemporaryDirectory() as test:
         set_text(folder_fields[0], str(roms))
         click(child(wizard, "Next >"))
         eventually(lambda: child(wizard, "Picture") and child(wizard, "Video signal:"))
+        frametime = eventually(lambda: child(wizard, "Show frametime graph", "Button"))
+        assert u.SendMessageW(frametime, 0xF0, 0, 0) == 1
         click(child(wizard, "Show advanced settings"))
         eventually(lambda: not child(wizard, "Advanced"))
         click(child(wizard, "Next >"))

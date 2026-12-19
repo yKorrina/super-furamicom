@@ -774,13 +774,15 @@ void App::Win32Ui::buildOptionsPage() {
                                 buildOptionsPage();
                             }, CrtPreset);
         });
-        const int row = y, column = w / 3;
+        const int row = y, column = w / 4;
         w = column;
         check("CRT filter", edit.crt);
         x += column; y = row;
         check("Fullscreen", edit.fullscreen);
         x += column; y = row;
         check("Show frame rate", edit.show_fps);
+        x += column; y = row;
+        check("Show frametime graph", edit.show_frametime);
         x = 28; w = 564;
         if (!edit.show_advanced) break;
         beginAdvanced();
