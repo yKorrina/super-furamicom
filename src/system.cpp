@@ -10,6 +10,7 @@ namespace {
 
 constexpr uint32_t kStateMagic = 0x54534653;   // "SFST"
 constexpr uint32_t kStateVersion = 1;
+constexpr uint32_t kBsxPackStateVersion = 2;
 
 uint32_t crc32(const std::vector<uint8_t>& data) {
     uint32_t crc = 0xFFFFFFFFu;
@@ -59,7 +60,8 @@ bool System::load(const std::string& path, std::string& error) {
     const std::size_t slash = path.find_last_of("/\\");
     base_path = dot != std::string::npos && (slash == std::string::npos || dot > slash) ? path.substr(0, dot) : path;
     save_path = findSave(path);
-    rom_crc = crc32(cart->romData()) ^ crc32(cart->slotData()) ^ crc32(cart->bsxPackData());
+    legacy_rom_crc = crc32(cart->romData()) ^ crc32(cart->slotData());
+    rom_crc = legacy_rom_crc ^ crc32(cart->bsxPackData());
     if (cart->hasBattery()) cart->loadSave(save_path);
     saved_copy = cart->saveRAM();
     saved_clock = cart->clockOffset();
@@ -139,7 +141,8 @@ std::vector<uint8_t> System::saveState() {
 
 void System::saveState(std::vector<uint8_t>& out) {
     State s(out);
-    uint32_t magic = kStateMagic, version = kStateVersion, crc = rom_crc;
+    uint32_t magic = kStateMagic, crc = rom_crc;
+    uint32_t version = cart && !cart->bsxPackData().empty() ? kBsxPackStateVersion : kStateVersion;
     s.all(magic, version, crc);
     cpu.serialize(s);
     ppu.serialize(s);
@@ -175,11 +178,13 @@ bool System::loadState(const std::vector<uint8_t>& data, std::string& error) {
         error = "That isn't a Super Furamicom save state.";
         return false;
     }
-    if (version != kStateVersion) {
+    const bool with_pack = !cart->bsxPackData().empty();
+    if (version != kStateVersion && !(with_pack && version == kBsxPackStateVersion)) {
         error = "The save state is from a different version.";
         return false;
     }
-    if (crc != rom_crc) {
+    const uint32_t expected_crc = version == kStateVersion ? legacy_rom_crc : rom_crc;
+    if (crc != expected_crc) {
         error = "The save state belongs to a different game.";
         return false;
     }

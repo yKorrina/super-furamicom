@@ -172,14 +172,25 @@ int main() {
         }
         auto first = makeFlash(), second = first;
         second[0] ^= 0x80;
-        const auto a = dir / "first.bs", b = dir / "second.bs";
-        if (writeImage(dir / "bios.sfc", makeBios()) && writeImage(a, first) && writeImage(b, second)) {
+        const auto a = dir / "first.bs", b = dir / "second.bs", bios_path = dir / "bios.sfc";
+        if (writeImage(bios_path, makeBios()) && writeImage(a, first) && writeImage(b, second)) {
             auto sys = std::make_unique<System>();
             std::string error;
+            bool bios_loaded = sys->load(bios_path.string(), error);
+            expect(bios_loaded, "load the BIOS to get a version-1 state header");
+            const auto bios_state = sys->saveState();
             if (sys->load(a.string(), error)) {
                 const auto saved = sys->saveState();
                 const auto fingerprint = sys->romCRC();
                 expect(sys->loadState(saved, error), "the same pack accepts its save state");
+                if (bios_loaded) {
+                    auto legacy = saved;
+                    std::memcpy(legacy.data(), bios_state.data(), 3 * sizeof(uint32_t));
+                    expect(sys->loadState(legacy, error), "the same pack accepts a legacy BIOS-only version-1 state");
+                    auto wrong = saved;
+                    std::memcpy(wrong.data() + 2 * sizeof(uint32_t), bios_state.data() + 2 * sizeof(uint32_t), sizeof(uint32_t));
+                    expect(!sys->loadState(wrong, error), "version-2 states do not accept the BIOS-only fingerprint");
+                }
                 if (sys->load(b.string(), error)) {
                     expect(sys->romCRC() != fingerprint, "equal-sized packs have distinct game fingerprints");
                     expect(!sys->loadState(saved, error) && error == "The save state belongs to a different game.",
