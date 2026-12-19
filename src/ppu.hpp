@@ -152,8 +152,9 @@ private:
     std::array<Layer, 5> line{};
     std::array<std::array<uint8_t, 256>, 6> window_mask{};
 
-    bool vramWritable() const { return (display & 0x80) || in_vblank; }
+    bool vramAccessible() const { return (display & 0x80) || in_vblank; }
     uint16_t vramMapped() const;
+    void prefetchVRAM();
     void vramIncrement(bool high);
     void writeOAM(uint8_t value);
     uint8_t readOAM();
