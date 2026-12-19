@@ -147,12 +147,14 @@ faceplate scatter. Gameplay captures show the model's rendered effects, not
 agreement to those measurements.
 
 The desktop renders the CRT at the pixel dimensions of the aspect-correct
-game rectangle. At 1:1 texture sampling, each pixel of the phosphor mask
-tile maps directly to an output pixel; SDL no longer blends neighboring mask
-pixels at ordinary window sizes. If the rectangle exceeds **1920 × 1080**,
-the render size is reduced proportionally and SDL scales it linearly to
-bound CPU cost. That fallback can still soften the mask or cause moiré.
-Headless captures retain their fixed CRT output dimensions.
+game rectangle up to 850,000 pixels. Above that budget, it divides both
+dimensions by the smallest whole number that fits, rounding down, then
+centers the result enlarged by exactly that factor with nearest-neighbor
+sampling. For example, a 1411 × 1080 game rectangle shades 705 × 540 pixels
+and displays them at 1410 × 1080. The mask can look coarser at larger scales,
+but each mask pixel covers an equal block of display pixels, avoiding the
+moiré from fractional texture scaling. Headless captures retain their fixed
+CRT output dimensions.
 
 Consumer TV defaults to 3% curvature and 6% vignette. The curvature slider
 can flatten the geometry completely without disabling the other CRT effects.

@@ -592,8 +592,6 @@ void App::ensureTextures() {
 // and scrolling doesn't shimmer, without the blur of smooth scaling.
 void App::drawPicture(const SDL_Rect& src, const SDL_Rect& dst) {
     if (settings.crt && crt_tex) {
-        SDL_SetTextureScaleMode(crt_tex, crt_tex_w == dst.w && crt_tex_h == dst.h ?
-                               SDL_ScaleModeNearest : SDL_ScaleModeLinear);
         SDL_RenderCopy(renderer, crt_tex, nullptr, &dst);
         return;
     }
@@ -1393,9 +1391,13 @@ void App::drawGame(int width, int height) {
     picture = {g.x, g.y, g.w, g.h};
     if (g.w <= 0 || g.h <= 0) return;
 
-    const double crt_scale = std::min({1.0, 1920.0 / g.w, 1080.0 / g.h});
-    const int cw = std::max(1, (int)std::lround(g.w * crt_scale));
-    const int ch = std::max(1, (int)std::lround(g.h * crt_scale));
+    constexpr int crt_pixel_budget = 850000;
+    int crt_scale = 1;
+    if (settings.crt) {
+        while (int64_t(g.w / crt_scale) * (g.h / crt_scale) > crt_pixel_budget)
+            ++crt_scale;
+    }
+    const int cw = g.w / crt_scale, ch = g.h / crt_scale;
     const bool crt_resized = settings.crt && (crt_tex_w != cw || crt_tex_h != ch);
     const bool analog_video = settings.video_out > 0 || settings.video_rgb_bw;
     if (new_frame) {
@@ -1417,6 +1419,7 @@ void App::drawGame(int width, int height) {
                 crt_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, cw, ch);
                 crt_tex_w = cw;
                 crt_tex_h = ch;
+                if (crt_tex) SDL_SetTextureScaleMode(crt_tex, SDL_ScaleModeNearest);
             }
             if (crt_tex) {
                 crt_picture.resize((std::size_t)cw * ch);
@@ -1435,6 +1438,12 @@ void App::drawGame(int width, int height) {
         sharp_dirty = true;
     }
     const SDL_Rect src{0, 0, PPU::kWidth, lines};
+    if (settings.crt && crt_tex) {
+        picture.w = cw * crt_scale;
+        picture.h = ch * crt_scale;
+        picture.x += (g.w - picture.w) / 2;
+        picture.y += (g.h - picture.h) / 2;
+    }
     drawPicture(src, picture);
 }
 
