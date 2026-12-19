@@ -103,6 +103,10 @@ int main() {
     bool dma_ok = true;
     for (int i = 0; i < 8; ++i) dma_ok &= peek(0x3100 + i) == rom[i];
     CHECK(dma_ok, "DMA copy mismatch");
+    sys.bus.write(0x7E1000, 0x5A);
+    CHECK(peek(0x00230E) == 0x5A, "S-CPU $230E should preserve the bus value");
+    sys.bus.write(0x7E1000, 0xA5);
+    CHECK(peek(0x80230E) == 0xA5, "mirrored S-CPU $230E should preserve the bus value");
     const uint32_t expected[] = {0x00123400, 15, 0, 0x00010004, 0x00020002, 0};
     result = 0x3020;
     for (uint32_t want : expected) {
