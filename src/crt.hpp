@@ -32,7 +32,7 @@ struct Point { float x, y; };
 
 // Destination to source, both in normalized screen coordinates [-1, 1].
 constexpr Point warp(float x, float y, float curvature) {
-    const float bend = 0.24f * curvature;
+    const float bend = 0.12f * curvature;
     return {x * (1.0f + bend * y * y), y * (1.0f + bend * x * x)};
 }
 
@@ -56,23 +56,23 @@ private:
     static Pixel blur(Pixel a, Pixel b, Pixel c);
     static std::array<Pixel, 24> maskTile(Mask mask, float strength);
     void prepareGeometry(int w, int h, int sw, int sh, float curvature, float vignette,
-                         float convergence, bool beam, unsigned field_index);
+                         float convergence, int phases, unsigned field_index);
     void prepareGamma(float gamma);
     void preparePicture(const uint32_t* src, int w, int h, int pitch,
                         float bloom, float brightness, float contrast, float saturation);
-    void prepareTrace(int w, int h, float scan, float bloom, uint32_t frame_index, bool reset);
+    void prepareTrace(int w, int h, int phases, float scan, float bloom, uint32_t frame_index, bool reset);
 
     int width_ = 0, height_ = 0, src_width_ = 0, src_height_ = 0;
     float curvature_ = -1.0f, vignette_ = -1.0f, convergence_ = -1.0f, gamma_ = -1.0f;
     float scan_ = -1.0f;
-    bool beam_ = false;
+    int trace_phases_ = 0, lut_phases_ = 0;
     uint32_t last_frame_ = 0;
     std::array<std::vector<Sample>, 3> geometry_;
     std::array<std::array<uint32_t, 2>, 3> noise_offsets_{};
     std::array<float, 256> input_{};
     std::array<uint8_t, 4096> output_{};
-    static constexpr int phases = 3, levels = 64;
-    std::array<std::array<std::array<float, levels>, 3>, phases> beam_weights_{};
+    static constexpr int max_phases = 12, levels = 64;
+    std::array<std::array<std::array<float, levels>, 3>, max_phases> beam_weights_{};
     std::vector<Pixel> picture_, horizontal_, glow_, spot_, trace_;
     std::vector<uint8_t> current_;
 };

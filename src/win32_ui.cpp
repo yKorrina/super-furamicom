@@ -761,6 +761,7 @@ void App::Win32Ui::buildOptionsPage() {
                                 else edit.applyCrtPreset(i);
                                 buildOptionsPage();
                             }, CrtPreset);
+            slider("Curvature:", edit.crt_curvature, 0, 100, "%", true);
         });
         const int row = y, column = w / 3;
         w = column;
@@ -791,7 +792,6 @@ void App::Win32Ui::buildOptionsPage() {
             break;
         case 1:
             columns([&] {
-                slider("Curvature:", edit.crt_curvature, 0, 100, "%", true);
                 slider("Vignette:", edit.crt_vignette, 0, 100, "%", true);
             }, [&] { slider("Convergence:", edit.crt_convergence, 0, 100, "%", true); });
             break;
