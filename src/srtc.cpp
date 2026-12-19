@@ -20,8 +20,8 @@ void SRTC::setOffset(int64_t seconds) {
 
 void SRTC::run(int64_t master_clocks) {
     sim_clocks += master_clocks;
-    while (sim_clocks >= 21477272) {
-        sim_clocks -= 21477272;
+    while (sim_clocks >= clock_util::kMasterClockHz) {
+        sim_clocks -= clock_util::kMasterClockHz;
         ++sim_seconds;
     }
 }
@@ -99,4 +99,5 @@ void SRTC::serialize(State& s) {
 void SRTC::serializeClock(State& s) {
     s.tag("SCLK");
     s.all(sim_seconds, sim_clocks);
+    if (!s.saving && (sim_clocks < 0 || sim_clocks >= clock_util::kMasterClockHz)) s.ok = false;
 }

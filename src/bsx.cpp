@@ -7,8 +7,6 @@
 
 namespace {
 
-constexpr int64_t kMasterClockHz = 21477272;
-
 // Sharp 8M Memory Pack vendor info table returned in command 0x75 mode
 uint8_t vendorByte(uint32_t offset) {
     const uint32_t idx = offset & 0xFFFF;
@@ -67,8 +65,8 @@ void BSX::reset() {
 
 void BSX::run(int64_t master_clocks) {
     sim_clocks += master_clocks;
-    while (sim_clocks >= kMasterClockHz) {
-        sim_clocks -= kMasterClockHz;
+    while (sim_clocks >= clock_util::kMasterClockHz) {
+        sim_clocks -= clock_util::kMasterClockHz;
         ++sim_seconds;
     }
 }
@@ -505,4 +503,5 @@ void BSX::serialize(State& s) {
         if (!s.saving && st.pos >= 18) st.pos = 0;
     }
     s.all(r2194, r2196, r2197, r2198, r2199, sim_seconds, sim_clocks, saved_offset);
+    if (!s.saving && (sim_clocks < 0 || sim_clocks >= clock_util::kMasterClockHz)) s.ok = false;
 }

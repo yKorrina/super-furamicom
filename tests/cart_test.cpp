@@ -53,6 +53,18 @@ std::vector<uint8_t> sufamiGame() {
 } // namespace
 
 int main() {
+    {
+        SRTC rtc;
+        State bad;
+        bad.tag("SCLK");
+        int64_t time = 0, clocks = -1;
+        bad.all(time, clocks);
+        const auto bytes = bad.data();
+        State input(bytes);
+        rtc.serializeClock(input);
+        expect(!input.finished(), "S-RTC rejects a negative clock remainder");
+    }
+
     // BIOS and game given separately
     {
         System sys;

@@ -27,9 +27,37 @@ void strobe(Bus& bus) {
     bus.write(0x4016, 0);
 }
 
+void testCounterLatch() {
+    System sys;
+    Bus& bus = sys.bus;
+    const auto readCounter = [&](uint32_t reg) {
+        const int low = bus.read(reg);
+        return low | ((bus.read(reg) & 1) << 8);
+    };
+    bus.advance(80);
+    bus.write(0x4201, 0x00);
+    expect(readCounter(0x213C) == 20 && readCounter(0x213D) == 0,
+           "WRIO falling edge latches H/V");
+
+    bus.advance(1364);
+    bus.write(0x000000, 0xA5);
+    expect(bus.read(0x2137) == 0xA5, "SLHV returns CPU open bus with WRIO low");
+    expect(readCounter(0x213C) == 20 && readCounter(0x213D) == 0,
+           "SLHV preserves both counters while WRIO is low");
+
+    bus.write(0x4201, 0x80);
+    expect(readCounter(0x213C) == 20 && readCounter(0x213D) == 0,
+           "WRIO rising edge does not latch H/V");
+    bus.write(0x000000, 0x5A);
+    expect(bus.read(0x2137) == 0x5A, "SLHV returns CPU open bus with WRIO high");
+    expect(readCounter(0x213C) == bus.hClock() / 4 && readCounter(0x213D) == 1,
+           "SLHV latches both counters while WRIO is high");
+}
+
 } // namespace
 
 int main() {
+    testCounterLatch();
     System sys;
     Bus& bus = sys.bus;
     bus.reset();
