@@ -164,7 +164,6 @@ int main() {
         for (int i = 0; i < 18; ++i) sys->cart->readB(0x92, pkt[i]);
         expect(pkt[10] == sec0, "BS-X save state restores emulated clock");
         (void)b;
-
     }
 
     if (failures) return 1;
