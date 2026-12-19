@@ -220,6 +220,9 @@ private:
     void setupDialog();
     void startSetup();
     void countSetupFolder();
+    std::string setupFolderStatus() const;
+    void cancelSetup();
+    void advanceSetup();
     void openFolder(const std::string& path);
     void aboutDialog();
     static std::string aboutText();

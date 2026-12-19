@@ -2223,6 +2223,15 @@ void App::countSetupFolder() {
     for (const auto& g : found) setup_saves += g.has_save;
 }
 
+std::string App::setupFolderStatus() const {
+    if (setup_choice != 0 || setup_have.empty() || setup_counted != setup_have) return {};
+    if (setup_games < 0) return "Folder not found.";
+    if (setup_games == 0) return "No games in this folder yet.";
+    const auto games = std::to_string(setup_games) + (setup_games == 1 ? " game" : " games");
+    if (setup_saves == 0) return games + " found.";
+    return games + " and " + std::to_string(setup_saves) + (setup_saves == 1 ? " save found." : " saves found.");
+}
+
 void App::setupDialog() {
     const ui::Theme& t = *ctx.theme;
     bool close = false;
@@ -2292,16 +2301,8 @@ void App::setupDialog() {
                 countSetupFolder();
             }
         }
-        if (setup_choice == 0 && !setup_have.empty() && setup_counted == setup_have) {
-            char line[96];
-            if (setup_games < 0) std::snprintf(line, sizeof line, "Folder not found.");
-            else if (setup_games == 0) std::snprintf(line, sizeof line, "No games in this folder yet.");
-            else if (setup_saves > 0)
-                std::snprintf(line, sizeof line, "%d game%s and %d save%s found.", setup_games, setup_games == 1 ? "" : "s",
-                              setup_saves, setup_saves == 1 ? "" : "s");
-            else std::snprintf(line, sizeof line, "%d game%s found.", setup_games, setup_games == 1 ? "" : "s");
+        if (const auto line = setupFolderStatus(); !line.empty())
             ctx.label({have_field.x, have_field.y + 30, field_w, 20}, line);
-        }
         if (ctx.radio(ui::id("su.new"), {body.x, y + 86, body.w, 24}, "Make a new folder", setup_choice == 1)) setup_choice = 1;
         ctx.textField(ui::id("su.newpath"), new_field, setup_new, setup_focus == 2);
         if (ctx.button(ui::id("su.change"), {new_field.x + field_w + 8, new_field.y, 102, 26}, "Change...")) {
@@ -2336,20 +2337,28 @@ void App::setupDialog() {
         binding = -1;
     }
     if (cancel) {
-        binding = -1;
-        dialog = Dialog::None;
-        settings.save(settings_file);
+        cancelSetup();
         return;
     }
-    if (!next) return;
+    if (next) advanceSetup();
+}
+
+void App::cancelSetup() {
+    binding = -1;
+    dialog = Dialog::None;
+    settings.save(settings_file);
+}
+
+void App::advanceSetup() {
     if (setup_page == 1) {
+        if ((setup_choice == 0 ? setup_have : setup_new).empty()) return;
         setup_focus = 0;
         if (setup_choice == 0) {
             countSetupFolder();
             if (setup_games < 0) return;
         }
     }
-    if (setup_page < last) {
+    if (setup_page < (setup_custom ? 4 : 1)) {
         ++setup_page;
         return;
     }

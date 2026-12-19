@@ -40,8 +40,11 @@ private:
     void buildPause();
     void buildNetplay();
     void buildSettings();
-    void buildSettingsPage();
+    void buildOptionsPage();
+    void clearOptionsPage();
     void updateSettingsTabs();
+    void buildSetup();
+    void refreshSetupFolders();
     void refreshDialog();
     HWND dialogControl(const wchar_t* type, const std::string& title, DWORD style,
                        ui::Rect r, int id = 0, DWORD ex_style = 0);
@@ -75,6 +78,10 @@ private:
     HWND net_port = nullptr, net_address = nullptr, net_host = nullptr, net_join = nullptr;
     HWND net_disconnect = nullptr, net_status = nullptr, folder_list = nullptr;
     HWND pause_load = nullptr, pause_reset = nullptr, pause_power = nullptr;
+    HWND setup_have = nullptr, setup_new = nullptr, setup_have_radio = nullptr, setup_new_radio = nullptr;
+    HWND setup_status = nullptr, setup_next = nullptr;
+    std::string setup_status_text;
+    ULONGLONG setup_scan_after = 0;
     std::vector<HWND> page_controls;
     std::map<int, std::function<void()>> dialog_actions;
     std::map<HWND, std::function<void()>> sliders;

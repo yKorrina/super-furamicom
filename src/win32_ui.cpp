@@ -37,7 +37,15 @@ void setText(HWND control, const std::string& text) {
     SetWindowTextW(control, utf8ToWide(text).c_str());
 }
 
+std::string controlText(HWND control) {
+    const int length = GetWindowTextLengthW(control);
+    std::wstring text(length + 1, L'\0');
+    GetWindowTextW(control, text.data(), length + 1);
+    return windows_path::wideToUtf8(text.c_str());
+}
+
 constexpr wchar_t kLibraryClass[] = L"SuperFuramicomLibrary";
+constexpr int kSetupWidth = 620, kSetupShort = 300, kSetupTall = 530;
 
 SDL_Scancode keyScancode(WPARAM key, LPARAM state) {
     if (key == VK_PAUSE) return SDL_SCANCODE_PAUSE;
@@ -327,6 +335,7 @@ bool App::Win32Ui::hasModelessDialog() const {
     case Dialog::Pause:
     case Dialog::Netplay:
     case Dialog::Settings:
+    case Dialog::Setup:
     case Dialog::About:
     case Dialog::Message: return true;
     default: return false;
@@ -395,6 +404,7 @@ LRESULT CALLBACK App::Win32Ui::dialogProc(HWND hwnd, UINT event, WPARAM wp, LPAR
 void App::Win32Ui::closeDialogWindow() {
     if (dialog_window) DestroyWindow(dialog_window);
     dialog_window = tabs = net_port = net_address = net_status = folder_list = nullptr;
+    setup_have = setup_new = setup_have_radio = setup_new_radio = setup_status = setup_next = nullptr;
     dialog_actions.clear();
     dialog_changes.clear();
     sliders.clear();
@@ -420,6 +430,7 @@ void App::Win32Ui::syncDialog() {
     case Dialog::Pause: dialog_title = "Paused"; width = 280; height = 334; break;
     case Dialog::Netplay: dialog_title = "Netplay"; width = 520; height = 300; break;
     case Dialog::Settings: dialog_title = "Settings"; width = 620; height = 530; break;
+    case Dialog::Setup: dialog_title = "Super Furamicom Setup"; width = kSetupWidth; height = kSetupTall; break;
     case Dialog::About: dialog_title = "About Super Furamicom"; break;
     case Dialog::Message:
         dialog_title = app.message_title; dialog_text = app.message_text;
@@ -460,6 +471,7 @@ void App::Win32Ui::syncDialog() {
     dialog_actions[IDCANCEL] = close;
     if (kind == Dialog::Pause) buildPause();
     else if (kind == Dialog::Settings) buildSettings();
+    else if (kind == Dialog::Setup) buildSetup();
     else if (kind == Dialog::Netplay) buildNetplay();
     else {
         const bool about = kind == Dialog::About;
@@ -531,14 +543,8 @@ void App::Win32Ui::buildNetplay() {
                              {76, 68, 90, 26}, next_dialog_id++, WS_EX_CLIENTEDGE);
     net_address = dialogControl(L"EDIT", app.net_address, WS_TABSTOP | ES_AUTOHSCROLL,
                                 {96, 154, 200, 26}, next_dialog_id++, WS_EX_CLIENTEDGE);
-    auto read = [](HWND control) {
-        const int len = GetWindowTextLengthW(control);
-        std::wstring text(len + 1, L'\0');
-        GetWindowTextW(control, text.data(), len + 1);
-        return windows_path::wideToUtf8(text.c_str());
-    };
-    dialog_changes[net_port] = [this, read] { app.net_port = read(net_port); };
-    dialog_changes[net_address] = [this, read] { app.net_address = read(net_address); };
+    dialog_changes[net_port] = [this] { app.net_port = controlText(net_port); };
+    dialog_changes[net_address] = [this] { app.net_address = controlText(net_address); };
     net_host = dialogButton("Host Game", {358, 67, 136, 28}, [this] {
         if (app.in_game && !app.net.active()) app.hostNetplay();
     });
@@ -557,7 +563,7 @@ void App::Win32Ui::buildSettings() {
         const int page = TabCtrl_GetCurSel(tabs);
         if (page < 0 || page == app.settings_tab) return;
         app.settings_tab = page;
-        buildSettingsPage();
+        buildOptionsPage();
     };
     const int advanced_id = next_dialog_id++;
     HWND advanced = dialogControl(L"BUTTON", "Show advanced settings", BS_AUTOCHECKBOX | WS_TABSTOP,
@@ -588,11 +594,12 @@ void App::Win32Ui::updateSettingsTabs() {
         SendMessageW(tabs, TCM_INSERTITEMW, i, reinterpret_cast<LPARAM>(&item));
     }
     TabCtrl_SetCurSel(tabs, app.settings_tab);
-    buildSettingsPage();
+    buildOptionsPage();
 }
 
-void App::Win32Ui::buildSettingsPage() {
-    if (std::find(page_controls.begin(), page_controls.end(), GetFocus()) != page_controls.end()) SetFocus(tabs);
+void App::Win32Ui::clearOptionsPage() {
+    if (std::find(page_controls.begin(), page_controls.end(), GetFocus()) != page_controls.end())
+        SetFocus(tabs ? tabs : GetDlgItem(dialog_window, IDOK));
     for (HWND child : page_controls) {
         dialog_actions.erase(GetDlgCtrlID(child));
         sliders.erase(child);
@@ -603,9 +610,14 @@ void App::Win32Ui::buildSettingsPage() {
     binding_buttons.clear();
     active_binding = -1;
     folder_list = nullptr;
+}
+
+void App::Win32Ui::buildOptionsPage() {
+    clearOptionsPage();
     building_page = true;
     auto& edit = app.edit;
-    int x = 28, y = 52, w = 564, group_y = 0;
+    const bool setup = open_dialog == Dialog::Setup;
+    int x = 28, y = setup ? 72 : 52, w = 564, group_y = 0;
     const auto label = [&](const std::string& caption, ui::Rect r, DWORD style = SS_CENTERIMAGE) {
         return dialogControl(L"STATIC", caption, style | SS_NOPREFIX, r);
     };
@@ -695,12 +707,12 @@ void App::Win32Ui::buildSettingsPage() {
     const auto endAdvanced = [&] {
         x -= 12;
         w += 24;
-        HWND box = dialogControl(L"BUTTON", "Advanced", BS_GROUPBOX, {x, group_y, w, y - group_y + 4});
-        SetWindowPos(box, tabs, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        dialogControl(L"BUTTON", "Advanced", BS_GROUPBOX, {x, group_y, w, y - group_y + 4});
     };
 
-    switch (app.settings_tab) {
+    switch (setup ? app.setup_page - 2 : app.settings_tab) {
     case 0: {
+        edit.refreshCrtPreset();
         columns([&] {
             combo("Shape:", edit.aspect, {"TV (8:7)", "4:3", "Square pixels"});
             combo("Scaling:", edit.filter, {"Sharp", "Pixelated", "Smooth"});
@@ -713,7 +725,7 @@ void App::Win32Ui::buildSettingsPage() {
             pick("Interface size:", edit.ui_scale, {0, 100, 125, 150, 175, 200, 250},
                  {"Automatic", "100%", "125%", "150%", "175%", "200%", "250%"});
             preset = select("CRT preset:", edit.crt_preset, {"Custom", "Consumer TV", "PVM", "Arcade", "Living Room"},
-                            [this, &edit](int i) { edit.applyCrtPreset(i); buildSettingsPage(); });
+                            [this, &edit](int i) { edit.applyCrtPreset(i); buildOptionsPage(); });
         });
         const int row = y, column = w / 3;
         w = column;
@@ -726,7 +738,7 @@ void App::Win32Ui::buildSettingsPage() {
         if (!edit.show_advanced) break;
         beginAdvanced();
         select("Options:", app.video_advanced_group, {"Phosphors", "Geometry", "Color", "Signal", "Timing and scaling"},
-               [this](int i) { app.video_advanced_group = i; buildSettingsPage(); });
+               [this](int i) { app.video_advanced_group = i; buildOptionsPage(); });
         switch (app.video_advanced_group) {
         case 0:
             columns([&] {
@@ -856,14 +868,14 @@ void App::Win32Ui::buildSettingsPage() {
             if (!app.nativePickFolder(path)) return;
             edit.rom_folders.push_back(path);
             folder_sel = static_cast<int>(edit.rom_folders.size()) - 1;
-            buildSettingsPage();
+            buildOptionsPage();
         });
         dialogButton("Remove", {x + w - 100, y + 34, 100, 28}, [this, &edit] {
             const int index = ListView_GetNextItem(folder_list, -1, LVNI_SELECTED);
             if (index < 0 || index >= static_cast<int>(edit.rom_folders.size())) return;
             edit.rom_folders.erase(edit.rom_folders.begin() + index);
             folder_sel = index;
-            buildSettingsPage();
+            buildOptionsPage();
         }, !edit.rom_folders.empty());
         dialogButton("Open", {x + w - 100, y + 68, 100, 28}, [this, &edit] {
             const int index = ListView_GetNextItem(folder_list, -1, LVNI_SELECTED);
@@ -895,8 +907,135 @@ void App::Win32Ui::buildSettingsPage() {
     }
     for (auto it = page_controls.rbegin(); it != page_controls.rend(); ++it)
         SetWindowPos(*it, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetWindowPos(tabs, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (tabs) SetWindowPos(tabs, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     building_page = false;
+}
+
+void App::Win32Ui::buildSetup() {
+    clearOptionsPage();
+    dialog_actions.clear();
+    dialog_changes.clear();
+    while (HWND child = GetWindow(dialog_window, GW_CHILD)) DestroyWindow(child);
+    setup_have = setup_new = setup_have_radio = setup_new_radio = setup_status = nullptr;
+
+    const int page = app.setup_page;
+    const int height = page >= 2 ? kSetupTall : kSetupShort;
+    RECT rect{}, client{};
+    GetWindowRect(dialog_window, &rect);
+    GetClientRect(dialog_window, &client);
+    const int total_height = rect.bottom - rect.top + dialogPx(height) - client.bottom;
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof monitor;
+    int y = rect.top;
+    if (GetMonitorInfoW(MonitorFromWindow(dialog_window, MONITOR_DEFAULTTONEAREST), &monitor))
+        y = std::clamp<int>(y, monitor.rcWork.top, std::max(monitor.rcWork.top, monitor.rcWork.bottom - total_height));
+    SetWindowPos(dialog_window, nullptr, rect.left, y, rect.right - rect.left, total_height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+
+    static constexpr const char* titles[] = {
+        "Welcome to Super Furamicom", "Where are your games?", "Picture", "Sound", "Controls"
+    };
+    const int left = page == 0 ? 164 : 28;
+    HWND title = dialogControl(L"STATIC", titles[page], SS_CENTERIMAGE, {left, 12, 410, 32});
+    if (bold) SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(bold), FALSE);
+    if (page == 0) {
+        dialogControl(L"STATIC", "", SS_ETCHEDVERT, {144, 0, 2, height - 49});
+    } else {
+        dialogControl(L"STATIC", "", SS_ETCHEDHORZ, {0, 54, kSetupWidth, 2});
+    }
+    HWND icon = dialogControl(L"STATIC", "", SS_ICON, {page == 0 ? 55 : 564, page == 0 ? 44 : 12, 32, 32});
+    HICON app_icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
+    SendMessageW(icon, STM_SETICON, reinterpret_cast<WPARAM>(app_icon), 0);
+
+    const auto radio = [&](const char* text, ui::Rect bounds, bool first, bool checked, std::function<void()> action) {
+        const int id = next_dialog_id++;
+        HWND button = dialogControl(L"BUTTON", text, BS_AUTORADIOBUTTON | WS_TABSTOP | (first ? WS_GROUP : 0), bounds, id);
+        SendMessageW(button, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+        dialog_actions[id] = std::move(action);
+        return button;
+    };
+    if (page == 0) {
+        radio("Quick setup (recommended)", {left, 64, 400, 26}, true, !app.setup_custom,
+              [this] { app.setup_custom = false; });
+        radio("Custom setup", {left, 96, 400, 26}, false, app.setup_custom,
+              [this] { app.setup_custom = true; });
+    } else if (page == 1) {
+        setup_have_radio = radio("Use a folder I already have", {left, 68, 470, 24}, true, app.setup_choice == 0,
+                                 [this] { app.setup_choice = 0; });
+        setup_new_radio = radio("Make a new folder", {left, 156, 470, 24}, false, app.setup_choice == 1,
+                                [this] { app.setup_choice = 1; });
+        const auto field = [&](const std::string& path, int top, DWORD group) {
+            return dialogControl(L"EDIT", path, WS_TABSTOP | ES_AUTOHSCROLL | group,
+                                 {left + 24, top, 420, 26}, next_dialog_id++, WS_EX_CLIENTEDGE);
+        };
+        setup_have = field(app.setup_have, 97, WS_GROUP);
+        setup_new = field(app.setup_new, 185, 0);
+        setup_status = dialogControl(L"STATIC", "", SS_NOPREFIX | SS_CENTERIMAGE, {left + 24, 126, 420, 22});
+        setup_status_text.clear();
+        setup_scan_after = 0;
+        dialog_changes[setup_have] = [this] {
+            app.setup_have = controlText(setup_have);
+            app.setup_choice = 0;
+            setup_scan_after = GetTickCount64() + 250;
+        };
+        dialog_changes[setup_new] = [this] {
+            app.setup_new = controlText(setup_new);
+            app.setup_choice = 1;
+        };
+        dialogButton("Browse...", {480, 97, 112, 26}, [this] {
+            std::string path;
+            if (app.nativePickFolder(path)) setText(setup_have, path);
+        });
+        dialogButton("Change...", {480, 185, 112, 26}, [this] {
+            std::string path;
+            if (app.nativePickFolder(path)) setText(setup_new, (std::filesystem::u8path(path) / "Games").u8string());
+        });
+    } else {
+        const int id = next_dialog_id++;
+        HWND advanced = dialogControl(L"BUTTON", "Show advanced settings", BS_AUTOCHECKBOX | WS_TABSTOP,
+                                      {16, height - 39, 220, 28}, id);
+        SendMessageW(advanced, BM_SETCHECK, app.edit.show_advanced ? BST_CHECKED : BST_UNCHECKED, 0);
+        dialog_actions[id] = [this, advanced] {
+            app.edit.show_advanced = SendMessageW(advanced, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            buildOptionsPage();
+        };
+    }
+    dialogControl(L"STATIC", "", SS_ETCHEDHORZ, {0, height - 49, kSetupWidth, 2});
+    HWND back = dialogButton("< Back", {328, height - 39, 88, 28}, [this] {
+        if (app.setup_page > 0) {
+            --app.setup_page;
+            buildSetup();
+        }
+    }, page > 0);
+    SetWindowLongPtrW(back, GWL_STYLE, GetWindowLongPtrW(back, GWL_STYLE) | WS_GROUP);
+    setup_next = dialogButton(page == (app.setup_custom ? 4 : 1) ? "Finish" : "Next >",
+                              {424, height - 39, 88, 28}, [this] {
+        const int previous = app.setup_page;
+        app.advanceSetup();
+        if (app.dialog == Dialog::Setup && app.setup_page != previous) buildSetup();
+    }, true, IDOK);
+    dialogButton("Cancel", {520, height - 39, 88, 28}, [this] { app.cancelSetup(); }, true, IDCANCEL);
+    if (page >= 2) buildOptionsPage();
+    if (page == 1) refreshSetupFolders();
+    SendMessageW(dialog_window, DM_SETDEFID, IDOK, 0);
+    if (IsWindowVisible(dialog_window)) SetFocus(GetNextDlgTabItem(dialog_window, nullptr, FALSE));
+}
+
+void App::Win32Ui::refreshSetupFolders() {
+    if (controlText(setup_have) != app.setup_have) {
+        setText(setup_have, app.setup_have);
+        setup_scan_after = 0;
+    }
+    if (app.setup_choice == 0 && GetTickCount64() >= setup_scan_after) app.countSetupFolder();
+    const bool have = app.setup_choice == 0;
+    SendMessageW(setup_have_radio, BM_SETCHECK, have ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(setup_new_radio, BM_SETCHECK, have ? BST_UNCHECKED : BST_CHECKED, 0);
+    EnableWindow(setup_next, !(have ? app.setup_have : app.setup_new).empty());
+    const std::string status = app.setupFolderStatus();
+    if (status != setup_status_text) {
+        setText(setup_status, status);
+        setup_status_text = status;
+    }
 }
 
 void App::Win32Ui::refreshDialog() {
@@ -912,7 +1051,9 @@ void App::Win32Ui::refreshDialog() {
             setText(net_status, status);
             net_status_text = status;
         }
-    } else if (open_dialog == Dialog::Settings) {
+    } else if (open_dialog == Dialog::Setup && app.setup_page == 1) {
+        refreshSetupFolders();
+    } else if (open_dialog == Dialog::Settings || open_dialog == Dialog::Setup) {
         for (const auto& [index, button] : binding_buttons) {
             const auto sc = index < 100 ? app.edit.keys[index] : app.edit.hotkeys[index - 100];
             const auto text = index == active_binding ? "press a key..." : SDL_GetScancodeName(sc);
