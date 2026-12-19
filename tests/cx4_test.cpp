@@ -157,6 +157,13 @@ int main() {
     chip.write(0x7F47, 0x00);
     expect(chip.read(0x6800) == 0xAB && chip.read(0x6801) == 0xCD, "DMA");
 
+    expect(chip.read(0x7800) == 0xAB && chip.read(0x7801) == 0xCD, "DMA data visible in the RAM mirror");
+    chip.write(0x7000, 0x5A);
+    chip.write(0x7BFF, 0xA5);
+    chip.write(0x7C00, 0xFF);
+    expect(chip.read(0x6000) == 0x5A && chip.read(0x6BFF) == 0xA5, "RAM mirror writes share the same memory");
+    expect(chip.read(0x7C00) == 0 && chip.read(0x7000) == 0x5A, "RAM mirror stops before $7C00");
+
     State save;
     chip.serialize(save);
     expect(save.ok && !save.data().empty(), "state");
