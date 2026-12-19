@@ -320,6 +320,59 @@ void audioFrameBatches() {
     }
 }
 
+int audioWithPalTimerPacing(bool blocking, bool transient_stall = false) {
+    constexpr double game_hz = 21281370.0 / (1364.0 * 312.0);
+    constexpr double refresh_hz = 60.0, work = 0.011;
+    constexpr int rate = 48000, block = 256;
+    Pacer p;
+    p.setGameRate(game_hz);
+    p.setDisplay(refresh_hz, blocking);
+    p.restart(1.0);
+    APU apu;
+    AudioOut out;
+    out.configure(rate, 20 * APU::kSampleRate / 1000);
+    std::vector<int16_t> buf(block * 2), burst;
+    double now = 1.0, owed = 0.0, largest_gap = 0.0, last_batch = now;
+    int callback = 0;
+    bool stalled = false;
+    const auto playUntil = [&](double time) {
+        while (1.0 + callback * (double)block / rate < time) {
+            out.render(apu, buf.data(), block, 100);
+            ++callback;
+        }
+    };
+    while (now < 191.0) {
+        if (transient_stall && !stalled && now >= 5.0) {
+            now += 0.1;
+            p.restart(now);
+            stalled = true;
+        }
+        const double waited = p.waitTime(now);
+        now += waited;
+        playUntil(now);
+        const int frames = p.framesDue(now);
+        for (int i = 0; i < frames; ++i) {
+            playUntil(now);
+            largest_gap = std::max(largest_gap, now - last_batch);
+            last_batch = now;
+            owed += APU::kSampleRate / game_hz;
+            const int samples = (int)owed;
+            owed -= samples;
+            burst.resize(samples * 2);
+            apu.queueSamples(burst);
+            now += work;
+        }
+        const double submitted = now;
+        now = blocking ? (std::floor(submitted * refresh_hz + 1e-6) + 1.0) / refresh_hz : submitted;
+        p.presented(now, submitted, waited);
+    }
+    std::printf("PAL / 60 Hz %s: %.2f ms largest audio batch gap, %d underruns, %d ms final target\n",
+                blocking ? "blocking" : transient_stall ? "single stall" : "nonblocking",
+                largest_gap * 1000, out.underruns(), out.depthMs());
+    if (transient_stall) expect(out.depthMs() == 20, "audio recovers its low target after a single stall");
+    return out.underruns();
+}
+
 } // namespace
 
 int main() {
@@ -333,6 +386,9 @@ int main() {
     audioStall();
     audio24ms();
     audioFrameBatches();
+    expect(audioWithPalTimerPacing(false) == 0, "PAL timer pacing without blocking has no underruns");
+    expect(audioWithPalTimerPacing(true) <= 1, "PAL timer pacing does not relearn audio starvation after recovery");
+    expect(audioWithPalTimerPacing(false, true) == 1, "a single injected stall causes only one underrun");
     if (failures) return 1;
     std::printf("pacer_test: ok\n");
     return 0;

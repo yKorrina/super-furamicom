@@ -9,13 +9,14 @@ void AudioOut::configure(int rate, int target_frames) {
     step = (double)APU::kSampleRate / (double)out_rate;
     target = base_target = std::max(256, target_frames);
     depth_ms = target * 1000 / APU::kSampleRate;
-    calm_frames = 0;
     restart_flag = true;
 }
 
 void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
     if (restart_flag.exchange(false)) {
         starving = true;
+        calm_frames = 0;
+        recovery_room = kTargetStep;
         pos = 0.0;
         err_avg = integral = 0.0;
         std::memset(hist, 0, sizeof hist);
@@ -53,11 +54,19 @@ void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
     if (got < need) {
         starving = true;
         ++underrun_count;
-        target = std::min(target + 256, std::max(base_target * 4, 4096));
+        target = std::min(target + kTargetStep, std::max(base_target * 4, 4096));
         calm_frames = 0;
-    } else if ((calm_frames += frames) > (std::size_t)out_rate * 60 && target > base_target) {
-        target = std::max(base_target, target - 256);
-        calm_frames = 0;
+        recovery_room = kTargetStep;
+    } else if (target > base_target) {
+        // Only lower the target if the thinnest queue could spare the step with some margin.
+        const std::size_t reserve = need + need / 2;
+        recovery_room = std::min(recovery_room, queued > reserve ? queued - reserve : 0);
+        if ((calm_frames += frames) >= (std::size_t)out_rate * 60) {
+            const int reduction = std::min(kTargetStep, target - base_target);
+            if (recovery_room >= (std::size_t)reduction) target -= reduction;
+            calm_frames = 0;
+            recovery_room = kTargetStep;
+        }
     }
     depth_ms = target * 1000 / APU::kSampleRate;
 
