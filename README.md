@@ -214,7 +214,7 @@ Super Furamicom cuts each of those down:
   PC can't keep up. (Settings >
   Video > *Run-ahead*, under advanced settings.)
 - **Short queues.** On Windows only one finished frame may wait in the
-  graphics driver (the default is three). The sound buffer starts at 24 ms;
+  graphics driver (the default is three). The sound buffer starts at 20 ms;
   if it ever runs dry it gets a little deeper, and it shrinks back after a
   quiet minute (Settings > Sound > *Buffer*, under advanced settings).
 - The pad is read when the console's own automatic read finishes, early in

@@ -27,11 +27,13 @@ public:
     int depthMs() const { return depth_ms.load(); }
 
 private:
+    static constexpr int kTargetStep = 256;
     double step = 0;
     int target = 1024;
     int base_target = 1024;
     int out_rate = 48000;
     std::size_t calm_frames = 0;
+    std::size_t recovery_room = kTargetStep;
     std::atomic<int> depth_ms{32};
     double pos = 0.0;
     int16_t hist[4][2] = {};

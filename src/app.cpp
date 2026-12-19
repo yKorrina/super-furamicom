@@ -2075,8 +2075,8 @@ void App::optionsPage(int page, const Rect& p) {
         slider("set.vol", "Volume:", edit.volume, 0, 100);
         if (adv) {
             beginAdvanced();
-            pick("set.lat", "Buffer:", edit.audio_ms, {16, 24, 32, 48, 64, 96},
-                 {"16 ms", "24 ms", "32 ms", "48 ms", "64 ms", "96 ms"});
+            pick("set.lat", "Buffer:", edit.audio_ms, {16, 20, 24, 32, 48, 64, 96},
+                 {"16 ms", "20 ms", "24 ms", "32 ms", "48 ms", "64 ms", "96 ms"});
             check("set.interp", "Interpolation", edit.interpolation);
             check("set.echo", "Echo", edit.echo);
             endAdvanced();
