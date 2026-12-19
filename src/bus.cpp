@@ -13,6 +13,7 @@ namespace {
 constexpr int kLineClocks = 1364;
 constexpr int kRefreshPoint = 538;     // DRAM refresh steals 40 clocks here
 constexpr int kRenderPoint = 1100;
+constexpr int kHDMASetupPoint = 12;
 constexpr int kHDMAPoint = 1104;
 constexpr int kVIRQPoint = 10;
 constexpr int kNMIFlagPoint = 2;
@@ -491,7 +492,6 @@ void Bus::startFrame() {
     nmi_flag = false;
     ppu.frameStart();
     visible_lines = ppu.overscan() ? 239 : 224;
-    hdmaInit();
 }
 
 void Bus::handleEvent(int point) {
@@ -509,6 +509,9 @@ void Bus::handleEvent(int point) {
     case kNMIEdgePoint:
         nmi_poll_pending = false;
         if (irq_control & 0x80) nmi_edge = true;
+        break;
+    case kHDMASetupPoint:
+        if (v == 0) hdmaInit();
         break;
     case kRefreshPoint:
         stall += 40;
@@ -546,6 +549,7 @@ int Bus::nextEvent() const {
         consider(kNMIFlagPoint);
         consider(kNMIEdgePoint);
     }
+    if (v == 0) consider(kHDMASetupPoint);
     consider(kRefreshPoint);
     consider(kRenderPoint);
     consider(kHDMAPoint);
