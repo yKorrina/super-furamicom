@@ -2,8 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <limits>
+#include <mutex>
+#include <system_error>
+#include <thread>
+#include <type_traits>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
@@ -28,6 +33,87 @@ constexpr float phosphor_to_srgb[3][3] = {
     {-0.00162160f, -0.00436975f, 1.00599135f},
 };
 constexpr float sample_scale = 1.0f / 65535.0f;
+constexpr uint32_t noise_step = 1664525u, noise_bias = 1013904223u;
+
+uint32_t skipNoise(uint32_t state, uint32_t count) {
+    uint32_t step = noise_step, bias = noise_bias;
+    for (; count != 0; count >>= 1) {
+        if (count & 1) state = step * state + bias;
+        bias = step * bias + bias;
+        step *= step;
+    }
+    return state;
+}
+
+class RowWorkers {
+public:
+    RowWorkers() {
+        if (std::thread::hardware_concurrency() < 3) return;
+        try {
+            for (unsigned i = 0; i < workers_.size(); ++i)
+                workers_[i] = std::thread(&RowWorkers::work, this, i + 1);
+            ready_ = true;
+        } catch (const std::system_error&) {
+            stop();
+        }
+    }
+
+    ~RowWorkers() { stop(); }
+
+    template<class Render>
+    bool run(Render& render) {
+        std::unique_lock<std::mutex> dispatch(dispatch_, std::try_to_lock);
+        if (!ready_ || !dispatch) return false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            render_ = &render;
+            call_ = [](void* fn, unsigned band) { (*static_cast<Render*>(fn))(band); };
+            pending_ = workers_.size();
+            ++generation_;
+        }
+        changed_.notify_all();
+        render(0);
+        std::unique_lock<std::mutex> lock(mutex_);
+        done_.wait(lock, [&] { return pending_ == 0; });
+        return true;
+    }
+
+private:
+    void work(unsigned band) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (unsigned seen = 0;;) {
+            changed_.wait(lock, [&] { return stopping_ || seen != generation_; });
+            if (stopping_) return;
+            seen = generation_;
+            lock.unlock();
+            call_(render_, band);
+            lock.lock();
+            if (--pending_ == 0) done_.notify_one();
+        }
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        changed_.notify_all();
+        for (auto& worker : workers_) if (worker.joinable()) worker.join();
+    }
+
+    std::mutex dispatch_, mutex_;
+    std::condition_variable changed_, done_;
+    std::array<std::thread, 2> workers_;
+    void* render_ = nullptr;
+    void (*call_)(void*, unsigned) = nullptr;
+    unsigned pending_ = 0, generation_ = 0;
+    bool ready_ = false, stopping_ = false;
+};
+
+RowWorkers& rowWorkers() {
+    static RowWorkers workers;
+    return workers;
+}
 
 uint16_t weight(float x) {
     return uint16_t(x * 65535.0f + 0.5f);
@@ -122,8 +208,11 @@ void Filter::prepareGeometry(int w, int h, int sw, int sh, float curvature, floa
     auto& map = geometry_[field_index];
     if (!map.empty()) return;
     map.resize(std::size_t(w) * h);
-    const float field = field_index == 0 ? 0.0f : field_index == 1 ? -0.18f : 0.18f;
+    const float field = field_index == 0 ? 0.0f : field_index == 1 ? -0.25f : 0.25f;
+    uint32_t active = 0;
     for (int y = 0; y < h; ++y) {
+        if (y == h / 3) noise_offsets_[field_index][0] = active;
+        if (y == h - h / 3) noise_offsets_[field_index][1] = active;
         const float ny = (y + 0.5f) * (2.0f / h) - 1.0f;
         auto* row = map.data() + std::size_t(y) * w;
         for (int x = 0; x < w; ++x) {
@@ -147,6 +236,7 @@ void Filter::prepareGeometry(int w, int h, int sw, int sh, float curvature, floa
             row[x] = {uint32_t(base + int(sx)), int8_t(int(r) - int(sx)),
                       int8_t(int(b) - int(sx)), weight(ty - line),
                       {weight(r - int(r)), weight(sx - int(sx)), weight(b - int(b)), weight(light)}};
+            active += row[x].weights[3] != 0;
         }
     }
 }
@@ -247,62 +337,84 @@ void Filter::prepareTrace(int w, int h, float scan, float bloom, uint32_t frame_
         }
         spot_.resize(picture_.size());
         current_.resize(picture_.size());
+        const float horizontal_spread = 0.30f * scan;
         for (int y = 0; y < h; ++y) {
             const auto* row = picture_.data() + std::size_t(y) * stride;
             auto* spot = spot_.data() + std::size_t(y) * stride;
             auto* current = current_.data() + std::size_t(y) * stride;
-            spot[0] = mix(row[0], row[1], 0.15f);
-            for (int x = 1; x < w; ++x)
-                spot[x] = mix(row[x], mix(row[x - 1], row[x + 1], 0.5f), 0.30f);
+            for (int x = 0; x < w; ++x) {
+                const auto p = mix(row[x], mix(row[std::max(0, x - 1)], row[x + 1], 0.5f), horizontal_spread);
+                spot[x] = p;
+                current[x] = uint8_t(std::min(1.0f, luma(p.r, p.g, p.b)) * (levels - 1) + 0.5f);
+            }
             spot[w] = spot[w - 1];
-            for (int x = 0; x < w; ++x)
-                current[x] = uint8_t(std::min(1.0f, luma(spot[x].r, spot[x].g, spot[x].b)) * (levels - 1) + 0.5f);
             current[w] = current[w - 1];
         }
     }
 
-    for (std::size_t y = 0; y < rows; ++y) {
-        const int line = beam ? int(y / phases) : int(y);
-        const auto offset = std::size_t(line) * stride;
-        Pixel* out = trace_.data() + y * stride;
-        const Pixel* halo = bloom > 0.0f ? glow_.data() + offset : nullptr;
-        if (!beam) {
-            for (int x = 0; x < w; ++x) {
-                const auto p = picture_[offset + x];
-                out[x] = {p.r + decay.r * out[x].r, p.g + decay.g * out[x].g, p.b + decay.b * out[x].b};
-            }
-        } else {
-            const auto above = line == 0 ? offset : offset - stride;
-            const auto below = line == h - 1 ? offset : offset + stride;
-            const auto& weights = beam_weights_[y % phases];
-            const bool upper_edge = line == 0, lower_edge = line == h - 1;
-            for (int x = 0; x < w; ++x) {
-                const float a = upper_edge ? 0.0f : weights[0][current_[above + x]];
-                const float b = weights[1][current_[offset + x]];
-                const float c = lower_edge ? 0.0f : weights[2][current_[below + x]];
+    const auto traceRows = [&](std::size_t first, std::size_t last) {
+        for (std::size_t y = first; y < last; ++y) {
+            const int line = beam ? int(y / phases) : int(y);
+            const auto offset = std::size_t(line) * stride;
+            Pixel* out = trace_.data() + y * stride;
+            const Pixel* halo = bloom > 0.0f ? glow_.data() + offset : nullptr;
+            if (!beam) {
+                for (int x = 0; x < w; ++x) {
+                    const auto p = picture_[offset + x];
+                    out[x] = {p.r + decay.r * out[x].r, p.g + decay.g * out[x].g, p.b + decay.b * out[x].b};
+                }
+            } else {
+                const auto above = line == 0 ? offset : offset - stride;
+                const auto below = line == h - 1 ? offset : offset + stride;
+                const auto& weights = beam_weights_[y % phases];
+                const bool upper_edge = line == 0, lower_edge = line == h - 1;
+                const auto accumulate = [&](auto with_halo) {
+                    for (int x = 0; x < w; ++x) {
+                        const float a = upper_edge ? 0.0f : weights[0][current_[above + x]];
+                        const float b = weights[1][current_[offset + x]];
+                        const float c = lower_edge ? 0.0f : weights[2][current_[below + x]];
 #ifdef CRT_SSE2
-                const auto top = _mm_mul_ps(_mm_load_ps(&spot_[above + x].r), _mm_set1_ps(a));
-                const auto mid = _mm_mul_ps(_mm_load_ps(&spot_[offset + x].r), _mm_set1_ps(b));
-                const auto bot = _mm_mul_ps(_mm_load_ps(&spot_[below + x].r), _mm_set1_ps(c));
-                const auto tail = _mm_mul_ps(_mm_load_ps(&out[x].r), decay_rgb);
-                _mm_store_ps(&out[x].r, _mm_add_ps(_mm_add_ps(_mm_add_ps(top, mid), bot), tail));
+                        const auto top = _mm_mul_ps(_mm_load_ps(&spot_[above + x].r), _mm_set1_ps(a));
+                        const auto mid = _mm_mul_ps(_mm_load_ps(&spot_[offset + x].r), _mm_set1_ps(b));
+                        const auto bot = _mm_mul_ps(_mm_load_ps(&spot_[below + x].r), _mm_set1_ps(c));
+                        const auto tail = _mm_mul_ps(_mm_load_ps(&out[x].r), decay_rgb);
+                        auto p = _mm_add_ps(_mm_add_ps(_mm_add_ps(top, mid), bot), tail);
+                        if constexpr (decltype(with_halo)::value) p = _mm_add_ps(p, _mm_load_ps(&halo[x].r));
+                        _mm_store_ps(&out[x].r, p);
 #else
-                const Pixel top = spot_[above + x], mid = spot_[offset + x], bot = spot_[below + x];
-                out[x] = {a * top.r + b * mid.r + c * bot.r + decay.r * out[x].r,
-                          a * top.g + b * mid.g + c * bot.g + decay.g * out[x].g,
-                          a * top.b + b * mid.b + c * bot.b + decay.b * out[x].b};
+                        const Pixel top = spot_[above + x], mid = spot_[offset + x], bot = spot_[below + x];
+                        out[x] = {a * top.r + b * mid.r + c * bot.r + decay.r * out[x].r,
+                                  a * top.g + b * mid.g + c * bot.g + decay.g * out[x].g,
+                                  a * top.b + b * mid.b + c * bot.b + decay.b * out[x].b};
+                        if constexpr (decltype(with_halo)::value) {
+                            out[x].r += halo[x].r;
+                            out[x].g += halo[x].g;
+                            out[x].b += halo[x].b;
+                        }
 #endif
+                    }
+                };
+                if (halo) accumulate(std::true_type{});
+                else accumulate(std::false_type{});
             }
-        }
-        if (halo) {
-            for (int x = 0; x < w; ++x) {
-                out[x].r += halo[x].r;
-                out[x].g += halo[x].g;
-                out[x].b += halo[x].b;
+            if (halo && !beam) {
+                for (int x = 0; x < w; ++x) {
+                    out[x].r += halo[x].r;
+                    out[x].g += halo[x].g;
+                    out[x].b += halo[x].b;
+                }
             }
+            out[w] = out[w - 1];
         }
-        out[w] = out[w - 1];
+    };
+    bool parallel = false;
+    if (rows * w >= 512 * 512) {
+        auto traceBand = [&](unsigned band) {
+            traceRows(rows * band / 3, rows * (band + 1) / 3);
+        };
+        parallel = rowWorkers().run(traceBand);
     }
+    if (!parallel) traceRows(0, rows);
     std::copy_n(trace_.data() + (rows - 1) * stride, stride, trace_.data() + rows * stride);
 }
 
@@ -332,7 +444,7 @@ void Filter::apply(const uint32_t* src, int sw, int sh, int sp,
     prepareTrace(sw, sh, scan, bloom, frame_index, reset);
     const auto tile = maskTile(params.mask, range(params.mask_strength, 0.0f, 1.0f));
     const float noise = 0.025f * range(params.noise, 0.0f, 1.0f);
-    uint32_t random = frame_index ^ 0x9e3779b9u;
+    const uint32_t seed = frame_index ^ 0x9e3779b9u;
     std::array<float, 256> noise_values;
     if (noise != 0.0f) {
         for (int i = 0; i < 256; ++i) noise_values[i] = noise * (float(i) / 127.5f - 1.0f);
@@ -344,8 +456,13 @@ void Filter::apply(const uint32_t* src, int sw, int sh, int sp,
         return _mm_set_ps(0.0f, phosphor_to_srgb[2][i], phosphor_to_srgb[1][i], phosphor_to_srgb[0][i]);
     };
     const auto col_r = inputColumn(0), col_g = inputColumn(1), col_b = inputColumn(2);
-    __m128 masks[24];
-    for (int i = 0; i < 24; ++i) masks[i] = _mm_set_ps(0.0f, tile[i].b, tile[i].g, tile[i].r);
+    struct Matrix { __m128 r, g, b; };
+    Matrix masked[24];
+    for (int i = 0; i < 24; ++i) {
+        masked[i] = {_mm_mul_ps(col_r, _mm_set1_ps(tile[i].r)),
+                     _mm_mul_ps(col_g, _mm_set1_ps(tile[i].g)),
+                     _mm_mul_ps(col_b, _mm_set1_ps(tile[i].b))};
+    }
 #else
     const auto code = [codes](float value) {
         return int(std::min(1.0f, std::max(0.0f, value)) * codes + 0.5f);
@@ -357,58 +474,72 @@ void Filter::apply(const uint32_t* src, int sw, int sh, int sp,
         return top + (bot - top) * y;
     };
 #endif
-    for (int y = 0; y < dh; ++y) {
-        const auto* map = geometry_[field_index].data() + std::size_t(y) * dw;
-        auto* out = dst + std::size_t(y) * dp;
-        for (int x = 0; x < dw; ++x) {
-            const Sample& p = map[x];
-            if (p.weights[3] == 0) {
-                out[x] = 0xFF000000u;
-                continue;
-            }
-            const int mask_index = (y % 4) * 6 + x % 6;
-            const Pixel* center = trace_.data() + p.pixel;
-            float grain = 0.0f;
-            if (noise != 0.0f) {
-                random = 1664525u * random + 1013904223u;
-                grain = noise_values[random >> 24];
-            }
+    const auto renderRows = [&](int first, int last, uint32_t random) {
+        for (int y = first; y < last; ++y) {
+            const auto* map = geometry_[field_index].data() + std::size_t(y) * dw;
+            auto* out = dst + std::size_t(y) * dp;
+            const int mask_row = (y % 4) * 6;
+            for (int x = 0; x < dw; ++x) {
+                const Sample& p = map[x];
+                if (p.weights[3] == 0) {
+                    out[x] = 0xFF000000u;
+                    continue;
+                }
+                const int mask_index = mask_row + x % 6;
+                const Pixel* center = trace_.data() + p.pixel;
+                float grain = 0.0f;
+                if (noise != 0.0f) {
+                    random = noise_step * random + noise_bias;
+                    grain = noise_values[random >> 24];
+                }
 #ifdef CRT_SSE2
-            const auto fetch = [&](const Pixel* c) {
-                if (p.red || p.blue) return _mm_set_ps(0.0f, c[p.blue].b, c->g, c[p.red].r);
-                return _mm_load_ps(&c->r);
-            };
-            const auto lerp = [](__m128 a, __m128 b, __m128 t) {
-                return _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), t));
-            };
-            const auto coefficients = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p.weights.data()));
-            const auto dx = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(coefficients, _mm_setzero_si128())),
-                                       _mm_set1_ps(sample_scale));
-            const auto top = lerp(fetch(center), fetch(center + 1), dx);
-            const auto bot = lerp(fetch(center + stride), fetch(center + stride + 1), dx);
-            const auto sample = lerp(top, bot, _mm_set1_ps(p.dy * sample_scale));
-            const auto guns = _mm_mul_ps(_mm_add_ps(sample, _mm_set1_ps(grain)), masks[mask_index]);
-            const auto linear = _mm_add_ps(_mm_add_ps(_mm_mul_ps(col_r, _mm_shuffle_ps(guns, guns, 0x00)),
-                _mm_mul_ps(col_g, _mm_shuffle_ps(guns, guns, 0x55))), _mm_mul_ps(col_b, _mm_shuffle_ps(guns, guns, 0xAA)));
-            const auto scaled = _mm_mul_ps(linear, _mm_shuffle_ps(dx, dx, 0xFF));
-            const auto clamped = _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(_mm_setzero_ps(), scaled));
-            const auto rgb = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(clamped, _mm_set1_ps(codes)), _mm_set1_ps(0.5f)));
-            const int rr = _mm_cvtsi128_si32(rgb);
-            const int gg = _mm_cvtsi128_si32(_mm_srli_si128(rgb, 4));
-            const int bb = _mm_cvtsi128_si32(_mm_srli_si128(rgb, 8));
+                const auto fetch = [&](const Pixel* c) {
+                    if (p.red || p.blue) return _mm_set_ps(0.0f, c[p.blue].b, c->g, c[p.red].r);
+                    return _mm_load_ps(&c->r);
+                };
+                const auto lerp = [](__m128 a, __m128 b, __m128 t) {
+                    return _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), t));
+                };
+                const auto coefficients = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p.weights.data()));
+                const auto dx = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(coefficients, _mm_setzero_si128())),
+                                           _mm_set1_ps(sample_scale));
+                const auto top = lerp(fetch(center), fetch(center + 1), dx);
+                const auto bot = lerp(fetch(center + stride), fetch(center + stride + 1), dx);
+                const auto sample = lerp(top, bot, _mm_set1_ps(p.dy * sample_scale));
+                const auto guns = _mm_add_ps(sample, _mm_set1_ps(grain));
+                const auto& m = masked[mask_index];
+                const auto linear = _mm_add_ps(_mm_add_ps(_mm_mul_ps(m.r, _mm_shuffle_ps(guns, guns, 0x00)),
+                    _mm_mul_ps(m.g, _mm_shuffle_ps(guns, guns, 0x55))), _mm_mul_ps(m.b, _mm_shuffle_ps(guns, guns, 0xAA)));
+                const auto scaled = _mm_mul_ps(linear, _mm_shuffle_ps(dx, dx, 0xFF));
+                const auto clamped = _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(_mm_setzero_ps(), scaled));
+                const auto rgb = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(clamped, _mm_set1_ps(codes)), _mm_set1_ps(0.5f)));
+                const int rr = _mm_cvtsi128_si32(rgb);
+                const int gg = _mm_cvtsi128_si32(_mm_srli_si128(rgb, 4));
+                const int bb = _mm_cvtsi128_si32(_mm_srli_si128(rgb, 8));
 #else
-            const Pixel m = tile[mask_index];
-            const float dy = p.dy * sample_scale;
-            const float r = (at(center + p.red, &Pixel::r, p.weights[0] * sample_scale, dy) + grain) * m.r;
-            const float g = (at(center, &Pixel::g, p.weights[1] * sample_scale, dy) + grain) * m.g;
-            const float b = (at(center + p.blue, &Pixel::b, p.weights[2] * sample_scale, dy) + grain) * m.b;
-            const float light = p.weights[3] * sample_scale;
-            const auto convert = [&](const float* m) { return code(light * (m[0] * r + m[1] * g + m[2] * b)); };
-            const int rr = convert(phosphor_to_srgb[0]), gg = convert(phosphor_to_srgb[1]), bb = convert(phosphor_to_srgb[2]);
+                const Pixel m = tile[mask_index];
+                const float dy = p.dy * sample_scale;
+                const float r = (at(center + p.red, &Pixel::r, p.weights[0] * sample_scale, dy) + grain) * m.r;
+                const float g = (at(center, &Pixel::g, p.weights[1] * sample_scale, dy) + grain) * m.g;
+                const float b = (at(center + p.blue, &Pixel::b, p.weights[2] * sample_scale, dy) + grain) * m.b;
+                const float light = p.weights[3] * sample_scale;
+                const auto convert = [&](const float* m) { return code(light * (m[0] * r + m[1] * g + m[2] * b)); };
+                const int rr = convert(phosphor_to_srgb[0]), gg = convert(phosphor_to_srgb[1]), bb = convert(phosphor_to_srgb[2]);
 #endif
-            out[x] = 0xFF000000u | (uint32_t(output_[rr]) << 16) | (uint32_t(output_[gg]) << 8) | uint32_t(output_[bb]);
+                out[x] = 0xFF000000u | (uint32_t(output_[rr]) << 16) | (uint32_t(output_[gg]) << 8) | uint32_t(output_[bb]);
+            }
         }
+    };
+    if (int64_t(dw) * dh >= 512 * 512 && dh >= 3) {
+        const int cuts[]{0, dh / 3, dh - dh / 3, dh};
+        auto renderBand = [&](unsigned band) {
+            const auto start = band == 0 || noise == 0.0f ? seed :
+                skipNoise(seed, noise_offsets_[field_index][band - 1]);
+            renderRows(cuts[band], cuts[band + 1], start);
+        };
+        if (rowWorkers().run(renderBand)) return;
     }
+    renderRows(0, dh, seed);
 }
 
 } // namespace crt

@@ -14,6 +14,7 @@ constexpr int kLineClocks = 1364;
 constexpr int kRenderPoint = 1100;
 constexpr int kHDMASetupPoint = 12;
 constexpr int kHDMAPoint = 1104;
+constexpr int kHDMADMARequestDelay = 16;
 constexpr int kVIRQPoint = 10;
 constexpr int kNMIFlagPoint = 2;
 constexpr int kNMIEdgePoint = kNMIFlagPoint + 4;
@@ -86,6 +87,8 @@ void Bus::resetRegisters() {
     fast_rom = false;
     hdma_enable = 0;
     dma_pending = 0;
+    dma_transferring = false;
+    hdma_request = 0;
     for (auto& c : channels) c = DMAChannel{};
     for (auto& p : ports) p.reset();
     auto_read = {};
@@ -240,15 +243,24 @@ void Bus::writeA(uint32_t address, uint8_t value) {
     write(address, value);
 }
 
-void Bus::transferDMA(uint32_t address, uint8_t reg, bool to_a) {
+bool Bus::transferDMA(uint32_t address, uint8_t reg, bool to_a, uint8_t dma_mask) {
     const bool conflict = reg == 0x80 &&
                           ((address & 0xFE0000) == 0x7E0000 || (address & 0x40E000) == 0);
-    if (to_a) {
-        writeA(address, conflict ? mdr : readB(reg));
-    } else {
-        const uint8_t value = readA(address);
-        if (!conflict) writeB(reg, value);
+    if (dma_mask) {
+        advance(4);
+        if (!(dma_pending & dma_mask)) {
+            advance(4);
+            return false;
+        }
     }
+    const uint8_t value = to_a ? (conflict ? mdr : readB(reg)) : readA(address);
+    if (dma_mask) {
+        advance(4);
+        if (!(dma_pending & dma_mask)) return false;
+    }
+    if (to_a) writeA(address, value);
+    else if (!conflict) writeB(reg, value);
+    return true;
 }
 
 uint8_t Bus::readIO(uint16_t a) {
@@ -382,6 +394,7 @@ void Bus::runDMA(uint8_t mask) {
     if (!mask) return;
     dma_pending = mask;
     advance(8);
+    dma_transferring = true;
     for (int n = 0; n < 8; ++n) {
         if (!(dma_pending & (1 << n))) continue;
         DMAChannel& c = channels[n];
@@ -390,15 +403,17 @@ void Bus::runDMA(uint8_t mask) {
         const bool fixed = c.control & 0x08;
         const int step = (c.control & 0x10) ? -1 : 1;
         advance(8);
+        serviceDMAHDMA();
+        if (!(dma_pending & (1 << n))) continue;
         if (cartridge && !to_a) cartridge->dmaBegin(n, (uint32_t)c.a_bank << 16 | c.a_addr);
         int i = 0;
         do {
-            advance(8);
-            if (!(dma_pending & (1 << n))) break;
             const uint8_t reg = (uint8_t)(c.bbus + kPattern[mode][i & 3]);
             const uint32_t addr = ((uint32_t)c.a_bank << 16) | c.a_addr;
-            transferDMA(addr, reg, to_a);
+            if (!transferDMA(addr, reg, to_a, (uint8_t)(1 << n))) break;
             if (!fixed) c.a_addr = (uint16_t)(c.a_addr + step);
+            serviceDMAHDMA();
+            if (!(dma_pending & (1 << n))) break;
             --c.count;
             ++i;
         } while (c.count != 0);
@@ -406,6 +421,19 @@ void Bus::runDMA(uint8_t mask) {
         dma_pending &= (uint8_t)~(1 << n);
     }
     dma_pending = 0;
+    dma_transferring = false;
+    serviceDMAHDMA();
+}
+
+void Bus::serviceDMAHDMA() {
+    if (!hdma_request || (dma_transferring && h - hdma_request < kHDMADMARequestDelay)) return;
+    const int point = hdma_request;
+    hdma_request = 0;
+    if (point == kHDMASetupPoint) hdmaInit();
+    else hdmaLine();
+    const int clocks = stall;
+    stall = 0;
+    advance(clocks);
 }
 
 void Bus::hdmaInit() {
@@ -528,13 +556,19 @@ void Bus::handleEvent(int point) {
         if (irq_control & 0x80) nmi_edge = true;
         break;
     case kHDMASetupPoint:
-        if (v == 0) hdmaInit();
+        if (v == 0) {
+            if (dma_transferring) hdma_request = point;
+            else hdmaInit();
+        }
         break;
     case kRenderPoint:
         ppu.lineEnd();
         break;
     case kHDMAPoint:
-        if (v <= visible_lines) hdmaLine();
+        if (v <= visible_lines) {
+            if (dma_transferring) hdma_request = point;
+            else hdmaLine();
+        }
         break;
     case kLineClocks:
         h = 0;

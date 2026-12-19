@@ -28,6 +28,8 @@ add_library(furamicom_core STATIC
   src/cartridge.cpp src/superfx.cpp src/sa1.cpp src/dsp1.cpp src/necdsp.cpp src/sdd1.cpp src/srtc.cpp src/spc7110.cpp src/cx4.cpp src/bsx.cpp src/msu1.cpp
   src/system.cpp src/rewind.cpp src/analog.cpp src/crt.cpp src/audioout.cpp src/pacer.cpp src/runahead.cpp)
 target_include_directories(furamicom_core PUBLIC src)
+find_package(Threads REQUIRED)
+target_link_libraries(furamicom_core PUBLIC Threads::Threads)
 
 set(FRONTEND_SOURCES
   src/main.cpp src/app.cpp src/ui.cpp src/font.cpp src/settings.cpp src/library.cpp src/netplay.cpp

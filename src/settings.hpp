@@ -81,7 +81,7 @@ struct Settings {
     // audio
     bool audio = true;
     int volume = 80;                // percent
-    int audio_ms = 24;              // sound queue depth to start from
+    int audio_ms = 20;              // sound queue depth to start from
     bool interpolation = true;
     bool echo = true;
 

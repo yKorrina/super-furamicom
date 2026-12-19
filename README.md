@@ -214,7 +214,7 @@ Super Furamicom cuts each of those down:
   PC can't keep up. (Settings >
   Video > *Run-ahead*, under advanced settings.)
 - **Short queues.** On Windows only one finished frame may wait in the
-  graphics driver (the default is three). The sound buffer starts at 24 ms;
+  graphics driver (the default is three). The sound buffer starts at 20 ms;
   if it ever runs dry it gets a little deeper, and it shrinks back after a
   quiet minute (Settings > Sound > *Buffer*, under advanced settings).
 - The pad is read when the console's own automatic read finishes, early in
@@ -247,6 +247,9 @@ not a calibration of a specific tube. The filter also keeps a small afterglow
 between frames. Actual [P22 decay curves](https://doi.org/10.1016/j.jneumeth.2010.06.018)
 vary with the tube and phosphor mix; this filter models only the residual
 tail at frame cadence, not the light pulse at each beam strike.
+
+See [CRT display model](docs/crt-model.md) for sources, numerical parameters
+and the limits of the approximation.
 
 ### Settings
 

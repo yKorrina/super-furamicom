@@ -37,6 +37,7 @@ int main(int argc, char** argv) {
     const char* path = argv[1];
     const Settings defaults;
     expect(!defaults.show_frametime, "frametime graph is off by default");
+    expect(defaults.audio_ms == 20, "fresh settings start with a 20 ms audio buffer");
     expect(videoFields(defaults) == std::make_tuple(0, false, 1, 2, 45, 30, 23, 22, 19, 16, 235,
                                                   0, 100, 103, 2, 50, 0, true, false),
            "fresh settings use the documented video defaults");
@@ -46,11 +47,13 @@ int main(int argc, char** argv) {
     {
         std::ofstream out(path);
         out << "# Existing INI without CRT settings\nvideo_out=0\n";
+        out << "audio_buffer_ms=24\n";
     }
     Settings legacy;
     expect(legacy.load(path) && videoFields(legacy) == videoFields(defaults),
            "legacy settings retain CRT defaults");
     expect(!legacy.show_frametime, "legacy settings leave the frametime graph off");
+    expect(legacy.audio_ms == 24, "existing audio buffer preferences are preserved");
 
     Settings original;
     original.applyCrtPreset(2);
