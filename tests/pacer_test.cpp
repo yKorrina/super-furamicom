@@ -86,6 +86,39 @@ void pacing() {
     expect(f.delay > 0.007, "frame delay holds up under jitter");
 }
 
+void frameDelayRecovery() {
+    constexpr double period = 1.0 / 60.0;
+    Pacer p;
+    p.setDisplay(60.0, true);
+    double now = 1.0;
+    p.restart(now);
+    const auto present = [&](int count, double interval) {
+        for (int i = 0; i < count; ++i) {
+            p.workDone(0.003);
+            p.presented(now += interval);
+        }
+    };
+    present(300, period);
+    const double steady = p.frameDelay();
+    expect(p.videoSync() && steady > 0.008, "frame delay is active before the missed refresh");
+
+    present(1, 2 * period);
+    const double backed_off = p.frameDelay();
+    expect(steady - backed_off > 0.0019, "a missed refresh backs off frame delay");
+    present(45, period);
+    expect(p.frameDelay() <= backed_off, "frame delay waits for steady refreshes before recovering");
+
+    present(1, 2 * period);
+    const double second_backoff = p.frameDelay();
+    present(45, period);
+    expect(p.frameDelay() <= second_backoff, "another miss restarts the recovery wait");
+    present(120, period);
+    const double recovered = p.frameDelay();
+    expect(p.videoSync() && std::abs(recovered - steady) < 0.0001, "frame delay recovers after stable refreshes");
+    std::printf("frame delay: steady %.2f ms, after two misses %.2f ms, recovered %.2f ms\n",
+                steady * 1000, second_backoff * 1000, recovered * 1000);
+}
+
 void audio() {
     APU apu;
     AudioOut out;
@@ -157,6 +190,7 @@ void audio24ms() {
 
 int main() {
     pacing();
+    frameDelayRecovery();
     audio();
     audioStall();
     audio24ms();
