@@ -116,6 +116,7 @@ struct Settings {
     Settings();
     crt::Params crtParams() const;
     void applyCrtPreset(int preset);
+    void refreshCrtPreset();
     bool load(const std::string& path);
     // Reads controls.cfg / launcher.cfg from older builds, if they are in
     // `folder`. Used once, when there is no furamicom.ini yet.

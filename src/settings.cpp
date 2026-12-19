@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <tuple>
 
 const std::array<ButtonInfo, kButtonCount>& buttonTable() {
     static const std::array<ButtonInfo, kButtonCount> table = {{
@@ -44,6 +45,7 @@ const std::array<HotkeyInfo, HotCount>& hotkeyTable() {
 Settings::Settings() {
     for (int i = 0; i < kButtonCount; ++i) keys[i] = buttonTable()[i].fallback;
     for (int i = 0; i < HotCount; ++i) hotkeys[i] = hotkeyTable()[i].fallback;
+    applyCrtPreset(crt_preset);
 }
 
 namespace {
@@ -116,6 +118,17 @@ void Settings::applyCrtPreset(int preset) {
     crt_contrast = percent(p.contrast);
     crt_saturation = percent(p.saturation);
     crt_noise = percent(p.noise);
+}
+
+void Settings::refreshCrtPreset() {
+    if (crt_preset == 0) return;
+    const auto tuning = [](const crt::Params& p) {
+        return std::make_tuple(p.mask, p.scanline_strength, p.mask_strength, p.bloom,
+                               p.curvature, p.vignette, p.convergence, p.gamma, p.brightness,
+                               p.contrast, p.saturation, p.noise);
+    };
+    if (tuning(crtParams()) != tuning(crt::presetParams(static_cast<crt::Preset>(crt_preset))))
+        crt_preset = 0;
 }
 
 bool Settings::load(const std::string& path) {

@@ -202,6 +202,28 @@ void bandwidthAndInvalidInput() {
     expect(decode(decoder, signal) == unchanged, "missing channel samples leave output untouched");
 }
 
+void reusedWaveforms() {
+    analog::Encoder encoder;
+    analog::Signal reused;
+    const std::vector<uint32_t> source(width * lines, raw(24, 17, 9));
+    for (const auto format : formats) {
+        for (int height : {lines, 1, 0}) {
+            analog::Signal fresh;
+            analog::Encoder reference = encoder;
+            reference.encode(source.data(), height, false, format, fresh);
+            encoder.encode(source.data(), height, false, format, reused);
+            expect(reused.channels == fresh.channels && std::equal(reused.ch, reused.ch + 4, fresh.ch),
+                   "reused waveform matches a fresh buffer after changing mode or visible height");
+            const int channel = format == analog::Output::RGB ? 3 : 0;
+            const float pulse = reused.ch[channel][0];
+            expect(pulse < 0.0f && reused.ch[channel][analog::kLineSamples / 2] == pulse &&
+                   reused.ch[channel][analog::kLineSamples / 2 + 50] == 0.0f &&
+                   reused.ch[channel][9 * analog::kLineSamples + analog::kSyncEnd] == 0.0f,
+                   "vertical equalization and normal sync retain their sample boundaries");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -209,6 +231,7 @@ int main() {
     hueAndNoise();
     combSeparation();
     bandwidthAndInvalidInput();
+    reusedWaveforms();
     if (!failures) std::puts("analog_test: ok");
     return failures != 0;
 }

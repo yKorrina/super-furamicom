@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -44,19 +45,24 @@ public:
 
 private:
     struct Pixel { float r, g, b; };
-    struct Sample { float u, v, light; };
+    struct Sample {
+        std::size_t pixel;
+        signed char red, blue;
+        float r, g, b, light, gap;
+    };
 
     static Pixel mix(Pixel a, Pixel b, float t);
     static Pixel blur(Pixel a, Pixel b, Pixel c);
     static std::array<Pixel, 24> maskTile(Mask mask, float strength);
-    void prepareGeometry(int w, int h, float curvature, float vignette);
+    void prepareGeometry(int w, int h, int sw, int sh, float curvature, float vignette,
+                         float convergence, unsigned field_index);
     void prepareGamma(float gamma);
     const Pixel* preparePicture(const uint32_t* src, int w, int h, int pitch,
                                 float bloom, float brightness, float contrast, float saturation);
 
-    int width_ = 0, height_ = 0;
-    float curvature_ = -1.0f, vignette_ = -1.0f, gamma_ = -1.0f;
-    std::vector<Sample> geometry_;
+    int width_ = 0, height_ = 0, src_width_ = 0, src_height_ = 0;
+    float curvature_ = -1.0f, vignette_ = -1.0f, convergence_ = -1.0f, gamma_ = -1.0f;
+    std::array<std::vector<Sample>, 3> geometry_;
     std::array<float, 256> input_{};
     std::array<uint8_t, 4096> output_{};
     std::vector<Pixel> picture_, horizontal_, glow_;
