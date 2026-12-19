@@ -5,6 +5,7 @@
 
 #include "analog.hpp"
 #include "audioout.hpp"
+#include "crt.hpp"
 #include "library.hpp"
 #include "manipulator.hpp"
 #include "netplay.hpp"
@@ -42,6 +43,8 @@ private:
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* game_tex = nullptr;
+    SDL_Texture* crt_tex = nullptr;
+    int crt_tex_w = 0, crt_tex_h = 0;
     SDL_Texture* ui_tex = nullptr;
     int ui_tex_w = 0, ui_tex_h = 0;
     int ui_rows_top = 0, ui_rows_bottom = 0;
@@ -86,6 +89,7 @@ private:
     Dialog dialog = Dialog::None;
     Settings edit;
     int settings_tab = 0;
+    int video_advanced_group = 0;
     int binding = -1;                 // key being rebound: 0-11 buttons, 100+ hotkeys
     std::string message_title, message_text;
     std::string path_text;
@@ -106,6 +110,9 @@ private:
     analog::Decoder decoder;
     analog::Signal signal;
     std::vector<uint32_t> tv_picture;
+    crt::Filter crt_filter;
+    std::vector<uint32_t> crt_picture;
+    uint32_t crt_frame_index = 0;
 
     Netplay net;
     std::string net_address = "127.0.0.1";

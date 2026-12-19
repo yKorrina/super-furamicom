@@ -42,9 +42,10 @@ namespace {
 enum MenuId {
     MOpenRom = 1, MAddFolder, MRefresh, MCloseGame, MExit,
     MPlay, MPause, MReset, MPower, MSaveState, MLoadState, MNextSlot, MRewind,
-    MIntegerScale, MAspect87, MAspect43, MAspectSquare, MFullscreen, MShowFps,
+    MIntegerScale, MAspect87, MAspect43, MAspectSquare, MFullscreen, MShowFps, MCrt,
     MSettings, MSetup, MVisualizer, MManipulator, MScreenshot, MControls, MAbout, MNetplay, MNetStop,
     MFilter = 420,
+    MSignal = 430,
     MRecent = 1000,
 };
 
@@ -383,7 +384,6 @@ bool App::init(const Options& options) {
 #ifdef _WIN32
     WindowMotion::watch(*this, window);
 #endif
-    SDL_SetWindowMinimumSize(window, (int)(640 * scale), (int)(480 * scale));
     if (SDL_Surface* icon = SDL_CreateRGBSurfaceWithFormatFrom((void*)kIcon32, 32, 32, 32, 32 * 4, SDL_PIXELFORMAT_ARGB8888)) {
         SDL_SetWindowIcon(window, icon);
         SDL_FreeSurface(icon);
@@ -421,6 +421,7 @@ void App::shutdown() {
     for (auto* p : pads) SDL_GameControllerClose(p);
     pads.clear();
     if (game_tex) SDL_DestroyTexture(game_tex);
+    if (crt_tex) SDL_DestroyTexture(crt_tex);
     if (sharp_tex) SDL_DestroyTexture(sharp_tex);
     if (ui_tex) SDL_DestroyTexture(ui_tex);
     if (crosshair) {
@@ -448,6 +449,7 @@ float App::pickScale() const {
 void App::applySettings() {
     ctx.theme = &ui::themeAt(ui::findTheme(settings.theme));
     scale = pickScale();
+    SDL_SetWindowMinimumSize(window, (int)(640 * scale), (int)(480 * scale));
     canvas.setScale(scale);
     vis.setScale(scale);
     man.setScale(scale);
@@ -480,6 +482,7 @@ void App::applySettings() {
     }
     choosePorts();
     ensureTextures();
+    new_frame = true;
 }
 
 void App::audioCallback(void* user, Uint8* stream, int len) {
@@ -541,6 +544,10 @@ void App::ensureTextures() {
 // let the last, fractional step blend. Every pixel comes out the same size
 // and scrolling doesn't shimmer, without the blur of smooth scaling.
 void App::drawPicture(const SDL_Rect& src, const SDL_Rect& dst) {
+    if (settings.crt && crt_tex) {
+        SDL_RenderCopy(renderer, crt_tex, nullptr, &dst);
+        return;
+    }
     const int fx = dst.w / src.w, fy = dst.h / src.h;
     const bool whole = dst.w % src.w == 0 && dst.h % src.h == 0;
     if (settings.filter != 0 || whole || fx < 1 || fy < 1) {
@@ -874,8 +881,19 @@ Inputs App::gatherInput() {
             if (scope_turbo) p.buttons |= PortInput::ScopeTurbo;
             if (!playing) break;
             if (overPicture(mx, my) && picture.w > 0 && picture.h > 0) {
-                p.x = (int16_t)((mx - picture.x) * 256 / picture.w);
-                p.y = (int16_t)((my - picture.y) * sys.ppu.visibleLines() / picture.h);
+                const int lines = sys.ppu.visibleLines();
+                if (settings.crt && settings.crt_curvature > 0) {
+                    const float nx = (mx - picture.x + 0.5f) * (2.0f / picture.w) - 1.0f;
+                    const float ny = (my - picture.y + 0.5f) * (2.0f / picture.h) - 1.0f;
+                    const auto [u, v] = crt::warp(nx, ny, settings.crt_curvature / 100.0f);
+                    if (std::abs(u) < 1.0f && std::abs(v) < 1.0f) {
+                        p.x = int16_t(std::min(255, int((u + 1.0f) * 128.0f)));
+                        p.y = int16_t(std::min(lines - 1, int((v + 1.0f) * (0.5f * lines))));
+                    }
+                } else {
+                    p.x = int16_t((mx - picture.x) * 256 / picture.w);
+                    p.y = int16_t((my - picture.y) * lines / picture.h);
+                }
             }
             if (mb & SDL_BUTTON_LMASK) p.buttons |= PortInput::ScopeFire;
             if (mb & SDL_BUTTON_RMASK) p.buttons |= PortInput::ScopeCursor;
@@ -1282,22 +1300,47 @@ void App::draw() {
 }
 
 void App::drawGame(int width, int height) {
+    const int lines = sys.ppu.visibleLines();
     if (new_frame) {
-        if (settings.video_out > 0) {
-            const int lines = sys.ppu.visibleLines();
+        decoder.sharpness = settings.video_sharpness / 100.0f;
+        decoder.hue_deg = float(settings.video_hue);
+        decoder.saturation = settings.crt ? 1.0f : settings.crt_saturation / 100.0f;
+        decoder.comb_filter = settings.video_comb;
+        decoder.noise = settings.crt ? 0.0f : settings.crt_noise / 100.0f;
+        decoder.rgb_bandwidth = settings.video_rgb_bw;
+        const uint32_t* src_frame = sys.ppu.frame();
+        if (settings.video_out > 0 || settings.video_rgb_bw || settings.crt_saturation != 100 || settings.crt_noise > 0) {
             encoder.encode(sys.ppu.rawFrame(), lines, sys.ppu.interlace(), (analog::Output)settings.video_out, signal);
-            tv_picture.assign((std::size_t)PPU::kWidth * PPU::kHeight, 0xFF000000u);
+            tv_picture.resize((std::size_t)PPU::kWidth * PPU::kHeight, 0xFF000000u);
             decoder.decode(signal, lines, tv_picture.data(), PPU::kWidth);
-            SDL_UpdateTexture(game_tex, nullptr, tv_picture.data(), PPU::kWidth * 4);
-        } else {
-            SDL_UpdateTexture(game_tex, nullptr, sys.ppu.frame(), PPU::kWidth * 4);
+            src_frame = tv_picture.data();
         }
+        if (settings.crt) {
+            const int cw = PPU::kWidth * 2, ch = lines * 3;
+            if (!crt_tex || crt_tex_w != cw || crt_tex_h != ch) {
+                if (crt_tex) SDL_DestroyTexture(crt_tex);
+                crt_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, cw, ch);
+                crt_tex_w = cw;
+                crt_tex_h = ch;
+                if (crt_tex) SDL_SetTextureScaleMode(crt_tex, SDL_ScaleModeLinear);
+            }
+            if (crt_tex) {
+                crt_picture.resize((std::size_t)cw * ch);
+                crt_filter.apply(src_frame, PPU::kWidth, lines, PPU::kWidth, crt_picture.data(),
+                                 cw, ch, cw, settings.crtParams(), sys.ppu.interlace(), crt_frame_index++);
+                if (SDL_UpdateTexture(crt_tex, nullptr, crt_picture.data(), cw * 4) != 0) {
+                    SDL_DestroyTexture(crt_tex);
+                    crt_tex = nullptr;
+                }
+            }
+        }
+        if (!settings.crt || !crt_tex) SDL_UpdateTexture(game_tex, nullptr, src_frame, PPU::kWidth * 4);
         new_frame = false;
         sharp_dirty = true;
     }
     const bool menu = settings.menu_in_game && !settings.fullscreen;
     const Rect g = gameRect(width, height, menu ? (int)std::lround(kMenuHeight * scale) : 0);
-    const SDL_Rect src{0, 0, PPU::kWidth, sys.ppu.visibleLines()};
+    const SDL_Rect src{0, 0, PPU::kWidth, lines};
     picture = {g.x, g.y, g.w, g.h};
     drawPicture(src, picture);
 }
@@ -1345,6 +1388,12 @@ std::vector<ui::Menu> App::menus() const {
     view.items.push_back({"Smooth", "", MFilter + 2, settings.filter == 2});
     view.items.push_back({"Integer Scaling", "", MIntegerScale, settings.integer_scale});
     view.items.push_back({"", "", 0});
+    view.items.push_back({"CRT Filter", "", MCrt, settings.crt});
+    view.items.push_back({"Signal: RGB", "", MSignal + 0, settings.video_out == 0});
+    view.items.push_back({"Signal: Component", "", MSignal + 1, settings.video_out == 1});
+    view.items.push_back({"Signal: S-Video", "", MSignal + 2, settings.video_out == 2});
+    view.items.push_back({"Signal: Composite", "", MSignal + 3, settings.video_out == 3});
+    view.items.push_back({"", "", 0});
     view.items.push_back({"Fullscreen", SDL_GetScancodeName(settings.hotkeys[HotFullscreen]), MFullscreen, settings.fullscreen});
     view.items.push_back({"Show Frame Rate", "", MShowFps, settings.show_fps});
     m.push_back(view);
@@ -1377,6 +1426,11 @@ void App::onMenu(int id) {
     if (id >= MFilter && id < MFilter + 3) {
         settings.filter = id - MFilter;
         applySettings();
+        return;
+    }
+    if (id >= MSignal && id < MSignal + 4) {
+        settings.video_out = id - MSignal;
+        new_frame = true;
         return;
     }
     switch (id) {
@@ -1416,6 +1470,7 @@ void App::onMenu(int id) {
     case MAspect43: settings.aspect = 1; break;
     case MAspectSquare: settings.aspect = 2; break;
     case MIntegerScale: settings.integer_scale = !settings.integer_scale; break;
+    case MCrt: settings.crt = !settings.crt; new_frame = true; break;
 
     case MFullscreen: settings.fullscreen = !settings.fullscreen; applySettings(); break;
     case MShowFps: settings.show_fps = !settings.show_fps; break;
@@ -1794,9 +1849,23 @@ void App::optionsPage(int page, const Rect& p) {
         y += 27;
     };
     const auto combo = [&](const char* id, const char* text, int& index, const std::vector<std::string>& items) {
-        ctx.label({x, y, 150, 26}, text);
-        ctx.combo(ui::id(id), {x + 160, y, std::min(260, w - 160), 26}, index, items);
+        const int label_w = std::min(160, w * 2 / 5);
+        ctx.label({x, y, label_w - 6, 26}, text);
+        const bool changed = ctx.combo(ui::id(id), {x + label_w, y, std::min(260, w - label_w), 26}, index, items);
         y += 33;
+        return changed;
+    };
+    const auto slider = [&](const char* id, const char* text, int& value, int lo, int hi, const char* unit = "%") {
+        const int label_w = std::min(160, w * 2 / 5);
+        const int track = std::min(260, w - label_w - 50);
+        ctx.label({x, y, label_w - 6, 26}, text);
+        const bool changed = ctx.slider(ui::id(id), {x + label_w, y, track, 26}, value, lo, hi);
+        char shown[24];
+        if (unit) std::snprintf(shown, sizeof shown, "%d%s", value, unit);
+        else std::snprintf(shown, sizeof shown, "%d.%02d", value / 100, value % 100);
+        ctx.label({x + label_w + track + 6, y, 44, 26}, shown);
+        y += 34;
+        return changed;
     };
     const auto pick = [&](const char* id, const char* text, int& value, const std::vector<int>& values,
                           const std::vector<std::string>& names) {
@@ -1820,38 +1889,106 @@ void App::optionsPage(int page, const Rect& p) {
         x = p.x;
         w = p.w;
     };
+    const auto columns = [&](const auto& left, const auto& right) {
+        const int base_x = x, base_y = y, base_w = w, col_w = (w - 12) / 2;
+        w = col_w;
+        left();
+        const int left_end = y;
+        x += col_w + 12;
+        y = base_y;
+        right();
+        y = std::max(y, left_end);
+        x = base_x;
+        w = base_w;
+    };
 
     switch (page) {
     case 0: {
-        combo("set.aspect", "Shape:", edit.aspect, {"TV (8:7)", "4:3", "Square pixels"});
-        combo("set.filter", "Scaling:", edit.filter, {"Sharp", "Pixelated", "Smooth"});
-        std::vector<std::string> looks;
-        for (int i = 0; i < ui::themeCount(); ++i) looks.push_back(ui::themeAt(i).name);
-        int look = ui::findTheme(edit.theme);
-        combo("set.theme", "Theme:", look, looks);
-        edit.theme = ui::themeAt(look).name;
-        pick("set.uiscale", "Interface size:", edit.ui_scale, {0, 100, 125, 150, 175, 200, 250},
-             {"Automatic", "100%", "125%", "150%", "175%", "200%", "250%"});
+        columns([&] {
+            combo("set.aspect", "Shape:", edit.aspect, {"TV (8:7)", "4:3", "Square pixels"});
+            combo("set.filter", "Scaling:", edit.filter, {"Sharp", "Pixelated", "Smooth"});
+            combo("set.signal", "Video signal:", edit.video_out, {"RGB", "Component", "S-Video", "Composite"});
+        }, [&] {
+            std::vector<std::string> looks;
+            for (int i = 0; i < ui::themeCount(); ++i) looks.push_back(ui::themeAt(i).name);
+            int look = ui::findTheme(edit.theme);
+            combo("set.theme", "Theme:", look, looks);
+            edit.theme = ui::themeAt(look).name;
+            pick("set.uiscale", "Interface size:", edit.ui_scale, {0, 100, 125, 150, 175, 200, 250},
+                 {"Automatic", "100%", "125%", "150%", "175%", "200%", "250%"});
+            if (combo("set.crt_preset", "CRT preset:", edit.crt_preset, {"Custom", "Consumer TV", "PVM", "Arcade", "Living Room"}))
+                edit.applyCrtPreset(edit.crt_preset);
+        });
+        const int row = y, column = w / 3;
+        w = column;
+        check("set.crt", "CRT filter", edit.crt);
+        x += column; y = row;
         check("set.full", "Fullscreen", edit.fullscreen);
+        x += column; y = row;
         check("set.fps", "Show frame rate", edit.show_fps);
+        x = p.x; w = p.w;
         if (adv) {
             beginAdvanced();
-            combo("set.signal", "Video signal:", edit.video_out, {"RGB", "Component", "S-Video", "Composite"});
-            combo("set.ahead", "Run-ahead:", edit.run_ahead, {"Off", "1 frame", "2 frames", "3 frames", "4 frames"});
-            check("set.delay", "Frame delay", edit.frame_delay);
-            check("set.vsync", "Vertical sync", edit.vsync);
-            check("set.int", "Integer scaling", edit.integer_scale);
-            check("set.menu", "Menu bar while playing", edit.menu_in_game);
+            combo("set.video_group", "Options:", video_advanced_group,
+                  {"Phosphors", "Geometry", "Color", "Signal", "Timing and scaling"});
+            bool custom = false;
+            switch (video_advanced_group) {
+            case 0:
+                columns([&] {
+                    custom |= combo("set.crt_mask", "Phosphor mask:", edit.crt_mask,
+                                    {"None", "Aperture Grille", "Slot Mask", "Shadow Mask"});
+                    custom |= slider("set.crt_scanlines", "Scanlines:", edit.crt_scanlines, 0, 100);
+                }, [&] {
+                    custom |= slider("set.crt_mask_strength", "Mask strength:", edit.crt_mask_strength, 0, 100);
+                    custom |= slider("set.crt_bloom", "Bloom:", edit.crt_bloom, 0, 100);
+                });
+                break;
+            case 1:
+                columns([&] {
+                    custom |= slider("set.crt_curvature", "Curvature:", edit.crt_curvature, 0, 100);
+                    custom |= slider("set.crt_vignette", "Vignette:", edit.crt_vignette, 0, 100);
+                }, [&] {
+                    custom |= slider("set.crt_convergence", "Convergence:", edit.crt_convergence, 0, 100);
+                });
+                break;
+            case 2:
+                columns([&] {
+                    custom |= slider("set.crt_gamma", "Gamma:", edit.crt_gamma, 180, 280, nullptr);
+                    custom |= slider("set.crt_brightness", "Brightness:", edit.crt_brightness, -50, 50);
+                }, [&] {
+                    custom |= slider("set.crt_contrast", "Contrast:", edit.crt_contrast, 50, 150);
+                    custom |= slider("set.crt_saturation", "Saturation:", edit.crt_saturation, 0, 200);
+                });
+                break;
+            case 3:
+                columns([&] {
+                    slider("set.video_sharpness", "Sharpness:", edit.video_sharpness, 0, 100);
+                    slider("set.video_hue", "Hue:", edit.video_hue, -45, 45, " deg");
+                    custom |= slider("set.crt_noise", "Noise:", edit.crt_noise, 0, 100);
+                }, [&] {
+                    check("set.video_comb", "Comb filter (Composite)", edit.video_comb);
+                    check("set.video_rgb_bw", "RGB cable rolloff", edit.video_rgb_bw);
+                });
+                break;
+            default:
+                columns([&] {
+                    combo("set.ahead", "Run-ahead:", edit.run_ahead, {"Off", "1 frame", "2 frames", "3 frames", "4 frames"});
+                    check("set.delay", "Frame delay", edit.frame_delay);
+                    check("set.vsync", "Vertical sync", edit.vsync);
+                }, [&] {
+                    check("set.int", "Integer scaling", edit.integer_scale);
+                    check("set.menu", "Menu bar while playing", edit.menu_in_game);
+                });
+                break;
+            }
+            if (custom) edit.crt_preset = 0;
             endAdvanced();
         }
         break;
     }
     case 1: {
         check("set.audio", "Sound", edit.audio);
-        ctx.label({x, y, 150, 26}, "Volume:");
-        ctx.slider(ui::id("set.vol"), {x + 160, y, std::min(260, w - 220), 26}, edit.volume, 0, 100);
-        ctx.label({x + 160 + std::min(260, w - 220) + 10, y, 50, 26}, std::to_string(edit.volume) + "%");
-        y += 34;
+        slider("set.vol", "Volume:", edit.volume, 0, 100);
         if (adv) {
             beginAdvanced();
             pick("set.lat", "Buffer:", edit.audio_ms, {16, 24, 32, 48, 64, 96},

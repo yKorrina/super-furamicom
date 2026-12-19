@@ -27,6 +27,14 @@ struct Params {
 
 Params presetParams(Preset p);
 
+struct Point { float x, y; };
+
+// Destination to source, both in normalized screen coordinates [-1, 1].
+constexpr Point warp(float x, float y, float curvature) {
+    const float bend = 0.24f * curvature;
+    return {x * (1.0f + bend * y * y), y * (1.0f + bend * x * x)};
+}
+
 class Filter {
 public:
     // Separate ARGB8888 buffers. Pitches are in pixels, not bytes.
@@ -36,7 +44,7 @@ public:
 
 private:
     struct Pixel { float r, g, b; };
-    struct Point { float u, v, light; };
+    struct Sample { float u, v, light; };
 
     static Pixel mix(Pixel a, Pixel b, float t);
     static Pixel blur(Pixel a, Pixel b, Pixel c);
@@ -48,7 +56,7 @@ private:
 
     int width_ = 0, height_ = 0;
     float curvature_ = -1.0f, vignette_ = -1.0f, gamma_ = -1.0f;
-    std::vector<Point> geometry_;
+    std::vector<Sample> geometry_;
     std::array<float, 256> input_{};
     std::array<uint8_t, 4096> output_{};
     std::vector<Pixel> picture_, horizontal_, glow_;
