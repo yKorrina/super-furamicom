@@ -179,6 +179,7 @@ bool Settings::load(const std::string& path) {
         else if (k == "vsync") vsync = asBool(v);
         else if (k == "fullscreen") fullscreen = asBool(v);
         else if (k == "show_fps") show_fps = asBool(v);
+        else if (k == "show_frametime") show_frametime = asBool(v);
         else if (k == "menu_in_game") menu_in_game = asBool(v);
         else if (k == "window_w") window_w = std::clamp(n, 320, 8000);
         else if (k == "window_h") window_h = std::clamp(n, 240, 8000);
@@ -247,6 +248,7 @@ bool Settings::save(const std::string& path) const {
     out << "aspect=" << aspect << "\ninteger_scale=" << integer_scale << "\nfilter=" << filter
         << "\nvsync=" << vsync << "\nframe_delay=" << frame_delay << "\nrun_ahead=" << run_ahead
         << "\nfullscreen=" << fullscreen << "\nshow_fps=" << show_fps
+        << "\nshow_frametime=" << show_frametime
         << "\nmenu_in_game=" << menu_in_game << "\nwindow_w=" << window_w << "\nwindow_h=" << window_h << "\n\n";
     out << "audio=" << audio << "\nvolume=" << volume << "\naudio_buffer_ms=" << audio_ms
         << "\ninterpolation=" << interpolation << "\necho=" << echo << "\n\n";

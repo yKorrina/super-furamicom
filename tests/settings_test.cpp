@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
     if (argc != 2) return 2;
     const char* path = argv[1];
     const Settings defaults;
+    expect(!defaults.show_frametime, "frametime graph is off by default");
     expect(videoFields(defaults) == std::make_tuple(0, false, 1, 2, 45, 30, 23, 22, 19, 16, 235,
                                                   0, 100, 103, 2, 50, 0, true, false),
            "fresh settings use the documented video defaults");
@@ -49,6 +50,7 @@ int main(int argc, char** argv) {
     Settings legacy;
     expect(legacy.load(path) && videoFields(legacy) == videoFields(defaults),
            "legacy settings retain CRT defaults");
+    expect(!legacy.show_frametime, "legacy settings leave the frametime graph off");
 
     Settings original;
     original.applyCrtPreset(2);
@@ -91,9 +93,11 @@ int main(int argc, char** argv) {
     original.video_hue = -31;
     original.video_comb = false;
     original.video_rgb_bw = true;
+    original.show_frametime = true;
     Settings loaded;
     expect(original.save(path) && loaded.load(path) && videoFields(loaded) == videoFields(original),
            "all CRT and signal settings survive an INI round trip");
+    expect(loaded.show_frametime, "frametime graph setting survives an INI round trip");
     const auto tuned = loaded.crtParams();
     expect(tuned.enabled && tuned.gamma == 2.67f && tuned.brightness == -0.17f &&
            tuned.contrast == 1.25f && tuned.noise == 0.15f && tuned.saturation == 1.12f,

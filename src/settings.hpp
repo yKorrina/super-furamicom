@@ -53,6 +53,7 @@ struct Settings {
     bool vsync = true;
     bool fullscreen = false;
     bool show_fps = false;
+    bool show_frametime = false;
     bool menu_in_game = true;
     int window_w = 960, window_h = 720;
     int video_out = 0;              // 0 RGB, 1 component, 2 S-Video, 3 composite

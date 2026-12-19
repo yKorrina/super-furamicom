@@ -2,7 +2,9 @@
 
 #include "dsp1.hpp"
 #include "necdsp.hpp"
+#include "perf_graph.hpp"
 #include "sa1.hpp"
+#include "settings.hpp"
 #include "superfx.hpp"
 #include "system.hpp"
 
@@ -84,16 +86,18 @@ void Visualizer::heatmap(Rect r, const uint8_t* data, std::size_t size) {
         }
 }
 
-void Visualizer::draw(System& sys) {
+void Visualizer::draw(System& sys, PerfStats& perf, Settings& settings, const PerfDisplay& timing) {
     if (!isOpen()) return;
     beginDraw();
     const ui::Theme& t = *ctx.theme;
     canvas.clear(t.face);
     const Rect body{6, 6, canvas.width() - 12, canvas.height() - 12};
-    static const std::vector<std::string> names = {"CPU", "Video", "Audio", "Memory", "Chips"};
+    static const std::vector<std::string> names = {"CPU", "Video", "Audio", "Memory", "Chips", "Perf"};
     ctx.tabs(ui::id("vis.tabs"), body, names, tab);
     const Rect area{body.x + 10, body.y + 30, body.w - 20, body.h - 40};
-    if (!sys.loaded()) {
+    if (tab == kPerfTab) {
+        if (drawPerf(perf, settings, timing, area)) perf.reset();
+    } else if (!sys.loaded()) {
         ctx.label(area, "No game is running.", 0);
     } else {
         switch (tab) {
@@ -105,6 +109,65 @@ void Visualizer::draw(System& sys) {
         }
     }
     present();
+}
+
+bool Visualizer::drawPerf(const PerfStats& perf, Settings& settings, const PerfDisplay& timing, Rect a) {
+    const double target = timing.target_hz > 0 ? 1000.0 / timing.target_hz : 0.0;
+    const auto s = perf.summary(target);
+    const int column = a.w / 2;
+    constexpr int summary_h = 111;
+    ctx.groupBox({a.x, a.y, a.w, summary_h}, "Summary");
+    const Rect left{a.x + 10, a.y + 18, column - 13, summary_h - 18};
+    const Rect right{a.x + column, left.y, a.w - column - 8, left.h};
+    if (perf.size()) {
+        const auto& last = perf.at(perf.size() - 1);
+        textLines(left, {
+            fmt("FPS %.1f   1%% low %.1f", s.fps, s.low_fps),
+            fmt("Avg %.2f ms   jitter %.2f ms", s.avg_ms, s.jitter_ms),
+            fmt("Min %.2f ms   max %.2f ms", s.min_ms, s.max_ms),
+            fmt("Work avg %.2f / max %.2f ms", s.avg_work_ms, s.max_work_ms),
+            fmt("Missed budget: %zu", s.missed),
+        });
+        textLines(right, {
+            fmt("Target %.2f Hz (%.2f ms)", timing.target_hz, target),
+            fmt("VSync %s / %s", settings.vsync ? "On" : "Off", timing.video_sync ? "VideoSync" : "Timer"),
+            fmt("Frame delay %.2f ms", timing.frame_delay_ms),
+            fmt("Run-ahead %d   Audio %.0f ms", timing.run_ahead_frames, last.audio_ms),
+            fmt("Pacing / present %.2f ms", last.wait_ms),
+        });
+    } else {
+        textLines(left, {target > 0 ? "Waiting for frame timings" : "No game is running"});
+        if (target > 0) textLines(right, {fmt("Target %.2f Hz (%.2f ms)", timing.target_hz, target)});
+    }
+
+    const int controls_y = a.y + a.h - 28;
+    const int first_y = a.y + summary_h + 8;
+    const int graph_h = (controls_y - first_y - 16) / 2;
+    const std::string budget_label = fmt("%.2f ms", target);
+    const std::string double_budget_label = fmt("%.2f ms", target * 2);
+    const int axis_w = ui::Canvas::textWidth(double_budget_label, FontId::Mono) + 18;
+    const auto graph = [&](int y, const char* title, float PerfSample::* metric) {
+        ctx.groupBox({a.x, y, a.w, graph_h}, title);
+        const Rect plot{a.x + axis_w, y + 17, a.w - axis_w - 9, graph_h - 26};
+        blackBox(plot);
+        drawPerfGraph(canvas, plot, perf, PerfStats::capacity, target, metric, true);
+        if (target > 0 && plot.h >= 2) {
+            const int bottom = plot.y + plot.h - 1;
+            const int half_line = ui::Canvas::lineHeight(FontId::Mono) / 2;
+            const auto axis = [&](double multiple, const std::string& label) {
+                const int ty = bottom - int(std::lround(multiple * (plot.h - 1) / 2.5)) - half_line;
+                canvas.text(a.x + 9, ty, label, ctx.theme->text, FontId::Mono);
+            };
+            if (plot.h >= 5 * half_line) axis(2, double_budget_label);
+            axis(1, budget_label);
+            if (plot.h >= 5 * half_line) axis(0, "0 ms");
+        }
+    };
+    graph(first_y, "Frame Time Graph", &PerfSample::frame_ms);
+    graph(first_y + graph_h + 8, "Emulation Work Time Graph (includes rendering)", &PerfSample::work_ms);
+    ctx.checkbox(ui::id("perf.fps"), {a.x, controls_y, 90, 24}, "Show FPS", settings.show_fps);
+    ctx.checkbox(ui::id("perf.graph"), {a.x + 100, controls_y, 190, 24}, "Show Frametime Graph", settings.show_frametime);
+    return ctx.button(ui::id("perf.reset"), {a.x + a.w - 104, controls_y, 104, 24}, "Reset Stats", perf.size() != 0);
 }
 
 void Visualizer::drawCPU(System& sys, Rect a) {
