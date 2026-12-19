@@ -240,15 +240,24 @@ void Bus::writeA(uint32_t address, uint8_t value) {
     write(address, value);
 }
 
-void Bus::transferDMA(uint32_t address, uint8_t reg, bool to_a) {
+bool Bus::transferDMA(uint32_t address, uint8_t reg, bool to_a, uint8_t dma_mask) {
     const bool conflict = reg == 0x80 &&
                           ((address & 0xFE0000) == 0x7E0000 || (address & 0x40E000) == 0);
-    if (to_a) {
-        writeA(address, conflict ? mdr : readB(reg));
-    } else {
-        const uint8_t value = readA(address);
-        if (!conflict) writeB(reg, value);
+    if (dma_mask) {
+        advance(4);
+        if (!(dma_pending & dma_mask)) {
+            advance(4);
+            return false;
+        }
     }
+    const uint8_t value = to_a ? (conflict ? mdr : readB(reg)) : readA(address);
+    if (dma_mask) {
+        advance(4);
+        if (!(dma_pending & dma_mask)) return false;
+    }
+    if (to_a) writeA(address, value);
+    else if (!conflict) writeB(reg, value);
+    return true;
 }
 
 uint8_t Bus::readIO(uint16_t a) {
@@ -393,11 +402,9 @@ void Bus::runDMA(uint8_t mask) {
         if (cartridge && !to_a) cartridge->dmaBegin(n, (uint32_t)c.a_bank << 16 | c.a_addr);
         int i = 0;
         do {
-            advance(8);
-            if (!(dma_pending & (1 << n))) break;
             const uint8_t reg = (uint8_t)(c.bbus + kPattern[mode][i & 3]);
             const uint32_t addr = ((uint32_t)c.a_bank << 16) | c.a_addr;
-            transferDMA(addr, reg, to_a);
+            if (!transferDMA(addr, reg, to_a, (uint8_t)(1 << n))) break;
             if (!fixed) c.a_addr = (uint16_t)(c.a_addr + step);
             --c.count;
             ++i;

@@ -254,6 +254,28 @@ static int testWRAMPortDMA() {
     return failures;
 }
 
+static int testDMASourceReadPhase() {
+    PPU ppu;
+    APU apu;
+    Bus bus(ppu, apu);
+    bus.write(0x4300, 0x80);
+    bus.write(0x4301, 0x37);
+    bus.write(0x4302, 0);
+    bus.write(0x4303, 0x10);
+    bus.write(0x4304, 0x7E);
+    bus.write(0x4305, 2);
+    bus.write(0x4306, 0);
+    bus.advance(100);
+    bus.write(0x420B, 1);
+    const uint8_t latched = bus.read(0x213C);
+    if (latched != 32 || bus.hClock() != 132 || bus.dma(0).a_addr != 0x1002 || bus.dma(0).count != 0) {
+        std::printf("FAIL: DMA source phase: latched H=%u at end clock %d, A1T=%04X DAS=%04X\n",
+                    latched, bus.hClock(), bus.dma(0).a_addr, bus.dma(0).count);
+        return 1;
+    }
+    return 0;
+}
+
 static int testIndirectHDMATerminator() {
     int failures = 0;
     for (bool at_init : {true, false}) {
@@ -452,6 +474,7 @@ int main() {
     for (int f = 0; f < 4; ++f) sys.runFrame();
 
     int failures = testWRAMPortDMA();
+    failures += testDMASourceReadPhase();
     failures += testIndirectHDMATerminator();
     failures += testHDMAChannelOrder();
     failures += testHDMASetupPosition();
