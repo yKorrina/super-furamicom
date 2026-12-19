@@ -114,24 +114,41 @@ bool batterySaveUsesRealFrame() {
         out.write(reinterpret_cast<const char*>(rom.data()), rom.size());
         if (!out) return false;
     }
+    if (!std::ofstream(dir / (name + ".msu"), std::ios::binary)) return false;
 
     System sys;
     std::string error;
-    if (!sys.load(rom_path, error) || !sys.cart->hasBattery()) return false;
+    if (!sys.load(rom_path, error) || !sys.cart->hasBattery() || !sys.cart->msu1()) return false;
     RunAhead ra;
     const auto savedByte = [&] { return std::ifstream(sys.savePath(), std::ios::binary).get(); };
+    const auto msuStatus = [&] {
+        uint8_t status = 0;
+        return sys.cart->read(0x002000, status) ? int(status) : -1;
+    };
     ra.frame(sys, 0, 0, 0);
     ra.frame(sys, 2, 0, 0);
     const auto speculative = sys.cart->saveRAM()[0];
     const auto shown = sys.saveState();
-    if (!ra.flushSave(sys) || ra.flushSave(sys) || !ra.active() || shown != sys.saveState()) return false;
+    const int before = msuStatus();
+    const bool flushed = ra.flushSave(sys);
+    const int after = msuStatus();
+    std::printf("MSU-1 status before/after battery flush: %02X/%02X\n", unsigned(before), unsigned(after));
+    if (!flushed || before != 0x01 || after != before ||
+        ra.flushSave(sys) || !ra.active() || shown != sys.saveState()) return false;
     const int saved = savedByte();
     ra.frame(sys, 2, 0, 0);
     ra.settle(sys);
     const auto real = (uint8_t)(sys.cart->saveRAM()[0] - 1);
     std::printf("battery save: real %u, speculative %u, saved %d\n", unsigned(real), unsigned(speculative), saved);
-    return real != speculative && saved == real &&
-           sys.flushSave() && savedByte() == sys.cart->saveRAM()[0];
+    if (real == speculative || saved != real || !sys.flushSave() || savedByte() != sys.cart->saveRAM()[0])
+        return false;
+    const auto unselected = sys.saveState();
+    if (!sys.cart->write(0x002005, 0) || msuStatus() != 0x09) return false;
+    const auto missing_track_zero = sys.saveState();
+    sys.restoreState(unselected);
+    if (msuStatus() != 0x01) return false;
+    sys.restoreState(missing_track_zero);
+    return msuStatus() == 0x09;
 }
 
 } // namespace
