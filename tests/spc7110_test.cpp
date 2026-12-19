@@ -188,6 +188,13 @@ int main() {
         const uint8_t r_hi = rd(chip, 0x004841);
         chip.write(0x004840, 0x00);
         expect(r_lo == 5 && r_hi == 4, "RTC4513 save state restores emulated time");
+
+        clock->run(21477272 + 1);
+        State before, after;
+        clock->serializeClock(before);
+        chip.reset();
+        clock->serializeClock(after);
+        expect(before.data() == after.data(), "SPC7110 reset preserves RTC time and fractional clocks");
     }
 
     // the whole machine: a HiROM program that DMAs the mode 2 stream from

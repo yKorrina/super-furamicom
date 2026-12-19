@@ -153,6 +153,13 @@ int main() {
         for (int i = 0; i < 18; ++i) sys->cart->readB(0x92, pkt[i]);
         expect(pkt[10] == sec0, "BS-X save state restores emulated clock");
         (void)b;
+
+        sys->cart->run(21477272ll * 2);
+        sys->softReset();
+        sys->cart->writeB(0x8E, 0);
+        sys->cart->writeB(0x8F, 0);
+        for (int i = 0; i < 18; ++i) sys->cart->readB(0x92, pkt[i]);
+        expect(pkt[10] == (sec0 + 2) % 60, "BS-X reset preserves emulated clock");
     }
 
     if (failures) return 1;

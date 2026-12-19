@@ -123,6 +123,13 @@ int main() {
         const uint8_t s_lo = rtc.read();
         const uint8_t s_hi = rtc.read();
         expect(s_lo == 6 && s_hi == 5, "S-RTC save state restores emulated time");
+
+        rtc.run(21477272 + 1);
+        State before, after;
+        rtc.serializeClock(before);
+        rtc.reset();
+        rtc.serializeClock(after);
+        expect(before.data() == after.data(), "S-RTC reset preserves time and fractional clocks");
     }
 
     if (failures) return 1;

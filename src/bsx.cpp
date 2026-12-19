@@ -63,8 +63,6 @@ void BSX::reset() {
     r2197 = 0x80;
     r2198 = 0;
     r2199 = 0;
-    sim_seconds = hostSeconds() + saved_offset;
-    sim_clocks = 0;
 }
 
 void BSX::run(int64_t master_clocks) {
