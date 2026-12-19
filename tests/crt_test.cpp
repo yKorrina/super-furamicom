@@ -106,6 +106,14 @@ void masks() {
 }
 
 void optics() {
+    const auto flat_point = crt::warp(0.5f, -0.75f, 0.0f);
+    const auto aim = crt::warp(0.5f, -0.75f, 1.0f);
+    const auto corner = crt::warp(0.95f, 0.95f, 1.0f);
+    expect(flat_point.x == 0.5f && flat_point.y == -0.75f, "flat pointer coordinates map unchanged");
+    expect(std::abs(aim.x - 0.5675f) < 0.0001f && std::abs(aim.y + 0.795f) < 0.0001f,
+           "pointer maps to the same source coordinates as barrel distortion");
+    expect(corner.x > 1.0f && corner.y > 1.0f, "curved borders map beyond the active picture");
+
     crt::Filter filter;
     auto p = flat();
     p.curvature = 1.0f;
