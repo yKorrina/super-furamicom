@@ -287,6 +287,7 @@ static int testIndirectHDMATerminator() {
             bus.write(0x420C, higher_active ? 3 : 1);
             while (bus.vLine() != 261 || bus.hClock() < 1200) bus.advance(1);
             bus.advance(1364 - bus.hClock());
+            bus.advance(12);
             if (!at_init) {
                 if (bus.dma(0).count != 0x1200) {
                     std::printf("FAIL: nonzero indirect HDMA entry did not load both address bytes\n");
@@ -295,7 +296,7 @@ static int testIndirectHDMATerminator() {
                 while (bus.hClock() < 1103) bus.advance(1);
                 bus.advance(1);
             }
-            const int stall = bus.hClock() - (at_init ? 0 : 1104);
+            const int stall = bus.hClock() - (at_init ? 12 : 1104);
             const int expected_stall = at_init ? (higher_active ? 50 : 34) : (higher_active ? 66 : 42);
             const uint16_t expected_addr = higher_active ? 0x7856 : 0x5600;
             const uint16_t expected_table = terminator + (higher_active ? 3 : 2);
@@ -307,6 +308,37 @@ static int testIndirectHDMATerminator() {
                             stall, expected_stall, channel.count, expected_addr, channel.table, expected_table);
                 ++failures;
             }
+        }
+    }
+    return failures;
+}
+
+static int testHDMASetupPosition() {
+    int failures = 0;
+    for (int frame : {0, 1}) {
+        PPU ppu;
+        APU apu;
+        Bus bus(ppu, apu);
+        if (frame) while (bus.vLine() < 261) bus.advance(1);
+        bus.write(0x4300, 0);
+        bus.write(0x4302, 0x00);
+        bus.write(0x4303, 0x10);
+        bus.write(0x4304, 0x7E);
+        bus.write(0x4308, 0x34);
+        bus.write(0x4309, 0x12);
+        bus.write(0x7E1000, 1);
+        bus.write(0x7E1001, 2);
+        bus.write(0x420C, 1);
+        while (bus.frameCount() < (uint64_t)frame || bus.vLine() != 0) bus.advance(1);
+        bus.advance(10);
+        const auto before = bus.dma(0).table;
+        bus.write(0x4302, 1);
+        bus.advance(2);
+        const auto after = bus.dma(0).table;
+        if (before != 0x1234 || after != 0x1002 || bus.dma(0).line != 2 || bus.hClock() != 38) {
+            std::printf("FAIL: HDMA setup frame %d: A2A %04X before / %04X after, NTRL %02X, H %d\n",
+                        frame, before, after, bus.dma(0).line, bus.hClock());
+            ++failures;
         }
     }
     return failures;
@@ -340,6 +372,7 @@ int main() {
 
     int failures = testWRAMPortDMA();
     failures += testIndirectHDMATerminator();
+    failures += testHDMASetupPosition();
     failures += testHiddenSpriteTiles();
     failures += testNMIEdges();
     failures += testNMIEarlyEnable();
