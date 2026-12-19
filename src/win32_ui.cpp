@@ -640,6 +640,9 @@ void App::Win32Ui::clearOptionsPage() {
 }
 
 void App::Win32Ui::buildOptionsPage() {
+    const HWND focus = GetFocus();
+    const int focus_id = std::find(page_controls.begin(), page_controls.end(), focus) != page_controls.end()
+                         ? GetDlgCtrlID(focus) : 0;
     clearOptionsPage();
     building_page = true;
     auto& edit = app.edit;
@@ -656,15 +659,15 @@ void App::Win32Ui::buildOptionsPage() {
         y += 27;
     };
     const auto select = [&](const char* caption, int index, const std::vector<std::string>& names,
-                            std::function<void(int)> change) {
+                            std::function<void(int)> change, int id = 0) {
         const int label_w = std::min(160, w * 2 / 5);
         label(caption, {x, y, label_w - 3, 24});
         HWND box = dialogControl(L"COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
-                                 {x + label_w, y, std::min(260, w - label_w), 220}, next_dialog_id++);
+                                 {x + label_w, y, std::min(260, w - label_w), 220}, id ? id : next_dialog_id++);
         for (const auto& name : names)
             SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8ToWide(name).c_str()));
         SendMessageW(box, CB_SETCURSEL, std::clamp(index, 0, static_cast<int>(names.size()) - 1), 0);
-        const int id = GetDlgCtrlID(box);
+        id = GetDlgCtrlID(box);
         dialog_changes[box] = [this, id] { pending_dialog.push_back(id); };
         dialog_actions[id] = [box, change = std::move(change)] {
             const int item = static_cast<int>(SendMessageW(box, CB_GETCURSEL, 0, 0));
@@ -756,7 +759,7 @@ void App::Win32Ui::buildOptionsPage() {
                                 if (i == 0) edit.crt_preset = 0;
                                 else edit.applyCrtPreset(i);
                                 buildOptionsPage();
-                            });
+                            }, CrtPreset);
         });
         const int row = y, column = w / 3;
         w = column;
@@ -769,7 +772,7 @@ void App::Win32Ui::buildOptionsPage() {
         if (!edit.show_advanced) break;
         beginAdvanced();
         select("Options:", app.video_advanced_group, {"Phosphors", "Geometry", "Color", "Signal", "Timing and scaling"},
-               [this](int i) { app.video_advanced_group = i; buildOptionsPage(); });
+               [this](int i) { app.video_advanced_group = i; buildOptionsPage(); }, VideoOptions);
         switch (app.video_advanced_group) {
         case 0:
             columns([&] {
@@ -940,6 +943,8 @@ void App::Win32Ui::buildOptionsPage() {
         SetWindowPos(*it, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (tabs) SetWindowPos(tabs, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     building_page = false;
+    if (focus_id)
+        if (HWND replacement = GetDlgItem(dialog_window, focus_id)) SetFocus(replacement);
 }
 
 void App::Win32Ui::buildSetup() {

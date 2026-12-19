@@ -20,7 +20,7 @@ struct App::Win32Ui {
     bool hasModelessDialog() const;
 
 private:
-    enum ControlId { Find = 2000, List, EmptyFirst, EmptySecond };
+    enum ControlId { CrtPreset = 10, VideoOptions, Find = 2000, List, EmptyFirst, EmptySecond };
 
     static LRESULT CALLBACK windowProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
     static LRESULT CALLBACK libraryProc(HWND, UINT, WPARAM, LPARAM);

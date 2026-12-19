@@ -11,6 +11,12 @@ import time
 
 u = c.WinDLL("user32")
 callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+
+class GuiThreadInfo(c.Structure):
+    _fields_ = [("size", w.DWORD), ("flags", w.DWORD)] + [
+        (name, w.HWND) for name in ("active", "focus", "capture", "menu", "move", "caret")
+    ] + [("caret_rect", w.RECT)]
+
 for name, result, args in (
     ("EnumWindows", w.BOOL, [callback, w.LPARAM]),
     ("EnumChildWindows", w.BOOL, [w.HWND, callback, w.LPARAM]),
@@ -22,6 +28,7 @@ for name, result, args in (
     ("MapVirtualKeyW", w.UINT, [w.UINT, w.UINT]),
     ("GetMenu", w.HMENU, [w.HWND]),
     ("GetWindow", w.HWND, [w.HWND, w.UINT]),
+    ("GetGUIThreadInfo", w.BOOL, [w.DWORD, c.POINTER(GuiThreadInfo)]),
     ("GetSubMenu", w.HMENU, [w.HMENU, c.c_int]),
     ("GetMenuItemID", w.UINT, [w.HMENU, c.c_int]),
     ("GetMenuState", w.UINT, [w.HMENU, w.UINT, w.UINT]),
@@ -56,6 +63,12 @@ def combo_with_option(parent, option):
     text = c.create_unicode_buffer(option)
     return next((h for h in enumerate_windows(parent) if get_class(h) == "ComboBox"
                  and u.SendMessageW(h, 0x158, -1, c.addressof(text)) >= 0), None)  # CB_FINDSTRINGEXACT
+
+def keyboard_focus(hwnd):
+    info = GuiThreadInfo()
+    info.size = c.sizeof(info)
+    thread = u.GetWindowThreadProcessId(hwnd, None)
+    return info.focus if u.GetGUIThreadInfo(thread, c.byref(info)) else None
 
 def is_above(hwnd, other):
     while other := u.GetWindow(other, 3):  # GW_HWNDPREV
@@ -192,11 +205,19 @@ with tempfile.TemporaryDirectory() as test:
         tabs = child(settings, cls="SysTabControl32")
         assert u.SendMessageW(tabs, 0x1304, 0, 0) == 4  # TCM_GETITEMCOUNT
         preset = eventually(lambda: combo_with_option(settings, "Consumer TV"))
+        u.SendMessageW(settings, 0x28, preset, 1)  # WM_NEXTDLGCTL
+        eventually(lambda: keyboard_focus(settings) == preset)
         press(preset, 0x26)  # Up selects Custom
         eventually(lambda: (combo := combo_with_option(settings, "Consumer TV")) and combo != preset
-                   and u.SendMessageW(combo, 0x147, 0, 0) == 0)  # CB_GETCURSEL
+                   and u.SendMessageW(combo, 0x147, 0, 0) == 0  # CB_GETCURSEL
+                   and keyboard_focus(settings) == combo)
         click(advanced)
         eventually(lambda: u.SendMessageW(tabs, 0x1304, 0, 0) == 5 and child(settings, "Advanced"))
+        options = eventually(lambda: combo_with_option(settings, "Phosphors"))
+        u.SendMessageW(settings, 0x28, options, 1)
+        press(options, 0x28)  # Down selects Geometry
+        eventually(lambda: (combo := combo_with_option(settings, "Phosphors")) and combo != options
+                   and u.SendMessageW(combo, 0x147, 0, 0) == 1 and keyboard_focus(settings) == combo)
         press(tabs, 0x27)  # Right selects Sound
         track = eventually(lambda: child(settings, cls="msctls_trackbar32") if child(settings, "Volume:") else None)
         eventually(lambda: is_above(track, tabs))
