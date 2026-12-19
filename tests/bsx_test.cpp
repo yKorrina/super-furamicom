@@ -61,7 +61,9 @@ std::vector<uint8_t> makeFlash() {
     return flash;
 }
 
-void testFlashPersistence() {
+} // namespace
+
+static void testFlashPersistence() {
     namespace fs = std::filesystem;
     const fs::path dir = "bsx-flash-persistence-test";
     std::error_code ec;
@@ -139,8 +141,6 @@ void testFlashPersistence() {
     test();
     fs::remove_all(dir, ec);
 }
-
-} // namespace
 
 int main() {
     testFlashPersistence();
