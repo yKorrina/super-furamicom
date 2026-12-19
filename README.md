@@ -231,6 +231,23 @@ same size and scrolling doesn't shimmer, without the blur of **Smooth**.
 **Pixelated** is the raw look; with **Integer scaling** on, the two are the
 same.
 
+### CRT display model
+
+The CRT filter treats the decoded RGB codes as drive voltages. The gamma
+control sets a voltage-to-light power law, following the zero-black form of
+[ITU-R BT.1886](https://www.itu.int/rec/R-REC-BT.1886). The simulated red,
+green and blue phosphors use the SMPTE RP 145 (SMPTE-C) primaries with a D65
+white point, converted to sRGB for presentation.
+
+Three neighboring beam traces overlap in linear light. The vertical spot
+gets wider as beam current rises; the horizontal spot, phosphor mask and
+glass halo are sampled at finite resolution. The Gaussian spot is an
+[approximation to the measured bell-shaped profile](https://doi.org/10.5594/j09404),
+not a calibration of a specific tube. The filter also keeps a small afterglow
+between frames. Actual [P22 decay curves](https://doi.org/10.1016/j.jneumeth.2010.06.018)
+vary with the tube and phosphor mix; this filter models only the residual
+tail at frame cadence, not the light pulse at each beam strike.
+
 ### Settings
 
 ![Settings](docs/screenshots/settings.png)

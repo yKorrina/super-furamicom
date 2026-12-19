@@ -24,6 +24,10 @@ int red(uint32_t c) { return (c >> 16) & 255; }
 int green(uint32_t c) { return (c >> 8) & 255; }
 int blue(uint32_t c) { return c & 255; }
 
+int srgb(float v) {
+    return int((v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f) * 255 + 0.5f);
+}
+
 crt::Params flat() {
     crt::Params p;
     p.enabled = true;
@@ -53,14 +57,15 @@ void passthrough() {
     }
     p = flat();
     filter.apply(src, 2, 2, 3, dst.data(), 4, 4, 5, p);
-    expect(dst[18] == color && dst[19] == 0, "enabled filter respects both padded strides");
+    const uint32_t expected = draw(filter, {color}, 1, 1, 1, 1, p)[0];
+    expect(dst[18] == expected && dst[19] == 0, "enabled filter respects both padded strides");
     const auto untouched = dst;
     filter.apply(nullptr, 2, 2, 3, dst.data(), 4, 4, 5, p);
     filter.apply(src, 2, 0, 3, dst.data(), 4, 4, 5, p);
     filter.apply(src, 2, 2, 1, dst.data(), 4, 4, 5, p);
     filter.apply(src, 2, 2, 3, dst.data(), 4, 4, 3, p);
     expect(dst == untouched, "empty inputs, null buffers and short pitches leave destination untouched");
-    expect(draw(filter, {color}, 1, 1, 1, 1, p)[0] == color, "enabled filter handles a single pixel");
+    expect(expected >> 24 == 255 && expected != black, "enabled filter handles a single pixel");
 }
 
 void scanlines() {
@@ -78,6 +83,15 @@ void scanlines() {
            "opposite interlaced fields shift the beam in opposite directions");
     expect(draw(filter, {gray}, 1, 1, 1, 9, p, false, 1) == dim,
            "progressive scanlines do not alternate field phase");
+
+    const auto upper = draw(filter, {white, black, black}, 1, 3, 1, 24, p);
+    const auto lower = draw(filter, {black, black, white}, 1, 3, 1, 24, p);
+    const auto both = draw(filter, {white, black, white}, 1, 3, 1, 24, p);
+    expect(upper[11] != black && lower[11] != black && red(both[11]) > red(upper[11]) &&
+           red(both[11]) > red(lower[11]), "both neighboring beams illuminate a dark center scanline");
+    const auto edge = draw(filter, {black, white, black}, 3, 1, 3, 9, p);
+    expect(red(edge[12]) > 0 && red(edge[13]) > red(edge[12]) && edge[12] == edge[14],
+           "the horizontal spot spreads light symmetrically");
 }
 
 void masks() {
@@ -173,7 +187,8 @@ void tuning() {
     p.gamma = std::numeric_limits<float>::quiet_NaN();
     p.bloom = std::numeric_limits<float>::infinity();
     p.scanline_strength = -5.0f;
-    expect(draw(filter, {gray}, 1, 1, 1, 1, p)[0] == gray, "invalid settings are safely bounded");
+    expect(draw(filter, {gray}, 1, 1, 1, 1, p)[0] == draw(filter, {gray}, 1, 1, 1, 1, flat())[0],
+           "invalid settings are safely bounded");
 
     expect(!crt::presetParams(crt::Preset::Custom).enabled, "custom starts with the disabled defaults");
     const crt::Mask expected_masks[]{crt::Mask::SlotMask, crt::Mask::ApertureGrille,
@@ -199,13 +214,37 @@ void cachedSampling() {
     const std::vector<uint32_t> src{black, white, gray, white, gray, black};
     const auto warm = draw(filter, src, 3, 2, 53, 13, p, true, 1);
     const auto even = draw(filter, src, 3, 2, 53, 13, p, true, 0);
-    expect(warm != even && warm == draw(filter, src, 3, 2, 53, 13, p, true, 1),
+    crt::Filter fresh;
+    draw(fresh, src, 3, 2, 53, 13, p, true, 0);
+    expect(warm != even && draw(fresh, src, 3, 2, 53, 13, p, true, 1) ==
+                         draw(filter, src, 3, 2, 53, 13, p, true, 1),
            "alternating cached fields reproduce each field at a non-block-aligned width");
     p.convergence = 1.0f;
     const auto changed = draw(filter, src, 2, 3, 53, 13, p, true, 1);
-    crt::Filter fresh;
     expect(changed != warm && changed == draw(fresh, src, 2, 3, 53, 13, p, true, 1),
            "changing source dimensions or convergence invalidates cached sampling");
+}
+
+void phosphors() {
+    crt::Filter filter;
+    const auto p = flat();
+    const auto primary = draw(filter, {0xFFFF0000u}, 1, 1, 1, 1, p)[0];
+    expect(std::abs(red(primary) - srgb(0.93954206f)) <= 1 &&
+           std::abs(green(primary) - srgb(0.01777222f)) <= 1 && blue(primary) == 0,
+           "SMPTE-C red maps through the linear gamut matrix and clamps negative blue");
+    const auto mid_gray = draw(filter, {gray}, 1, 1, 1, 1, p)[0];
+    expect(std::abs(red(mid_gray) - srgb(std::pow(128.0f / 255.0f, p.gamma))) <= 1 &&
+           red(mid_gray) == green(mid_gray) && red(mid_gray) == blue(mid_gray),
+           "voltage power-law is applied before sRGB encoding and preserves the neutral axis");
+
+    draw(filter, {white}, 1, 1, 1, 1, p, false, 0);
+    const auto tail = draw(filter, {black}, 1, 1, 1, 1, p, false, 1)[0];
+    const auto later = draw(filter, {black}, 1, 1, 1, 1, p, false, 2)[0];
+    expect(red(tail) > green(tail) && green(tail) >= blue(tail) && blue(tail) > 0 &&
+           red(later) < red(tail), "phosphor persistence decays with a longer red tail");
+    expect(draw(filter, {black}, 1, 1, 1, 1, p, false, 0)[0] == black, "frame zero clears persistence");
+    draw(filter, {white}, 1, 1, 1, 1, p, false, 1);
+    expect(draw(filter, {black}, 1, 1, 1, 2, p, false, 2)[0] == black, "size changes clear persistence");
 }
 
 void benchmark() {
@@ -233,6 +272,7 @@ int main() {
     optics();
     tuning();
     cachedSampling();
+    phosphors();
     benchmark();
     if (failures == 0) std::puts("CRT tests passed");
     return failures != 0;
