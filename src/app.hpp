@@ -18,6 +18,7 @@
 #include "visualizer.hpp"
 
 #include <SDL2/SDL.h>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,9 +34,22 @@ public:
     };
 
     int run(const Options& options);
+#ifdef _WIN32
+    App();
+    ~App();
+#endif
 
 private:
     enum class Dialog { None, Settings, About, Pause, Message, PathEntry, Netplay, Setup };
+    enum MenuId {
+        MOpenRom = 1, MAddFolder, MRefresh, MCloseGame, MExit,
+        MPlay, MPause, MReset, MPower, MSaveState, MLoadState, MNextSlot, MRewind,
+        MIntegerScale, MAspect87, MAspect43, MAspectSquare, MFullscreen, MShowFps, MCrt,
+        MSettings, MSetup, MVisualizer, MManipulator, MScreenshot, MControls, MAbout, MNetplay, MNetStop,
+        MFilter = 420,
+        MSignal = 430,
+        MRecent = 1000,
+    };
 
     Settings settings;
     std::string settings_file;
@@ -143,6 +157,9 @@ private:
     void openTool(ToolWindow& tool, const char* title, int width, int height);
 
 #ifdef _WIN32
+    struct Win32Ui;
+    std::unique_ptr<Win32Ui> native_ui;
+    bool native_library_visible = false;
     struct WindowMotion;
     Pacer drag_pacer;
     bool pumping_native_events = false;
