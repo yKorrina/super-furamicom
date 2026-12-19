@@ -30,16 +30,19 @@ int main(int argc, char** argv) {
     if (argc != 2) return 2;
     const char* path = argv[1];
     const Settings defaults;
+    expect(defaults.audio_ms == 20, "fresh settings start with a 20 ms audio buffer");
     expect(videoFields(defaults) == std::make_tuple(0, false, 1, 2, 45, 25, 20, 12, 18, 0, 240,
                                                   0, 100, 100, 0, 50, 0, true, false),
            "fresh settings use the documented video defaults");
     {
         std::ofstream out(path);
         out << "# Existing INI without CRT settings\nvideo_out=0\n";
+        out << "audio_buffer_ms=24\n";
     }
     Settings legacy;
     expect(legacy.load(path) && videoFields(legacy) == videoFields(defaults),
            "legacy settings retain CRT defaults");
+    expect(legacy.audio_ms == 24, "existing audio buffer preferences are preserved");
 
     Settings original;
     original.applyCrtPreset(2);

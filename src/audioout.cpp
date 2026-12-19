@@ -34,8 +34,8 @@ void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
     // settles on the real ratio between the two clocks
     const double err = std::clamp(((double)queued - target) / target, -1.0, 1.0);
     err_avg += (err - err_avg) * 0.05;
-    integral = std::clamp(integral + err_avg * 0.00005, -0.01, 0.01);
-    const double adjust = std::clamp(1.0 + 0.004 * err_avg + integral, 0.98, 1.02);
+    integral = std::clamp(integral + err_avg * 0.000025, -0.01, 0.01);
+    const double adjust = std::clamp(1.0 + 0.012 * err_avg + integral, 0.98, 1.02);
     last_adjust = adjust;
     const double s = step * adjust;
 
