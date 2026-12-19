@@ -317,7 +317,10 @@ void SA1::writeRegister(uint16_t addr, uint8_t v, bool from_snes) {
     case 0x2239: dtc = (uint16_t)((dtc & 0x00FF) | (v << 8)); break;
     case 0x223F: bbf = v; break;
     case 0x2250:
-        if ((v & 0x02) && !(mcnt & 0x02)) { mr = 0; overflow = false; }
+        if (v & 0x02) {
+            mr = 0;
+            if (!(mcnt & 0x02)) overflow = false;
+        }
         mcnt = v;
         break;
     case 0x2251: ma = (uint16_t)((ma & 0xFF00) | v); break;
@@ -388,9 +391,11 @@ void SA1::runMath() {
             if (r < 0) { r += mb; --q; }
             mr = (int64_t)(((uint32_t)(uint16_t)r << 16) | (uint16_t)q);
         }
+        ma = 0;
     } else {                                                // signed multiply
         mr = (int64_t)(int16_t)ma * (int16_t)mb;
     }
+    mb = 0;
 }
 
 uint8_t SA1::charConvertByte(std::size_t index) const {
