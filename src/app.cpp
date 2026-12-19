@@ -821,7 +821,6 @@ Device automaticDevice(int port, const Cartridge& cart) {
         named("X ZONE") || named("X-ZONE") || named("BAZOOKA BLITZKRIEG") || named("METAL COMBAT") ||
         romHas(cart.romData(), "START OF SCOPE BIOS"))
         return Device::SuperScope;
-    if (romHas(cart.romData(), "START OF MULTI5 BIOS")) return Device::Multitap;
     return Device::Pad;
 }
 
