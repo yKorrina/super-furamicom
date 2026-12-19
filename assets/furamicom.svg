@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title id="title">Classic Bloom — Console Lavender</title>
+  <rect x="48" y="48" width="928" height="928" rx="224" fill="#C1B8C6" />
+  <g transform="translate(512 512) scale(.91) translate(-512 -512)">
+    <path d="M512 466C473 423 356 352 356 256a156 156 0 0 1 312 0c0 96-117 167-156 210Z" fill="#23398E" transform="rotate(0 512 512)" />
+    <path d="M512 466C473 423 356 352 356 256a156 156 0 0 1 312 0c0 96-117 167-156 210Z" fill="#B83B2F" transform="rotate(90 512 512)" />
+    <path d="M512 466C473 423 356 352 356 256a156 156 0 0 1 312 0c0 96-117 167-156 210Z" fill="#E8B234" transform="rotate(180 512 512)" />
+    <path d="M512 466C473 423 356 352 356 256a156 156 0 0 1 312 0c0 96-117 167-156 210Z" fill="#2D7554" transform="rotate(270 512 512)" />
+  </g>
+</svg>
