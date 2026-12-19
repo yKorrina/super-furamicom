@@ -479,6 +479,7 @@ LRESULT CALLBACK App::Win32Ui::libraryProc(HWND hwnd, UINT event, WPARAM wp, LPA
 
 LRESULT CALLBACK App::Win32Ui::inputProc(HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
     auto& ui = *reinterpret_cast<Win32Ui*>(data);
+    const bool search_control = hwnd == ui.find || hwnd == ui.list;
     if (event == WM_KEYDOWN) {
         if (wp == VK_TAB) {
             SetFocus(GetNextDlgTabItem(ui.library, hwnd, GetKeyState(VK_SHIFT) < 0));
@@ -488,12 +489,23 @@ LRESULT CALLBACK App::Win32Ui::inputProc(HWND hwnd, UINT event, WPARAM wp, LPARA
             ui.pending.push_back(MOpenRom);
             return 0;
         }
-        if (wp == VK_ESCAPE && hwnd == ui.find) {
+        if (wp == VK_ESCAPE && search_control) {
             SetWindowTextW(ui.find, L"");
             return 0;
         }
     }
-    if (event == WM_CHAR && (wp == VK_TAB || (wp == 15 && GetKeyState(VK_CONTROL) < 0))) return 0;
+    if (event == WM_CHAR) {
+        if (wp == VK_TAB || (wp == 15 && GetKeyState(VK_CONTROL) < 0) ||
+            (wp == VK_ESCAPE && search_control)) return 0;
+        if (hwnd == ui.list && (wp == VK_BACK || wp >= L' ') &&
+            GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0) {
+            const int end = GetWindowTextLengthW(ui.find);
+            SetFocus(ui.find);
+            SendMessageW(ui.find, EM_SETSEL, end, end);
+            SendMessageW(ui.find, WM_CHAR, wp, lp);
+            return 0;
+        }
+    }
     if (event == WM_NCDESTROY) RemoveWindowSubclass(hwnd, inputProc, id);
     return DefSubclassProc(hwnd, event, wp, lp);
 }

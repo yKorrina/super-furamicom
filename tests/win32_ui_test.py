@@ -103,6 +103,16 @@ with tempfile.TemporaryDirectory() as test:
         eventually(lambda: u.SendMessageW(listing, 0x1004, 0, 0) == 1 and u.IsWindowEnabled(play))
         print("native search handles matches and no matches; menu Play tracks selection")
 
+        u.PostMessageW(listing, 0x102, ord("x"), 0)
+        eventually(lambda: u.SendMessageW(listing, 0x1004, 0, 0) == 0)
+        u.PostMessageW(listing, 0x102, 0x08, 0)
+        eventually(lambda: u.SendMessageW(listing, 0x1004, 0, 0) == 1)
+        u.PostMessageW(listing, 0x102, ord("x"), 0)
+        eventually(lambda: u.SendMessageW(listing, 0x1004, 0, 0) == 0)
+        u.PostMessageW(listing, 0x100, 0x1B, 0)
+        eventually(lambda: u.SendMessageW(listing, 0x1004, 0, 0) == 1)
+        print("typing, Backspace, and Escape in the ListView update Find")
+
         u.PostMessageW(listing, 0x100, 0xD, 0)
         error = eventually(lambda: next((h for h in owned(proc.pid) if get_title(h) == "Couldn't start the game"), None))
         assert get_class(error) == "#32770"
