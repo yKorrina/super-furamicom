@@ -326,7 +326,11 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
     case 0x4200: {
         const bool nmi_was = irq_control & 0x80;
         irq_control = value;
-        if (autojoy_active && autoJoyClock() < kAutoJoyTick) setJoyLatch(value & 1);
+        if (autojoy_active) {
+            const int elapsed = autoJoyClock();
+            if (elapsed < kAutoJoyTick) setJoyLatch(value & 1);
+            else if (elapsed >= 2 * kAutoJoyTick && !(value & 1)) autojoy_active = false;
+        }
         event_at = 0;
         if (!(value & 0x30)) {
             irq_flag = false;

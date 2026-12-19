@@ -99,6 +99,17 @@ void testAutoJoyTiming() {
     bus.write(0x4200, 1);
     reach(228, 433);
     expect(!busy() && joy(0) == 1, "auto-joy: re-enabling after cancellation does not restart the poll");
+
+    bus.reset();
+    bus.setPads(0xB000, 0);
+    bus.write(0x4200, 1);
+    reach(225, 700);
+    bus.write(0x4200, 0);
+    reach(225, 710);
+    bus.write(0x4200, 1);
+    expect(!busy(), "auto-joy: disabling between edges cancels immediately");
+    reach(228, 433);
+    expect(joy(0) == 1, "auto-joy: cancellation between edges preserves the partial result");
 }
 
 void testAutoJoyRewind() {
