@@ -149,6 +149,19 @@ void combSeparation() {
     const auto edge = decode(decoder, signal);
     expect(green(edge[2 * pitch + 256]) >= 254 && green(edge[3 * pitch + 256]) <= 1,
            "adaptive comb does not average luma across a sharp horizontal edge");
+
+    // The two bands differ by only 0.019 of a 5-bit luma step.
+    std::fill(stripes.begin(), stripes.begin() + 3 * width, raw(27, 4, 5));
+    std::fill(stripes.begin() + 3 * width, stripes.end(), raw(4, 14, 14));
+    encoder.encode(stripes.data(), lines, false, analog::Output::Composite, signal);
+    const auto color_edge = decode(decoder, signal);
+    decoder.comb_filter = false;
+    const auto color_notch = decode(decoder, signal);
+    for (int y : {2, 3}) {
+        const int start = y * pitch + 32, end = start + 448;
+        expect(std::equal(color_edge.begin() + start, color_edge.begin() + end, color_notch.begin() + start),
+               "isoluminant horizontal color edges fall back to notch without additional color or luma ripples");
+    }
 }
 
 void bandwidthAndInvalidInput() {

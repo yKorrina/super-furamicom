@@ -161,6 +161,7 @@ void Decoder::decode(const Signal& s, int visible_lines, uint32_t* argb, int pit
     const float detail = bounded(sharpness, 0.0f, 1.0f, 0.5f) * 0.35f;
     constexpr int a = kPictureStart - 6, b = kPictureStart + kPictureSamples + 6;
     float mu[kLineSamples], mv[kLineSamples], luma[kLineSamples];
+    float comb_y[kLineSamples], color_edge[kLineSamples];
 
     for (int row = 0; row < visible_lines; ++row) {
         const int line = kFirstPictureLine + row;
@@ -212,6 +213,18 @@ void Decoder::decode(const Signal& s, int visible_lines, uint32_t* argb, int pit
             const bool comb = comb_filter && row > 0 && row + 1 < visible_lines;
             const float* prev = comb ? c0 - kLineSamples : c0;
             const float* next = comb ? c0 + kLineSamples : c0;
+            if (comb) {
+                for (int n = a - 3; n < b + 3; ++n) {
+                    comb_y[n] = (prev[n] + c0[n] + next[n]) * (1.0f / 3.0f);
+                }
+                for (int n = a - 1; n < b + 1; ++n) {
+                    // Compare equal carrier phases after removing shared horizontal luma detail.
+                    const float center = c0[n] - comb_y[n];
+                    const float above = prev[n + 2] - comb_y[n + 2];
+                    const float below = next[n - 2] - comb_y[n - 2];
+                    color_edge[n] = std::max(std::abs(above - center), std::abs(below - center));
+                }
+            }
             float center_sum = 0.0f, prev_sum = 0.0f, next_sum = 0.0f;
             for (int k = a - 3; k < a + 3; ++k) {
                 center_sum += c0[k];
@@ -224,13 +237,14 @@ void Decoder::decode(const Signal& s, int visible_lines, uint32_t* argb, int pit
                 float yy = box6 + detail * (box2 - box6);
                 float cc = c0[n];
                 if (comb) {
-                    const float difference = std::max(std::abs(prev_sum - center_sum),
-                                                      std::abs(next_sum - center_sum)) * (to_norm / 6.0f);
+                    const float luma_edge = std::max(std::abs(prev_sum - center_sum),
+                                                      std::abs(next_sum - center_sum)) * (1.0f / 6.0f);
+                    const float chroma_edge = std::max({color_edge[n - 1], color_edge[n], color_edge[n + 1]});
+                    const float difference = std::max(luma_edge, 1.75f * chroma_edge) * to_norm;
                     const float t = std::clamp((0.14f - difference) / 0.115f, 0.0f, 1.0f);
                     const float weight = t * t * (3.0f - 2.0f * t);
-                    const float comb_luma = (prev[n] + c0[n] + next[n]) * (1.0f / 3.0f);
-                    yy += weight * (comb_luma - yy);
-                    cc -= weight * comb_luma;
+                    yy += weight * (comb_y[n] - yy);
+                    cc -= weight * comb_y[n];
                     prev_sum += prev[n + 3] - prev[n - 3];
                     next_sum += next[n + 3] - next[n - 3];
                 }
