@@ -181,6 +181,7 @@ private:
 
     int runDMA(uint8_t mask, int alignment = 0);
     int serviceDMAHDMA(bool during_dma_startup = false);
+    void cancelDMA(uint8_t mask);
     void hdmaInit(bool bus_owned = false);
     void hdmaLine(bool bus_owned = false);
     void hdmaReload(int n);

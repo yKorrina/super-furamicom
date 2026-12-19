@@ -52,7 +52,7 @@ namespace {
 
 enum : uint8_t { MsgHello = 1, MsgState = 2, MsgInput = 3, MsgCheck = 4 };
 constexpr uint32_t kMagic = 0x504E4653;   // "SFNP"
-constexpr uint32_t kVersion = 4;
+constexpr uint32_t kVersion = 5;
 #ifdef MSG_NOSIGNAL
 constexpr int kSendFlags = MSG_NOSIGNAL;
 #else
