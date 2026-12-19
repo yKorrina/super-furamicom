@@ -153,7 +153,6 @@ void App::tickWindowMotion() {
     const int frames = drag_pacer.framesDue(seconds());
     if (!frames) return;
     drag_ticking = drag_advanced = true;
-    if (settings.gamepads && !pads.empty()) SDL_GameControllerUpdate();
     emulate(frames);
     if (!(SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
         int w = 0, h = 0;
@@ -1155,6 +1154,7 @@ void App::emulate(int frames) {
     }
 
     if (frames > 0 && (rewinding || fast || net.active())) ahead.settle(sys);
+    if (frames > 0 && !rewinding && settings.gamepads && !pads.empty()) SDL_GameControllerUpdate();
     if (frames > 0 && rewinding) {
         for (int i = 0; i < frames; ++i) {
             std::string error;
