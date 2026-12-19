@@ -271,8 +271,8 @@ void DSP::sample(int16_t& out_left, int16_t& out_right) {
         regs[(v << 4) | 9] = (uint8_t)(out >> 8);
 
         if (!(voice_mask & bit)) continue;
-        const int l = (out * (int8_t)vreg(v, 0)) >> 6;
-        const int r = (out * (int8_t)vreg(v, 1)) >> 6;
+        const int l = (out * (int8_t)vreg(v, 0)) >> 7;
+        const int r = (out * (int8_t)vreg(v, 1)) >> 7;
         main_l = clamp16(main_l + l);
         main_r = clamp16(main_r + r);
         if (regs[EON] & bit) {
