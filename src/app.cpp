@@ -152,6 +152,7 @@ void App::tickWindowMotion() {
     const int frames = drag_pacer.framesDue(seconds());
     if (!frames) return;
     drag_ticking = drag_advanced = true;
+    if (settings.gamepads && !pads.empty()) SDL_GameControllerUpdate();
     emulate(frames);
     if (!(SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
         int w = 0, h = 0;
