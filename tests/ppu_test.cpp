@@ -1,6 +1,8 @@
 #include "../src/system.hpp"
+#include "../src/state.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 static int testTimeupReadHold() {
@@ -86,6 +88,132 @@ static int testHiddenSpriteTiles() {
     return failures;
 }
 
+static bool loadNMITestROM(System& sys) {
+    std::vector<uint8_t> rom(0x8000, 0xEA);
+    const uint8_t program[] = {0xA9, 0x80, 0x8D, 0x00, 0x42, 0x80, 0xFE};
+    for (size_t i = 0; i < sizeof program; ++i) rom[i] = program[i];
+    rom[0x0040] = 0xE6; // INC $10; RTI
+    rom[0x0041] = 0x10;
+    rom[0x0042] = 0x40;
+    rom[0x7FD5] = 0x20;
+    rom[0x7FFA] = 0x40;
+    rom[0x7FFB] = 0x80;
+    rom[0x7FFC] = 0x00;
+    rom[0x7FFD] = 0x80;
+    sys.cart = std::make_unique<Cartridge>();
+    std::string error;
+    if (!sys.cart->loadFromMemory(rom, error)) {
+        std::printf("FAIL: NMI test ROM: %s\n", error.c_str());
+        return false;
+    }
+    sys.bus.attach(sys.cart.get());
+    sys.powerCycle();
+    sys.bus.write(0x10, 0);
+    return true;
+}
+
+static int testNMIEarlyEnable() {
+    int failures = 0;
+    for (int clock : {2, 4}) {
+        System sys;
+        if (!loadNMITestROM(sys)) return 1;
+        sys.cpu.step(); // LDA #$80
+        while (sys.bus.vLine() != 224 || sys.bus.hClock() < 1364 + clock - 30)
+            sys.bus.advance(1);
+        sys.cpu.step(); // STA $4200
+        if (sys.bus.vLine() != 225 || sys.bus.hClock() != clock) {
+            std::printf("FAIL: STA $4200 landed at line %d clock %d, expected line 225 clock %d\n",
+                        sys.bus.vLine(), sys.bus.hClock(), clock);
+            ++failures;
+            continue;
+        }
+        sys.runFrame();
+        const unsigned count = sys.bus.peek(0x10);
+        if (count != 1) {
+            std::printf("FAIL: enabling NMI at VBlank clock %d ran the handler %u times\n", clock, count);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+static int testNMIVBlankState() {
+    int failures = 0;
+    for (bool legacy : {true, false}) {
+        for (int clock : {0, 2, 4}) {
+            System sys;
+            if (!loadNMITestROM(sys)) return 1;
+            sys.cpu.step(); // LDA #$80
+            sys.cpu.step(); // STA $4200
+            while (!sys.bus.frameDone()) sys.bus.advance(1);
+            sys.bus.advance(legacy ? 6 : clock);
+            auto saved = sys.saveState();
+            if (legacy) {
+                // Before delayed polling, these same flag and edge values were saved at clock zero.
+                State processors;
+                sys.cpu.serialize(processors);
+                sys.ppu.serialize(processors);
+                sys.apu.serialize(processors);
+                const size_t busOffset = 3 * sizeof(uint32_t) + processors.data().size();
+                const size_t hOffset = 3 * sizeof(uint32_t) + 0x20000 + sizeof(uint8_t);
+                std::memcpy(saved.data() + busOffset + hOffset, &clock, sizeof clock);
+            }
+            sys.bus.advance(6);
+            std::string error;
+            if (!sys.loadState(saved, error) || sys.bus.hClock() != clock) {
+                std::printf("FAIL: restoring NMI state at clock %d: %s\n", clock, error.c_str());
+                ++failures;
+                continue;
+            }
+            sys.runFrame();
+            const unsigned count = sys.bus.peek(0x10);
+            if (count != 1) {
+                std::printf("FAIL: %s NMI state at VBlank clock %d ran the handler %u times\n",
+                            legacy ? "legacy" : "new", clock, count);
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
+static int testNMIEdges() {
+    int failures = 0;
+    for (bool enabled : {false, true}) {
+        PPU ppu;
+        APU apu;
+        Bus bus(ppu, apu);
+        const auto expect = [&](bool ok, const char* what) {
+            if (!ok) {
+                std::printf("FAIL: %s (NMI %s)\n", what, enabled ? "enabled" : "disabled");
+                ++failures;
+            }
+        };
+        bus.write(0x4200, enabled ? 0x80 : 0);
+        while (!bus.frameDone()) bus.advance(1);
+        expect((bus.read(0x4212) & 0x80) != 0, "HVBJOY reports VBlank at line start");
+        expect((bus.read(0x4210) & 0x80) == 0, "RDNMI is clear at line start");
+        expect(!bus.takeNMI(), "no NMI edge at line start");
+        bus.advance(2);
+        expect((bus.read(0x4210) & 0x80) != 0, "RDNMI sets two clocks into VBlank");
+        expect(!bus.takeNMI(), "no NMI edge on the first RDNMI poll");
+        bus.advance(2);
+        expect((bus.read(0x4210) & 0x80) != 0, "early read cannot clear RDNMI");
+        bus.advance(2);
+        expect(bus.takeNMI() == enabled, "NMI edge at clock six if enabled");
+        if (!enabled) {
+            bus.write(0x4200, 0x80);
+            expect(bus.takeNMI(), "enabling NMI with RDNMI set raises an edge");
+        }
+        expect((bus.read(0x4210) & 0x80) != 0, "RDNMI remains set until acknowledged");
+        expect((bus.read(0x4210) & 0x80) == 0, "read after the hold clears RDNMI");
+        bus.write(0x4200, 0);
+        bus.write(0x4200, 0x80);
+        expect(!bus.takeNMI(), "enabling NMI after acknowledgement does not raise an edge");
+    }
+    return failures;
+}
+
 static int testWRAMPortDMA() {
     int failures = 0;
     for (bool hdma : {false, true}) {
@@ -154,6 +282,9 @@ int main() {
 
     int failures = testWRAMPortDMA();
     failures += testHiddenSpriteTiles();
+    failures += testNMIEdges();
+    failures += testNMIEarlyEnable();
+    failures += testNMIVBlankState();
     failures += testTimeupReadHold();
     for (int row = 20; row < 200; row += 30) {
         const uint32_t* line = sys.ppu.frame() + row * PPU::kWidth;
