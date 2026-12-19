@@ -25,7 +25,7 @@ public:
     // frames to run in this pass
     int framesDue(double now);
     void workDone(double seconds);
-    void presented(double now);
+    void presented(double now, double submitted, double waited);
 
     bool videoSync() const { return mode == Mode::Video; }
     int refreshMultiple() const { return multiple; }

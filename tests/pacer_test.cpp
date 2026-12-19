@@ -42,20 +42,22 @@ Result simulate(double hz, bool blocking, double work, double seconds, double ji
     int frames = 0, missed = 0, presents = 0;
     double last_refresh = 0.0;
     while (now < seconds) {
-        now += p.waitTime(now);
+        const double wait = p.waitTime(now);
+        now += wait;
         const int n = p.framesDue(now);
         const double start = now;
         now += work * n + 0.0002;
         p.workDone(now - start);
         if (now > 2.0) frames += n;
         if (++presents % present_work_every == 0) now += present_work;
+        const double submitted = now;
         if (blocking) {
             const double next = std::ceil(now / period + 1e-9) * period;
             if (next - last_refresh > period * 1.5 && last_refresh > 0 && now > 2.0) ++missed;
             last_refresh = next;
             now = next + late(rng);
         }
-        p.presented(now);
+        p.presented(now, submitted, wait);
         if (!blocking && p.waitTime(now) <= 0 && n == 0) now += 0.0005;
     }
     return {p.videoSync(), frames / (seconds - 2.0), missed, p.frameDelay()};
@@ -97,7 +99,8 @@ void frameDelayRecovery() {
     const auto present = [&](int count, double interval) {
         for (int i = 0; i < count; ++i) {
             p.workDone(0.003);
-            p.presented(now += interval);
+            const double submitted = now + period * 0.5;
+            p.presented(now += interval, submitted, p.frameDelay());
         }
     };
     present(300, period);
@@ -147,15 +150,18 @@ void frameDelayForgetsStaleCeiling() {
     const auto present = [&](int count) {
         for (int i = 0; i < count; ++i) {
             p.workDone(0.003);
-            p.presented(now += period);
+            const double submitted = now + period * 0.5;
+            p.presented(now += period, submitted, p.frameDelay());
         }
     };
     present(300);
     const double steady = p.frameDelay();
-    p.presented(now += 2 * period);
+    double submitted = now + period * 1.25;
+    p.presented(now += 2 * period, submitted, p.frameDelay());
     present(150);
     expect(std::abs(p.frameDelay() - steady) < 0.0001, "one missed refresh does not lower the ceiling");
-    p.presented(now += 2 * period);
+    submitted = now + period * 1.25;
+    p.presented(now += 2 * period, submitted, p.frameDelay());
     present(600);
     const double capped = p.frameDelay();
     expect(steady - capped > 0.0004, "a second miss at the same delay lowers the ceiling");
@@ -166,10 +172,21 @@ void frameDelayForgetsStaleCeiling() {
     present(1260);
     expect(p.frameDelay() - capped > 0.00005 && p.frameDelay() - capped < 0.00015,
            "the first ceiling probe tries only one delay step");
-    present(60 * 240);
+    for (int i = 0; i < 24; ++i) {
+        present(600);
+        submitted = now + period + 0.012;
+        p.presented(now += 2 * period, submitted, p.frameDelay());
+    }
     expect(std::abs(p.frameDelay() - steady) < 0.0001, "a stale ceiling is lifted after sustained stable refreshes");
     std::printf("frame delay ceiling: steady %.2f ms, capped %.2f ms, resumed %.2f ms, recovered %.2f ms\n",
                 steady * 1000, capped * 1000, resumed * 1000, p.frameDelay() * 1000);
+}
+
+void frameDelayIgnoresSparseStalls() {
+    const auto stalled = simulate(60.0, true, 0.003, 300.0, 0.0, 0.020, 600);
+    expect(stalled.video && stalled.missed >= 25 && stalled.delay > 0.009,
+           "stalls that would miss with zero delay do not ratchet down the ceiling");
+    std::printf("sparse stalls: %d misses, %.2f ms final delay\n", stalled.missed, stalled.delay * 1000);
 }
 
 void frameDelayRecoversAfterHeavyWork() {
@@ -181,14 +198,17 @@ void frameDelayRecoversAfterHeavyWork() {
     const auto present = [&](int count, double work) {
         for (int i = 0; i < count; ++i) {
             p.workDone(work);
-            p.presented(now += period);
+            const double submitted = now + period * 0.5;
+            p.presented(now += period, submitted, p.frameDelay());
         }
     };
     present(120, 0.013);
     expect(p.videoSync() && p.frameDelay() == 0.0, "heavy work leaves no room for frame delay");
-    p.presented(now += 2 * period);
+    now += 2 * period;
+    p.presented(now, now, 0.0);
     present(90, 0.013);
-    p.presented(now += 2 * period);
+    now += 2 * period;
+    p.presented(now, now, 0.0);
     present(300, 0.003);
     expect(p.videoSync() && p.frameDelay() > 0.008, "misses without frame delay do not prevent recovery");
     std::printf("frame delay after heavy work clears: %.2f ms\n", p.frameDelay() * 1000);
@@ -268,6 +288,7 @@ int main() {
     frameDelayRecovery();
     frameDelayHandlesRecurringPresentWork();
     frameDelayForgetsStaleCeiling();
+    frameDelayIgnoresSparseStalls();
     frameDelayRecoversAfterHeavyWork();
     audio();
     audioStall();

@@ -115,7 +115,7 @@ void Pacer::observeDelay(double now, bool missed) {
     }
 }
 
-void Pacer::presented(double now) {
+void Pacer::presented(double now, double submitted, double waited) {
     if (last_present > 0.0) {
         const double dt = now - last_present;
         if (dt < 0.25) {
@@ -141,12 +141,15 @@ void Pacer::presented(double now) {
                     vsync_failed = true;
                     chooseMode();
                     next_due = now;
-                } else {
-                    observeDelay(now, dt > refresh_period * 1.5);
+                } else if (dt <= refresh_period * 1.5) {
+                    observeDelay(now, false);
+                } else if (waited > 0.0) {
+                    // A blocking present can return a full refresh after it was ready.
+                    const double deadline = vblank + refresh_period;
+                    const double late = std::max(submitted, now - refresh_period) - deadline;
+                    if (late <= waited) observeDelay(now, true);
                 }
             }
-        } else {
-            clean_presents = probe_presents = 0;
         }
     }
     last_present = now;

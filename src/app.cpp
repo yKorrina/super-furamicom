@@ -241,9 +241,10 @@ int App::run(const Options& options) {
         bool active = canRun();
         if (active && !was_active) pacer.restart(seconds());
 
+        double wait = 0.0;
         if (active) {
             // start the frame as late as is safe, then read the freshest input
-            const double wait = pacer.waitTime(seconds());
+            wait = pacer.waitTime(seconds());
             if (wait > 0.0) {
                 sleepFor(wait);
                 pumpEvents(false);
@@ -262,10 +263,12 @@ int App::run(const Options& options) {
         if (mouse_captured && dialog != Dialog::None) captureMouse(false);
         draw();
         updateCursor();
-        if (active) pacer.workDone(seconds() - work_start);
+        if (active && pacer.videoSync()) SDL_RenderFlush(renderer);
+        const double submitted = active ? seconds() : 0.0;
+        if (active) pacer.workDone(submitted - work_start);
         present();
         if (active) {
-            pacer.presented(seconds());
+            pacer.presented(seconds(), submitted, wait);
             watchSpeed();
         }
 #ifdef SF_DEV_HOOKS
