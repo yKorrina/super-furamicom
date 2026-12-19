@@ -137,16 +137,16 @@ void copyPicture(const uint32_t* src, int sw, int sh, int sp,
 Params presetParams(Preset p) {
     switch (p) {
         case Preset::ConsumerTV:
-            return {true, Mask::SlotMask, 0.45f, 0.52f, 0.23f, 0.05f, 0.19f,
+            return {true, Mask::SlotMask, 0.45f, 0.52f, 0.23f, 0.03f, 0.06f,
                     0.16f, 2.35f, 0.0f, 1.0f, 1.03f, 0.02f};
         case Preset::PVM:
-            return {true, Mask::ApertureGrille, 0.62f, 0.58f, 0.10f, 0.02f, 0.08f,
+            return {true, Mask::ApertureGrille, 0.62f, 0.58f, 0.10f, 0.02f, 0.04f,
                     0.0f, 2.4f, 0.0f, 1.04f, 1.0f, 0.0f};
         case Preset::Arcade:
-            return {true, Mask::ShadowMask, 0.53f, 0.62f, 0.32f, 0.05f, 0.22f,
+            return {true, Mask::ShadowMask, 0.53f, 0.62f, 0.32f, 0.05f, 0.08f,
                     0.11f, 2.45f, 0.0f, 1.14f, 1.08f, 0.0f};
         case Preset::LivingRoom:
-            return {true, Mask::SlotMask, 0.34f, 0.40f, 0.34f, 0.07f, 0.30f,
+            return {true, Mask::SlotMask, 0.34f, 0.40f, 0.34f, 0.07f, 0.10f,
                     0.24f, 2.25f, 0.0f, 0.96f, 0.92f, 0.07f};
         default:
             return {};
