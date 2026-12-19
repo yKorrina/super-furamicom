@@ -145,6 +145,7 @@ private:
     void runDMA(uint8_t mask);
     void hdmaInit();
     void hdmaLine();
+    void hdmaReload(int n);
     void startVBlank();
     void startFrame();
     int irqPoint() const;
