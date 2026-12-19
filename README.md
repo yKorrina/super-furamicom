@@ -248,6 +248,9 @@ between frames. Actual [P22 decay curves](https://doi.org/10.1016/j.jneumeth.201
 vary with the tube and phosphor mix; this filter models only the residual
 tail at frame cadence, not the light pulse at each beam strike.
 
+See [CRT display model](docs/crt-model.md) for sources, numerical parameters
+and the limits of the approximation.
+
 ### Settings
 
 ![Settings](docs/screenshots/settings.png)
