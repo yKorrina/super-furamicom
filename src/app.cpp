@@ -134,7 +134,6 @@ struct App::WindowMotion {
             KillTimer(hwnd, timer_id);
             if (app.drag_advanced) {
                 app.pacer.restart(seconds());
-                app.display_changed = true;
                 app.drag_advanced = false;
             }
             break;
@@ -978,7 +977,7 @@ void App::pumpEvents(bool wait) {
             if (e.window.event == SDL_WINDOWEVENT_CLOSE) running = false;
             if (e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED && settings.ui_scale == 0) applySettings();
             if (e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED || e.window.event == SDL_WINDOWEVENT_RESTORED ||
-                e.window.event == SDL_WINDOWEVENT_SHOWN || e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
+                e.window.event == SDL_WINDOWEVENT_SHOWN)
                 display_changed = true;
             break;
         case SDL_DROPFILE: {
