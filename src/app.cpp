@@ -276,7 +276,6 @@ bool App::init(const Options& options) {
     }
     if (options.fullscreen) settings.fullscreen = true;
     trace_path = options.trace_path;
-    Cartridge::setFirmwareFolders({baseDir(), baseDir() + "firmware/"});
     if (settings.rom_folders.empty()) {
         const std::string base = baseDir();
         settings.rom_folders.push_back(base.empty() ? "." : base);
