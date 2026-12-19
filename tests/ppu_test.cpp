@@ -75,6 +75,57 @@ int main() {
         }
     }
 
+    for (bool increment_high : {false, true}) {
+        PPU ppu;
+        const auto address = [&](uint16_t word) {
+            ppu.write(0x16, (uint8_t)word);
+            ppu.write(0x17, (uint8_t)(word >> 8));
+        };
+        const auto readWord = [&]() {
+            const uint8_t first = ppu.read(increment_high ? 0x39 : 0x3A, 0);
+            const uint8_t second = ppu.read(increment_high ? 0x3A : 0x39, 0);
+            return increment_high ? (second << 8) | first : (first << 8) | second;
+        };
+        const auto expectWord = [&](int want, const char* when) {
+            const int got = readWord();
+            if (got != want) {
+                std::printf("FAIL: VRAM %s, increment on %s: %04X instead of %04X\n",
+                            when, increment_high ? "high" : "low", got, want);
+                ++failures;
+            }
+        };
+        ppu.write(0x15, 0x80);
+        address(0x0100);
+        for (int word : {0x1234, 0x5678, 0x9ABC}) {
+            ppu.write(0x18, (uint8_t)word);
+            ppu.write(0x19, (uint8_t)(word >> 8));
+        }
+        ppu.write(0x15, increment_high ? 0x80 : 0x00);
+        address(0x0100);
+        ppu.write(0x00, 0x0F);
+        ppu.frameStart();
+        ppu.lineStart(10);
+        expectWord(0x1234, "latched before active display");
+        expectWord(0x0000, "refilled during active display");
+        ppu.lineEnd();
+        ppu.vblankStart();
+        expectWord(0x0000, "entering VBlank");
+        expectWord(0x9ABC, "refilled in VBlank after active increments");
+
+        address(0x0100);
+        ppu.frameStart();
+        ppu.lineStart(10);
+        ppu.write(0x16, 0x01);
+        expectWord(0x0000, "after writing VMADDL in active display");
+        ppu.lineEnd();
+        ppu.vblankStart();
+        address(0x0100);
+        ppu.frameStart();
+        ppu.lineStart(10);
+        ppu.write(0x17, 0x01);
+        expectWord(0x0000, "after writing VMADDH in active display");
+    }
+
     if (failures) return 1;
     std::printf("ppu_test: ok\n");
     return 0;

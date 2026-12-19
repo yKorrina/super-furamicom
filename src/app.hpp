@@ -70,7 +70,6 @@ private:
     System sys;
     bool in_game = false;
     bool user_paused = false;
-    bool focused = true;
     bool running = true;
     bool new_frame = false;
     std::string trace_path;
@@ -134,6 +133,16 @@ private:
     void closeAudio();
     void ensureTextures();
     void openPads();
+    void openTool(ToolWindow& tool, const char* title, int width, int height);
+
+#ifdef _WIN32
+    struct WindowMotion;
+    Pacer drag_pacer;
+    bool pumping_native_events = false;
+    bool drag_ticking = false;
+    bool drag_advanced = false;
+    void tickWindowMotion();
+#endif
 
     void pumpEvents(bool wait);
     void handleKey(const SDL_KeyboardEvent& k);
@@ -173,6 +182,7 @@ private:
     void notify(const std::string& text);
 
     void draw();
+    void drawGame(int width, int height);
     void drawPicture(const SDL_Rect& src, const SDL_Rect& dst);
     void present();
     ui::Rect gameRect(int out_w, int out_h, int menu_h) const;
