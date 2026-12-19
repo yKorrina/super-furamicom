@@ -325,7 +325,8 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
         irq_control = value;
         event_at = 0;
         if (!(value & 0x30)) irq_flag = false;
-        if (!nmi_was && (value & 0x80) && nmi_flag) nmi_edge = true;   // enabling NMI mid-VBlank fires it
+        if (!nmi_was && (value & 0x80) && nmi_flag &&
+            (v != visible_lines + 1 || h >= kNMIEdgePoint)) nmi_edge = true;
         break;
     }
     case 0x4201:

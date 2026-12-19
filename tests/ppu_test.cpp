@@ -44,6 +44,55 @@ static int testHiddenSpriteTiles() {
     return failures;
 }
 
+static bool loadNMITestROM(System& sys) {
+    std::vector<uint8_t> rom(0x8000, 0xEA);
+    const uint8_t program[] = {0xA9, 0x80, 0x8D, 0x00, 0x42, 0x80, 0xFE};
+    for (size_t i = 0; i < sizeof program; ++i) rom[i] = program[i];
+    rom[0x0040] = 0xE6; // INC $10; RTI
+    rom[0x0041] = 0x10;
+    rom[0x0042] = 0x40;
+    rom[0x7FD5] = 0x20;
+    rom[0x7FFA] = 0x40;
+    rom[0x7FFB] = 0x80;
+    rom[0x7FFC] = 0x00;
+    rom[0x7FFD] = 0x80;
+    sys.cart = std::make_unique<Cartridge>();
+    std::string error;
+    if (!sys.cart->loadFromMemory(rom, error)) {
+        std::printf("FAIL: NMI test ROM: %s\n", error.c_str());
+        return false;
+    }
+    sys.bus.attach(sys.cart.get());
+    sys.powerCycle();
+    sys.bus.write(0x10, 0);
+    return true;
+}
+
+static int testNMIEarlyEnable() {
+    int failures = 0;
+    for (int clock : {2, 4}) {
+        System sys;
+        if (!loadNMITestROM(sys)) return 1;
+        sys.cpu.step(); // LDA #$80
+        while (sys.bus.vLine() != 224 || sys.bus.hClock() < 1364 + clock - 30)
+            sys.bus.advance(1);
+        sys.cpu.step(); // STA $4200
+        if (sys.bus.vLine() != 225 || sys.bus.hClock() != clock) {
+            std::printf("FAIL: STA $4200 landed at line %d clock %d, expected line 225 clock %d\n",
+                        sys.bus.vLine(), sys.bus.hClock(), clock);
+            ++failures;
+            continue;
+        }
+        sys.runFrame();
+        const unsigned count = sys.bus.peek(0x10);
+        if (count != 1) {
+            std::printf("FAIL: enabling NMI at VBlank clock %d ran the handler %u times\n", clock, count);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 static int testNMIEdges() {
     int failures = 0;
     for (bool enabled : {false, true}) {
@@ -150,6 +199,7 @@ int main() {
     int failures = testWRAMPortDMA();
     failures += testHiddenSpriteTiles();
     failures += testNMIEdges();
+    failures += testNMIEarlyEnable();
     for (int row = 20; row < 200; row += 30) {
         const uint32_t* line = sys.ppu.frame() + row * PPU::kWidth;
         int red = 0, blue = 0;
