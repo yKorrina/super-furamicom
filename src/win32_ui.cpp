@@ -480,13 +480,13 @@ LRESULT CALLBACK App::Win32Ui::libraryProc(HWND hwnd, UINT event, WPARAM wp, LPA
 LRESULT CALLBACK App::Win32Ui::inputProc(HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
     auto& ui = *reinterpret_cast<Win32Ui*>(data);
     const bool search_control = hwnd == ui.find || hwnd == ui.list;
+    if (event == WM_KEYDOWN || event == WM_KEYUP || event == WM_SYSKEYDOWN || event == WM_SYSKEYUP)
+        SendMessageW(ui.window, event, wp, lp);
+    if (event == WM_SYSKEYDOWN || event == WM_SYSKEYUP || (event == WM_SYSCHAR && wp == VK_RETURN))
+        return 0;
     if (event == WM_KEYDOWN) {
         if (wp == VK_TAB) {
             SetFocus(GetNextDlgTabItem(ui.library, hwnd, GetKeyState(VK_SHIFT) < 0));
-            return 0;
-        }
-        if (wp == 'O' && GetKeyState(VK_CONTROL) < 0) {
-            ui.pending.push_back(MOpenRom);
             return 0;
         }
         if (wp == VK_ESCAPE && search_control) {

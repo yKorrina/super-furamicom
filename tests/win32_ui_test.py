@@ -17,6 +17,8 @@ for name, result, args in (
     ("GetWindowTextW", c.c_int, [w.HWND, w.LPWSTR, c.c_int]),
     ("GetClassNameW", c.c_int, [w.HWND, w.LPWSTR, c.c_int]),
     ("GetClientRect", w.BOOL, [w.HWND, c.POINTER(w.RECT)]),
+    ("GetWindowLongW", w.LONG, [w.HWND, c.c_int]),
+    ("MapVirtualKeyW", w.UINT, [w.UINT, w.UINT]),
     ("GetMenu", w.HMENU, [w.HWND]),
     ("GetSubMenu", w.HMENU, [w.HMENU, c.c_int]),
     ("GetMenuItemID", w.UINT, [w.HMENU, c.c_int]),
@@ -65,6 +67,11 @@ def eventually(test):
 def set_text(hwnd, text):
     data = c.create_unicode_buffer(text)
     u.SendMessageW(hwnd, 0xC, 0, c.addressof(data))
+
+def press(hwnd, key):
+    scan = u.MapVirtualKeyW(key, 0) << 16
+    u.PostMessageW(hwnd, 0x100, key, scan | 1)
+    u.PostMessageW(hwnd, 0x101, key, scan | 0xC0000001)
 
 app = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory() as test:
@@ -119,6 +126,17 @@ with tempfile.TemporaryDirectory() as test:
         u.PostMessageW(error, 0x10, 0, 0)
         eventually(lambda: error not in owned(proc.pid))
         print("Enter in the native ListView launches and reports invalid ROM via a native dialog")
+
+        press(edit, 0x7A)
+        eventually(lambda: not u.GetWindowLongW(main, -16) & 0x00C00000)
+        press(edit, 0x7A)
+        eventually(lambda: u.GetWindowLongW(main, -16) & 0x00C00000)
+        for key, title in ((0x78, "Visualizer"), (0x79, "Manipulator")):
+            press(listing, key)
+            tool = eventually(lambda: next((h for h in owned(proc.pid) if get_title(h) == title), None))
+            u.PostMessageW(tool, 0x10, 0, 0)
+            eventually(lambda: tool not in owned(proc.pid))
+        print("fullscreen and tool shortcuts work from native library controls")
 
         about_menu = u.GetSubMenu(menu, 4)
         u.PostMessageW(main, 0x111, u.GetMenuItemID(about_menu, 1), 0)
