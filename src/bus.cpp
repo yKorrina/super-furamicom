@@ -404,14 +404,7 @@ void Bus::hdmaInit() {
         if (!(hdma_enable & (1 << n))) continue;
         DMAChannel& c = channels[n];
         c.table = c.a_addr;
-        c.line = readA(((uint32_t)c.a_bank << 16) | c.table++);
-        if (c.control & 0x40) {
-            const uint8_t lo = readA(((uint32_t)c.a_bank << 16) | c.table++);
-            c.count = (uint16_t)(lo | (readA(((uint32_t)c.a_bank << 16) | c.table++) << 8));
-            stall += 16;
-        }
-        c.finished = c.line == 0;
-        c.do_transfer = true;
+        hdmaReload(n);
         stall += 8;
     }
 }
@@ -438,18 +431,31 @@ void Bus::hdmaLine() {
         }
         --c.line;
         c.do_transfer = c.line & 0x80;
-        if ((c.line & 0x7F) == 0) {
-            c.line = readA(((uint32_t)c.a_bank << 16) | c.table++);
-            if (indirect) {
-                const uint8_t lo = readA(((uint32_t)c.a_bank << 16) | c.table++);
-                c.count = (uint16_t)(lo | (readA(((uint32_t)c.a_bank << 16) | c.table++) << 8));
-                stall += 16;
-            }
-            c.finished = c.line == 0;
-            c.do_transfer = true;
-        }
+        if ((c.line & 0x7F) == 0) hdmaReload(n);
     }
     if (any) stall += 18;
+}
+
+void Bus::hdmaReload(int n) {
+    DMAChannel& c = channels[n];
+    const uint32_t bank = (uint32_t)c.a_bank << 16;
+    c.line = readA(bank | c.table++);
+    c.finished = c.line == 0;
+    c.do_transfer = true;
+    if (!(c.control & 0x40)) return;
+
+    const uint8_t first = readA(bank | c.table++);
+    stall += 8;
+    if (c.finished) {
+        int next = n + 1;
+        while (next < 8 && (!(hdma_enable & (1 << next)) || channels[next].finished)) ++next;
+        if (next == 8) {
+            c.count = (uint16_t)(first << 8);
+            return;
+        }
+    }
+    c.count = (uint16_t)(first | (readA(bank | c.table++) << 8));
+    stall += 8;
 }
 
 int Bus::irqPoint() const {

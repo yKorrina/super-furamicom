@@ -126,6 +126,64 @@ static int testWRAMPortDMA() {
     return failures;
 }
 
+static int testIndirectHDMATerminator() {
+    int failures = 0;
+    for (bool at_init : {true, false}) {
+        for (bool higher_active : {false, true}) {
+            PPU ppu;
+            APU apu;
+            Bus bus(ppu, apu);
+            const uint16_t terminator = at_init ? 0x1000 : 0x1003;
+            bus.write(0x1000, 1);
+            bus.write(0x1001, 0);
+            bus.write(0x1002, 0x12);
+            bus.write(0x1200, 0x0F);
+            bus.write(terminator, 0);
+            bus.write(terminator + 1, 0x56);
+            bus.write(terminator + 2, 0x78);
+            bus.write(0x4300, 0x40);
+            bus.write(0x4301, 0x00);
+            bus.write(0x4302, 0x00);
+            bus.write(0x4303, 0x10);
+            bus.write(0x4304, 0x00);
+            bus.write(0x4307, 0x00);
+            if (higher_active) {
+                bus.write(0x1100, 2);
+                bus.write(0x1101, 0x0F);
+                bus.write(0x4310, 0x00);
+                bus.write(0x4311, 0x00);
+                bus.write(0x4312, 0x00);
+                bus.write(0x4313, 0x11);
+                bus.write(0x4314, 0x00);
+            }
+            bus.write(0x420C, higher_active ? 3 : 1);
+            while (bus.vLine() != 261 || bus.hClock() < 1200) bus.advance(1);
+            bus.advance(1364 - bus.hClock());
+            if (!at_init) {
+                if (bus.dma(0).count != 0x1200) {
+                    std::printf("FAIL: nonzero indirect HDMA entry did not load both address bytes\n");
+                    ++failures;
+                }
+                while (bus.hClock() < 1103) bus.advance(1);
+                bus.advance(1);
+            }
+            const int stall = bus.hClock() - (at_init ? 0 : 1104);
+            const int expected_stall = at_init ? (higher_active ? 50 : 34) : (higher_active ? 66 : 42);
+            const uint16_t expected_addr = higher_active ? 0x7856 : 0x5600;
+            const uint16_t expected_table = terminator + (higher_active ? 3 : 2);
+            const auto& channel = bus.dma(0);
+            if (!channel.finished || stall != expected_stall || channel.count != expected_addr ||
+                channel.table != expected_table) {
+                std::printf("FAIL: indirect HDMA terminator (%s, higher channel %s): stall %d/%d, DAS %04X/%04X, A2A %04X/%04X\n",
+                            at_init ? "init" : "scanline", higher_active ? "active" : "disabled",
+                            stall, expected_stall, channel.count, expected_addr, channel.table, expected_table);
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 int main() {
     std::vector<uint8_t> rom(0x8000, 0xEA);
     auto put = [&](uint32_t offset, std::initializer_list<int> bytes) {
@@ -153,6 +211,7 @@ int main() {
     for (int f = 0; f < 4; ++f) sys.runFrame();
 
     int failures = testWRAMPortDMA();
+    failures += testIndirectHDMATerminator();
     failures += testHiddenSpriteTiles();
     failures += testTimeupReadHold();
     for (int row = 20; row < 200; row += 30) {
