@@ -592,6 +592,8 @@ void App::ensureTextures() {
 // and scrolling doesn't shimmer, without the blur of smooth scaling.
 void App::drawPicture(const SDL_Rect& src, const SDL_Rect& dst) {
     if (settings.crt && crt_tex) {
+        SDL_SetTextureScaleMode(crt_tex, crt_tex_w == dst.w && crt_tex_h == dst.h ?
+                               SDL_ScaleModeNearest : SDL_ScaleModeLinear);
         SDL_RenderCopy(renderer, crt_tex, nullptr, &dst);
         return;
     }
@@ -1383,31 +1385,45 @@ void App::draw() {
 
 void App::drawGame(int width, int height) {
     const int lines = sys.ppu.visibleLines();
+    bool menu = settings.menu_in_game && !settings.fullscreen;
+#ifdef _WIN32
+    if (native_ui) menu = false;
+#endif
+    const Rect g = gameRect(width, height, menu ? (int)std::lround(kMenuHeight * scale) : 0);
+    picture = {g.x, g.y, g.w, g.h};
+    if (g.w <= 0 || g.h <= 0) return;
+
+    const double crt_scale = std::min({1.0, 1920.0 / g.w, 1080.0 / g.h});
+    const int cw = std::max(1, (int)std::lround(g.w * crt_scale));
+    const int ch = std::max(1, (int)std::lround(g.h * crt_scale));
+    const bool crt_resized = settings.crt && (crt_tex_w != cw || crt_tex_h != ch);
+    const bool analog_video = settings.video_out > 0 || settings.video_rgb_bw;
     if (new_frame) {
         decoder.sharpness = settings.video_sharpness / 100.0f;
         decoder.hue_deg = float(settings.video_hue);
         decoder.comb_filter = settings.video_comb;
         decoder.rgb_bandwidth = settings.video_rgb_bw;
-        const uint32_t* src_frame = sys.ppu.frame();
-        if (settings.video_out > 0 || settings.video_rgb_bw) {
+        if (analog_video) {
             encoder.encode(sys.ppu.rawFrame(), lines, sys.ppu.interlace(), (analog::Output)settings.video_out, signal);
             tv_picture.resize((std::size_t)PPU::kWidth * PPU::kHeight, 0xFF000000u);
             decoder.decode(signal, lines, tv_picture.data(), PPU::kWidth);
-            src_frame = tv_picture.data();
         }
+    }
+    if (new_frame || crt_resized) {
+        const uint32_t* src_frame = analog_video ? tv_picture.data() : sys.ppu.frame();
         if (settings.crt) {
-            const int cw = PPU::kWidth * 2, ch = lines * 3;
-            if (!crt_tex || crt_tex_w != cw || crt_tex_h != ch) {
+            if (!crt_tex || crt_resized) {
                 if (crt_tex) SDL_DestroyTexture(crt_tex);
                 crt_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, cw, ch);
                 crt_tex_w = cw;
                 crt_tex_h = ch;
-                if (crt_tex) SDL_SetTextureScaleMode(crt_tex, SDL_ScaleModeLinear);
             }
             if (crt_tex) {
                 crt_picture.resize((std::size_t)cw * ch);
+                const uint32_t frame_index = new_frame ? crt_frame_index++ :
+                    (crt_frame_index > 0 ? crt_frame_index - 1 : 0);
                 crt_filter.apply(src_frame, PPU::kWidth, lines, PPU::kWidth, crt_picture.data(),
-                                 cw, ch, cw, settings.crtParams(), sys.ppu.interlace(), crt_frame_index++);
+                                 cw, ch, cw, settings.crtParams(), sys.ppu.interlace(), frame_index);
                 if (SDL_UpdateTexture(crt_tex, nullptr, crt_picture.data(), cw * 4) != 0) {
                     SDL_DestroyTexture(crt_tex);
                     crt_tex = nullptr;
@@ -1418,13 +1434,7 @@ void App::drawGame(int width, int height) {
         new_frame = false;
         sharp_dirty = true;
     }
-    bool menu = settings.menu_in_game && !settings.fullscreen;
-#ifdef _WIN32
-    if (native_ui) menu = false;
-#endif
-    const Rect g = gameRect(width, height, menu ? (int)std::lround(kMenuHeight * scale) : 0);
     const SDL_Rect src{0, 0, PPU::kWidth, lines};
-    picture = {g.x, g.y, g.w, g.h};
     drawPicture(src, picture);
 }
 

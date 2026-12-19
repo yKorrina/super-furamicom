@@ -146,10 +146,13 @@ profile at multiple drive levels, the three phosphor decays, mask pitch and
 faceplate scatter. Gameplay captures show the model's rendered effects, not
 agreement to those measurements.
 
-The desktop renders the CRT to a fixed **1024 × 672** texture for 224-line
-content before scaling it into the aspect-correct game rectangle. At 1:1
-texture sampling the mask's pixel tile is retained. SDL's linear filtering
-blends neighboring samples at fractional scales: color stripes and scanline
-gaps vary in contrast with pixel phase, and their repeated pattern can
-produce moiré. A larger window displaying the 3× texture cannot recover
-the finer beam profile of a direct 8× render.
+The desktop renders the CRT at the pixel dimensions of the aspect-correct
+game rectangle. At 1:1 texture sampling, each pixel of the phosphor mask
+tile maps directly to an output pixel; SDL no longer blends neighboring mask
+pixels at ordinary window sizes. If the rectangle exceeds **1920 × 1080**,
+the render size is reduced proportionally and SDL scales it linearly to
+bound CPU cost. That fallback can still soften the mask or cause moiré.
+Headless captures retain their fixed CRT output dimensions.
+
+Consumer TV defaults to 3% curvature and 6% vignette. The curvature slider
+can flatten the geometry completely without disabling the other CRT effects.
