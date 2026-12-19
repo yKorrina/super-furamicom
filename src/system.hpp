@@ -57,6 +57,7 @@ private:
     std::string save_path;
     std::string base_path;
     uint32_t rom_crc = 0;
+    uint32_t legacy_rom_crc = 0;
     RegionChoice region_choice = RegionChoice::Auto;
     std::vector<uint8_t> saved_copy;
     int64_t saved_clock = 0;
