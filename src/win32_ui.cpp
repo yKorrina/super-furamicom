@@ -833,8 +833,8 @@ void App::Win32Ui::buildOptionsPage() {
         slider("Volume:", edit.volume, 0, 100);
         if (edit.show_advanced) {
             beginAdvanced();
-            pick("Buffer:", edit.audio_ms, {16, 24, 32, 48, 64, 96},
-                 {"16 ms", "24 ms", "32 ms", "48 ms", "64 ms", "96 ms"});
+            pick("Buffer:", edit.audio_ms, {16, 20, 24, 32, 48, 64, 96},
+                 {"16 ms", "20 ms", "24 ms", "32 ms", "48 ms", "64 ms", "96 ms"});
             check("Interpolation", edit.interpolation);
             check("Echo", edit.echo);
             endAdvanced();

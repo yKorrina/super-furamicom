@@ -220,14 +220,25 @@ with tempfile.TemporaryDirectory() as test:
                    and u.SendMessageW(combo, 0x147, 0, 0) == 1 and keyboard_focus(settings) == combo)
         press(tabs, 0x27)  # Right selects Sound
         track = eventually(lambda: child(settings, cls="msctls_trackbar32") if child(settings, "Volume:") else None)
+        buffer = eventually(lambda: combo_with_option(settings, "20 ms"))
+        default_buffer = u.SendMessageW(buffer, 0x158, -1, c.addressof(c.create_unicode_buffer("20 ms")))
+        assert u.SendMessageW(buffer, 0x147, 0, 0) == default_buffer  # CB_GETCURSEL
+        press(buffer, 0x28)  # Down selects 24 ms
+        eventually(lambda: u.SendMessageW(buffer, 0x147, 0, 0) == default_buffer + 1)
+        ini = fixture / "furamicom.ini"
+        click(child(settings, "Apply"))
+        eventually(lambda: "audio_buffer_ms=24" in ini.read_text(encoding="utf-8").splitlines())
+        press(buffer, 0x26)  # Up selects 20 ms again
+        eventually(lambda: u.SendMessageW(buffer, 0x147, 0, 0) == default_buffer)
         eventually(lambda: is_above(track, tabs))
         assert u.SendMessageW(track, 0x401, 0, 0) == 0  # TBM_GETRANGEMIN
         assert u.SendMessageW(track, 0x402, 0, 0) == 100  # TBM_GETRANGEMAX
         press(track, 0x27)
         eventually(lambda: child(settings, "81%"))
         click(child(settings, "Apply"))
-        ini = fixture / "furamicom.ini"
         eventually(lambda: "volume=81" in ini.read_text(encoding="utf-8"))
+        assert "audio_buffer_ms=20" in ini.read_text(encoding="utf-8").splitlines()
+        print("native Sound defaults to 20 ms and can save 20 ms again after choosing 24 ms")
         assert settings in owned(proc.pid)
         click(advanced)
         eventually(lambda: u.SendMessageW(tabs, 0x1304, 0, 0) == 4 and not child(settings, "Advanced"))
