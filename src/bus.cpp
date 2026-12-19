@@ -40,6 +40,67 @@ Bus::Bus(PPU& p, APU& a) : ppu(p), apu(a), wram(0x20000, 0) {
     reset();
 }
 
+void Bus::setTraceEnabled(bool on) {
+    if (on == trace_enabled) return;
+    if (on) trace_data = std::make_unique<Trace>();
+    else trace_data.reset();
+    trace_enabled = on;
+}
+
+const Bus::Trace& Bus::trace() const {
+    static constexpr Trace empty{};
+    return trace_enabled ? *trace_data : empty;
+}
+
+void Bus::decayTrace() {
+    if (!trace_enabled) return;
+    Trace& t = *trace_data;
+    const auto fade = [](auto& heat) {
+        for (auto& v : heat) v = (v * 15) >> 4;
+    };
+    fade(t.wram_r);
+    fade(t.wram_w);
+    fade(t.bus_r);
+    fade(t.bus_w);
+    fade(t.bbus_r);
+    fade(t.bbus_w);
+    t.dma_mask_frame = 0;
+    t.nmi_seen = t.irq_seen = t.reset_seen = false;
+}
+
+static void bump(uint8_t& heat) {
+    if (heat != 255) ++heat;
+}
+
+void Bus::traceAccess(uint32_t address, uint8_t value, bool writing) {
+    Trace& t = *trace_data;
+    t.has_access = true;
+    t.last_addr = address & 0xFFFFFF;
+    t.last_data = value;
+    t.last_write = writing;
+    bump((writing ? t.bus_w : t.bus_r)[t.last_addr >> 8]);
+    const uint8_t bank = (uint8_t)(address >> 16);
+    const uint16_t a = (uint16_t)address;
+    auto& heat = writing ? t.wram_w : t.wram_r;
+    if (bank == 0x7E || bank == 0x7F) bump(heat[((bank & 1) << 11) | (a >> 5)]);
+    else if (!(bank & 0x40) && a < 0x2000) bump(heat[a >> 5]);
+}
+
+void Bus::traceBAccess(uint8_t reg, uint8_t value, bool writing) {
+    Trace& t = *trace_data;
+    t.has_b_access = true;
+    t.last_b_addr = reg;
+    t.last_b_data = value;
+    t.last_b_write = writing;
+    bump((writing ? t.bbus_w : t.bbus_r)[reg]);
+    if (reg < 0x40) t.ppu = {reg, value, writing, true};
+    else if (reg < 0x80) t.apu = {reg, value, writing, true};
+    else if (reg == 0x80) {
+        const uint32_t offset = writing ? wram_addr : (wram_addr - 1) & 0x1FFFF;
+        bump((writing ? t.wram_w : t.wram_r)[offset >> 5]);
+    }
+}
+
 void Bus::reset() {
     switch (power_on_ram) {
     case PowerOnRAM::Pattern:
@@ -66,6 +127,10 @@ void Bus::softReset() {
 }
 
 void Bus::resetRegisters() {
+    if (trace_enabled) {
+        *trace_data = {};
+        trace_data->reset_seen = true;
+    }
     wram_addr = 0;
     mdr = 0;
     h = 0;
@@ -141,6 +206,7 @@ uint8_t Bus::read(uint32_t address) {
         value = readCart(address);
     }
     mdr = value;
+    if (trace_enabled) traceAccess(address, value, false);
     return value;
 }
 
@@ -148,6 +214,7 @@ void Bus::write(uint32_t address, uint8_t value) {
     const uint8_t bank = (uint8_t)(address >> 16);
     const uint16_t a = (uint16_t)address;
     mdr = value;
+    if (trace_enabled) traceAccess(address, value, true);
     if (bank == 0x7E || bank == 0x7F) {
         wram[((bank & 1) << 16) | a] = value;
     } else if (!(bank & 0x40) && a < 0x2000) {
@@ -192,6 +259,7 @@ uint8_t Bus::readVector(uint32_t address) {
     uint8_t value;
     if (cartridge && cartridge->vectorOverride(address, value)) {
         mdr = value;
+        if (trace_enabled) traceAccess(address, value, false);
         return value;
     }
     return read(address);
@@ -209,30 +277,28 @@ uint8_t Bus::peek(uint32_t address) {
 }
 
 uint8_t Bus::readB(uint8_t reg) {
+    uint8_t value = mdr;
     if (reg < 0x40) {
         if (reg == 0x37) {                                 // SLHV: latch the counters
             if (wrio & 0x80) ppu.latchCounters((uint16_t)(h >> 2), (uint16_t)v);
-            return mdr;
+        } else {
+            value = ppu.read(reg, mdr);
         }
-        return ppu.read(reg, mdr);
-    }
-    if (reg < 0x80) {
+    } else if (reg < 0x80) {
         apu.sync();
-        return apu.readPort(reg & 3);
-    }
-    if (reg == 0x80) {
-        const uint8_t value = wram[wram_addr];
+        value = apu.readPort(reg & 3);
+    } else if (reg == 0x80) {
+        value = wram[wram_addr];
         wram_addr = (wram_addr + 1) & 0x1FFFF;
-        return value;
+    } else if (reg >= 0x88 && reg < 0xA0 && cartridge) {
+        if (!cartridge->readB(reg, value)) value = mdr;
     }
-    if (reg >= 0x88 && reg < 0xA0 && cartridge) {
-        uint8_t value = mdr;
-        if (cartridge->readB(reg, value)) return value;
-    }
-    return mdr;
+    if (trace_enabled) traceBAccess(reg, value, false);
+    return value;
 }
 
 void Bus::writeB(uint8_t reg, uint8_t value) {
+    if (trace_enabled) traceBAccess(reg, value, true);
     if (reg < 0x40) {
         if (reg != 0x15 && reg != 0x16 && reg != 0x17 && reg != 0x21) ppu.catchUp(h);
         ppu.write(reg, value);
@@ -325,9 +391,8 @@ uint8_t Bus::readIO(uint16_t a) {
         return value;
     }
     case 0x4212: {
-        const bool hblank = h < 4 || h >= 1096;
         const bool busy = (irq_control & 1) && autojoy_active;
-        return (uint8_t)((in_vblank ? 0x80 : 0) | (hblank ? 0x40 : 0) | (busy ? 0x01 : 0) | (mdr & 0x3E));
+        return (uint8_t)((vBlank() ? 0x80 : 0) | (hBlank() ? 0x40 : 0) | (busy ? 0x01 : 0) | (mdr & 0x3E));
     }
     case 0x4213: return wrio;
     case 0x4214: return (uint8_t)quotient;
@@ -385,7 +450,7 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
             irq_flag = false;
             irq_hold_until = 0;
         }
-        if (!nmi_was && (value & 0x80) && nmi_flag && !nmi_poll_pending) nmi_edge = true;
+        if (!nmi_was && (value & 0x80) && nmi_flag && !nmi_poll_pending) raiseNMI();
         break;
     }
     case 0x4201:
@@ -421,6 +486,7 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
 
 int Bus::runDMA(uint8_t mask, int alignment) {
     if (!mask) return 0;
+    if (trace_enabled) trace_data->dma_mask_frame |= mask;
     dma_pending = mask;
     dma_transferring = alignment != 0;
     int dma_clocks = advance(alignment + 8);
@@ -574,12 +640,18 @@ void Bus::startFrame() {
     visible_lines = ppu.overscan() ? 239 : 224;
 }
 
+void Bus::raiseNMI() {
+    nmi_edge = true;
+    if (trace_enabled) trace_data->nmi_seen = true;
+}
+
 void Bus::handleEvent(int point) {
     if (point == refreshPoint(v)) stall += 40;
     if (point == irqPoint()) {
         const int mode = (irq_control >> 4) & 3;
         if (mode == 1 || v == vtime) {
             irq_flag = true;
+            if (trace_enabled) trace_data->irq_seen = true;
             irq_hold_until = (uint16_t)(h + kIRQHoldClocks);
         }
     }
@@ -589,7 +661,7 @@ void Bus::handleEvent(int point) {
         break;
     case kNMIEdgePoint:
         nmi_poll_pending = false;
-        if (irq_control & 0x80) nmi_edge = true;
+        if (irq_control & 0x80) raiseNMI();
         break;
     case kHDMASetupPoint:
         if (v == 0) {

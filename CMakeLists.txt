@@ -37,6 +37,8 @@ set(FRONTEND_SOURCES
 if(WIN32)
   enable_language(RC)
   list(APPEND FRONTEND_SOURCES src/win32_ui.cpp assets/furamicom.rc)
+  set_source_files_properties(assets/furamicom.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/furamicom.ico;${CMAKE_CURRENT_SOURCE_DIR}/assets/furamicom.manifest")
 endif()
 
 add_executable(furamicom WIN32 ${FRONTEND_SOURCES})
@@ -46,12 +48,12 @@ if(TARGET SDL2::SDL2main)
 endif()
 target_link_libraries(furamicom PRIVATE SDL2::SDL2)
 if(WIN32)
-  target_link_libraries(furamicom PRIVATE comctl32 comdlg32 ole32 shell32 uuid ws2_32 winmm)
+  target_link_libraries(furamicom PRIVATE comctl32 comdlg32 ole32 shell32 uuid ws2_32 winmm uxtheme)
 endif()
 
 if(FURAMICOM_TESTS)
   enable_testing()
-  foreach(t superfx_test apu_test sa1_test dsp1_test ppu_test necdsp_test pacer_test perf_test runahead_test spc7110_test cx4_test bsx_test controller_test cart_test cpu_test crt_test analog_test)
+  foreach(t superfx_test apu_test sa1_test dsp1_test ppu_test necdsp_test pacer_test perf_test telemetry_test runahead_test spc7110_test cx4_test bsx_test controller_test cart_test cpu_test crt_test analog_test)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE furamicom_core)
     add_test(NAME ${t} COMMAND ${t})

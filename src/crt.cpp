@@ -137,16 +137,16 @@ void copyPicture(const uint32_t* src, int sw, int sh, int sp,
 Params presetParams(Preset p) {
     switch (p) {
         case Preset::ConsumerTV:
-            return {true, Mask::SlotMask, 0.45f, 0.30f, 0.23f, 0.22f, 0.19f,
+            return {true, Mask::SlotMask, 0.45f, 0.52f, 0.23f, 0.05f, 0.19f,
                     0.16f, 2.35f, 0.0f, 1.0f, 1.03f, 0.02f};
         case Preset::PVM:
-            return {true, Mask::ApertureGrille, 0.62f, 0.28f, 0.10f, 0.03f, 0.08f,
+            return {true, Mask::ApertureGrille, 0.62f, 0.58f, 0.10f, 0.02f, 0.08f,
                     0.0f, 2.4f, 0.0f, 1.04f, 1.0f, 0.0f};
         case Preset::Arcade:
-            return {true, Mask::ShadowMask, 0.53f, 0.42f, 0.32f, 0.28f, 0.22f,
+            return {true, Mask::ShadowMask, 0.53f, 0.62f, 0.32f, 0.05f, 0.22f,
                     0.11f, 2.45f, 0.0f, 1.14f, 1.08f, 0.0f};
         case Preset::LivingRoom:
-            return {true, Mask::SlotMask, 0.34f, 0.22f, 0.34f, 0.32f, 0.30f,
+            return {true, Mask::SlotMask, 0.34f, 0.40f, 0.34f, 0.07f, 0.30f,
                     0.24f, 2.25f, 0.0f, 0.96f, 0.92f, 0.07f};
         default:
             return {};
@@ -192,9 +192,9 @@ std::array<Filter::Pixel, 24> Filter::maskTile(Mask mask, float strength) {
 }
 
 void Filter::prepareGeometry(int w, int h, int sw, int sh, float curvature, float vignette,
-                             float convergence, bool beam, unsigned field_index) {
+                             float convergence, int phases, unsigned field_index) {
     if (width_ != w || height_ != h || src_width_ != sw || src_height_ != sh ||
-        curvature_ != curvature || vignette_ != vignette || convergence_ != convergence || beam_ != beam) {
+        curvature_ != curvature || vignette_ != vignette || convergence_ != convergence || trace_phases_ != phases) {
         for (auto& map : geometry_) map.clear();
         width_ = w;
         height_ = h;
@@ -203,7 +203,7 @@ void Filter::prepareGeometry(int w, int h, int sw, int sh, float curvature, floa
         curvature_ = curvature;
         vignette_ = vignette;
         convergence_ = convergence;
-        beam_ = beam;
+        trace_phases_ = phases;
     }
     auto& map = geometry_[field_index];
     if (!map.empty()) return;
@@ -224,8 +224,7 @@ void Filter::prepareGeometry(int w, int h, int sw, int sh, float curvature, floa
             if (light == 0.0f) continue;
             const float ux = (u + 1.0f) * 0.5f;
             const float sy = (v + 1.0f) * 0.5f * sh + field;
-            const float ty = beam ? std::clamp(sy * phases - 0.5f, 0.0f, float(sh * phases - 1)) :
-                                    std::clamp(sy - 0.5f, 0.0f, float(sh - 1));
+            const float ty = std::clamp(sy * phases - 0.5f, 0.0f, float(sh * phases - 1));
             const int line = int(ty);
             const float sx = std::clamp(ux * sw - 0.5f, 0.0f, float(sw - 1));
             const float side = 2.0f * ux - 1.0f;
@@ -291,7 +290,7 @@ void Filter::preparePicture(const uint32_t* src, int w, int h, int pitch,
         out[0] = blur(row[0], row[0], row[1]);
         for (int x = 1; x < w; ++x) out[x] = blur(row[x - 1], row[x], row[x + 1]);
     }
-    const float gain = 0.65f * bloom;
+    const float gain = 0.05f * bloom;
     for (int y = 0; y < h; ++y) {
         const auto* top = horizontal_.data() + std::size_t(std::max(0, y - 1)) * stride;
         const auto* mid = horizontal_.data() + std::size_t(y) * stride;
@@ -305,10 +304,10 @@ void Filter::preparePicture(const uint32_t* src, int w, int h, int pitch,
     }
 }
 
-void Filter::prepareTrace(int w, int h, float scan, float bloom, uint32_t frame_index, bool reset) {
+void Filter::prepareTrace(int w, int h, int phases, float scan, float bloom, uint32_t frame_index, bool reset) {
     const auto stride = std::size_t(w) + 1;
-    const bool beam = scan > 0.0f;
-    const std::size_t rows = beam ? std::size_t(h) * phases : h;
+    const bool beam = phases > 1;
+    const std::size_t rows = std::size_t(h) * phases;
     const auto size = (rows + 1) * stride;
     // A frame-rate approximation to the residual P22 tail, not millisecond-resolved raster timing.
     const uint32_t age = reset || trace_.size() != size || frame_index <= last_frame_ ? 0 : frame_index - last_frame_;
@@ -320,19 +319,28 @@ void Filter::prepareTrace(int w, int h, float scan, float bloom, uint32_t frame_
     const auto decay_rgb = _mm_set_ps(0.0f, decay.b, decay.g, decay.r);
 #endif
     if (beam) {
-        if (scan_ != scan) {
+        if (scan_ != scan || lut_phases_ != phases) {
             scan_ = scan;
+            lut_phases_ = phases;
+            const float focus = scan / (0.18f + 0.82f * scan);
+            const float dim_sigma = 0.43f - 0.25f * focus;
+            const float bright_sigma = 0.50f - 0.06f * focus;
             for (int i = 0; i < levels; ++i) {
                 const float current = float(i) / (levels - 1);
-                const float sigma = (0.44f - 0.24f * scan) + (0.11f + 0.12f * scan) * current;
+                const float sigma = dim_sigma + (bright_sigma - dim_sigma) * current * current;
                 const float falloff = -0.5f / (sigma * sigma);
-                const float gain = 1.0f / (1.0f + 2.0f * std::exp(falloff));
+                float total = 0.0f;
                 for (int phase = 0; phase < phases; ++phase) {
                     for (int line = 0; line < 3; ++line) {
                         const float dy = (phase + 0.5f) / phases + 0.5f - line;
-                        beam_weights_[phase][line][i] = gain * std::exp(dy * dy * falloff);
+                        const float weight = std::exp(dy * dy * falloff);
+                        beam_weights_[phase][line][i] = weight;
+                        total += weight;
                     }
                 }
+                const float gain = phases / total;
+                for (int phase = 0; phase < phases; ++phase)
+                    for (auto& weights : beam_weights_[phase]) weights[i] *= gain;
             }
         }
         spot_.resize(picture_.size());
@@ -432,16 +440,17 @@ void Filter::apply(const uint32_t* src, int sw, int sh, int sp,
     const auto field_index = !interlace ? 0u : (frame_index & 1) ? 2u : 1u;
     const float scan = range(params.scanline_strength, 0.0f, 1.0f) *
         std::clamp(float(dh) / sh - 1.0f, 0.0f, 1.0f);
-    const auto rows = uint64_t(sh) * (scan > 0.0f ? phases : 1);
+    const int phases = scan > 0.0f ? std::clamp(int((int64_t(dh) + sh - 1) / sh), 3, max_phases) : 1;
+    const auto rows = uint64_t(sh) * phases;
     if (rows * (uint64_t(sw) + 1) > std::numeric_limits<uint32_t>::max()) return;
     const bool reset = dw != width_ || dh != height_ || sw != src_width_ || sh != src_height_;
     prepareGeometry(dw, dh, sw, sh, range(params.curvature, 0.0f, 1.0f),
-                    range(params.vignette, 0.0f, 1.0f), convergence, scan > 0.0f, field_index);
+                    range(params.vignette, 0.0f, 1.0f), convergence, phases, field_index);
     prepareGamma(range(params.gamma, 1.8f, 2.8f, 2.4f));
     const float bloom = range(params.bloom, 0.0f, 1.0f);
     preparePicture(src, sw, sh, sp, bloom, range(params.brightness, -0.5f, 0.5f),
                    range(params.contrast, 0.5f, 1.5f, 1.0f), range(params.saturation, 0.0f, 2.0f, 1.0f));
-    prepareTrace(sw, sh, scan, bloom, frame_index, reset);
+    prepareTrace(sw, sh, phases, scan, bloom, frame_index, reset);
     const auto tile = maskTile(params.mask, range(params.mask_strength, 0.0f, 1.0f));
     const float noise = 0.025f * range(params.noise, 0.0f, 1.0f);
     const uint32_t seed = frame_index ^ 0x9e3779b9u;

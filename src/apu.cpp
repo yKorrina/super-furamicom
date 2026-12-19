@@ -163,6 +163,19 @@ void APU::copyScope(int16_t* out, std::size_t count) const {
         out[i] = scope[(scope_pos + kScopeSize - count + i) % kScopeSize];
 }
 
+bool APU::recentStereoPeak(int& left, int& right) const {
+    const std::unique_lock<std::mutex> lock(fifo_lock, std::try_to_lock);
+    if (!lock || !fifo_count) return false;
+    left = right = 0;
+    const auto start = fifo_read + fifo_count - std::min<std::size_t>(128, fifo_count);
+    for (auto i = start; i < fifo_read + fifo_count; ++i) {
+        const auto j = (i & (kFifoFrames - 1)) * 2;
+        left = std::max(left, std::abs(int(fifo[j])));
+        right = std::max(right, std::abs(int(fifo[j + 1])));
+    }
+    return true;
+}
+
 uint8_t APU::read(uint16_t address) {
     tick();
     if ((address & 0xFFF0) == 0x00F0) return readIO(address);

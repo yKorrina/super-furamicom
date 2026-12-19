@@ -46,7 +46,7 @@ def get_class(hwnd):
     return text.value
 
 def get_title(hwnd):
-    text = c.create_unicode_buffer(256)
+    text = c.create_unicode_buffer(512)
     u.GetWindowTextW(hwnd, text, len(text))
     return text.value
 
@@ -146,6 +146,8 @@ with tempfile.TemporaryDirectory() as test:
         play = next(h for h in controls if get_title(h) == "Play")
         status = next(h for h in controls if get_class(h) == "msctls_statusbar32")
         eventually(lambda: u.SendMessageW(listing, 0x1004, 0, 0) == 1 and u.IsWindowEnabled(play))
+        assert is_above(child(lib, "Region:", "Static"), child(lib, "Game", "Button"))
+        assert is_above(child(lib, str(roms), "Static"), child(lib, "ROM Folders", "Button"))
         print("native menu, report ListView, status bar, and enabled Play for one game")
 
         set_text(edit, "not found")
@@ -204,6 +206,10 @@ with tempfile.TemporaryDirectory() as test:
         advanced = child(settings, "Show advanced settings")
         tabs = child(settings, cls="SysTabControl32")
         assert u.SendMessageW(tabs, 0x1304, 0, 0) == 4  # TCM_GETITEMCOUNT
+        frametime = child(settings, "Show frametime graph", "Button")
+        assert frametime and u.SendMessageW(frametime, 0xF0, 0, 0) == 0  # BM_GETCHECK
+        click(frametime)
+        assert u.SendMessageW(frametime, 0xF0, 0, 0) == 1
         preset = eventually(lambda: combo_with_option(settings, "Consumer TV"))
         u.SendMessageW(settings, 0x28, preset, 1)  # WM_NEXTDLGCTL
         eventually(lambda: keyboard_focus(settings) == preset)
@@ -220,14 +226,26 @@ with tempfile.TemporaryDirectory() as test:
                    and u.SendMessageW(combo, 0x147, 0, 0) == 1 and keyboard_focus(settings) == combo)
         press(tabs, 0x27)  # Right selects Sound
         track = eventually(lambda: child(settings, cls="msctls_trackbar32") if child(settings, "Volume:") else None)
+        buffer = eventually(lambda: combo_with_option(settings, "20 ms"))
+        default_buffer = u.SendMessageW(buffer, 0x158, -1, c.addressof(c.create_unicode_buffer("20 ms")))
+        assert u.SendMessageW(buffer, 0x147, 0, 0) == default_buffer  # CB_GETCURSEL
+        press(buffer, 0x28)  # Down selects 24 ms
+        eventually(lambda: u.SendMessageW(buffer, 0x147, 0, 0) == default_buffer + 1)
+        ini = fixture / "furamicom.ini"
+        click(child(settings, "Apply"))
+        eventually(lambda: "audio_buffer_ms=24" in ini.read_text(encoding="utf-8").splitlines())
+        assert "show_frametime=1" in ini.read_text(encoding="utf-8").splitlines()
+        press(buffer, 0x26)  # Up selects 20 ms again
+        eventually(lambda: u.SendMessageW(buffer, 0x147, 0, 0) == default_buffer)
         eventually(lambda: is_above(track, tabs))
         assert u.SendMessageW(track, 0x401, 0, 0) == 0  # TBM_GETRANGEMIN
         assert u.SendMessageW(track, 0x402, 0, 0) == 100  # TBM_GETRANGEMAX
         press(track, 0x27)
         eventually(lambda: child(settings, "81%"))
         click(child(settings, "Apply"))
-        ini = fixture / "furamicom.ini"
         eventually(lambda: "volume=81" in ini.read_text(encoding="utf-8"))
+        assert "audio_buffer_ms=20" in ini.read_text(encoding="utf-8").splitlines()
+        print("native Sound defaults to 20 ms and can save 20 ms again after choosing 24 ms")
         assert settings in owned(proc.pid)
         click(advanced)
         eventually(lambda: u.SendMessageW(tabs, 0x1304, 0, 0) == 4 and not child(settings, "Advanced"))
@@ -252,7 +270,12 @@ with tempfile.TemporaryDirectory() as test:
         u.SendMessageW(main, 0x117, tools_menu, 3)
         u.PostMessageW(main, 0x111, u.GetMenuItemID(tools_menu, 4), 0)
         netplay = dialog("Netplay")
-        assert child(netplay, "Host (player 1)") and child(netplay, "Join (player 2)")
+        edits = [h for h in enumerate_windows(netplay) if get_class(h) == "Edit"]
+        for group, label, field, action in zip(("Host (player 1)", "Join (player 2)"), ("Port:", "Address:"),
+                                               edits, ("Host Game", "Join Game"), strict=True):
+            box = child(netplay, group)
+            assert box
+            assert all(is_above(control, box) for control in (child(netplay, label), field, child(netplay, action)))
         assert child(netplay, "Start the game first.")
         for name in ("Host Game", "Join Game", "Disconnect"):
             assert not u.IsWindowEnabled(child(netplay, name))
@@ -264,6 +287,7 @@ with tempfile.TemporaryDirectory() as test:
         u.PostMessageW(main, 0x111, u.GetMenuItemID(about_menu, 1), 0)
         about = eventually(lambda: next((h for h in owned(proc.pid) if get_title(h) == "About Super Furamicom"), None))
         assert get_class(about) == "#32770"
+        assert any("Uses SDL (zlib license)." in get_title(h) for h in enumerate_windows(about))
         u.PostMessageW(about, 0x10, 0, 0)
         eventually(lambda: about not in owned(proc.pid))
         set_text(edit, "broken")
@@ -314,6 +338,8 @@ with tempfile.TemporaryDirectory() as test:
         set_text(folder_fields[0], str(roms))
         click(child(wizard, "Next >"))
         eventually(lambda: child(wizard, "Picture") and child(wizard, "Video signal:"))
+        frametime = eventually(lambda: child(wizard, "Show frametime graph", "Button"))
+        assert u.SendMessageW(frametime, 0xF0, 0, 0) == 1
         click(child(wizard, "Show advanced settings"))
         eventually(lambda: not child(wizard, "Advanced"))
         click(child(wizard, "Next >"))

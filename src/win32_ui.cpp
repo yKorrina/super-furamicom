@@ -9,6 +9,7 @@
 
 #include <commctrl.h>
 #include <shellapi.h>
+#include <uxtheme.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -47,6 +48,15 @@ std::string controlText(HWND control) {
 
 constexpr wchar_t kLibraryClass[] = L"SuperFuramicomLibrary";
 constexpr int kSetupWidth = 620, kSetupShort = 300, kSetupTall = 530;
+
+void lowerControl(HWND control) {
+    SetWindowPos(control, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+void useUnfilledGroupBox(HWND box) {
+    SetWindowTheme(box, L"", L"");
+    SetWindowLongPtrW(box, GWL_EXSTYLE, GetWindowLongPtrW(box, GWL_EXSTYLE) | WS_EX_TRANSPARENT);
+}
 
 SDL_Scancode keyScancode(WPARAM key, LPARAM state) {
     if (key == VK_PAUSE) return SDL_SCANCODE_PAUSE;
@@ -169,6 +179,8 @@ bool App::Win32Ui::init(HWND hwnd) {
         !folders_refresh || !status) return false;
     for (HWND key : game_keys) if (!key) return false;
     for (HWND value : game_values) if (!value) return false;
+    useUnfilledGroupBox(game_box);
+    useUnfilledGroupBox(folders_box);
 
     for (HWND child : {empty_box, game_box, folders_box})
         SetWindowPos(child, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -563,8 +575,6 @@ void App::Win32Ui::buildPause() {
 void App::Win32Ui::buildNetplay() {
     dialogControl(L"STATIC", "Both players need the same game. Player 1 hosts, player 2 joins.",
                   SS_NOPREFIX, {18, 12, 484, 24});
-    dialogControl(L"BUTTON", "Host (player 1)", BS_GROUPBOX, {12, 38, 496, 76});
-    dialogControl(L"BUTTON", "Join (player 2)", BS_GROUPBOX, {12, 124, 496, 76});
     dialogControl(L"STATIC", "Port:", SS_CENTERIMAGE, {26, 68, 50, 26});
     dialogControl(L"STATIC", "Address:", SS_CENTERIMAGE, {26, 154, 64, 26});
     net_port = dialogControl(L"EDIT", app.net_port, WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER,
@@ -583,6 +593,8 @@ void App::Win32Ui::buildNetplay() {
     net_status_text.clear();
     net_disconnect = dialogButton("Disconnect", {12, 258, 120, 28}, [this] { app.net.stop(); });
     dialogButton("Close", {420, 258, 88, 28}, [this] { app.dialog = Dialog::None; }, true, IDOK);
+    useUnfilledGroupBox(dialogControl(L"BUTTON", "Host (player 1)", BS_GROUPBOX, {12, 38, 496, 76}));
+    useUnfilledGroupBox(dialogControl(L"BUTTON", "Join (player 2)", BS_GROUPBOX, {12, 124, 496, 76}));
 }
 
 void App::Win32Ui::buildSettings() {
@@ -761,14 +773,17 @@ void App::Win32Ui::buildOptionsPage() {
                                 else edit.applyCrtPreset(i);
                                 buildOptionsPage();
                             }, CrtPreset);
+            slider("Curvature:", edit.crt_curvature, 0, 100, "%", true);
         });
-        const int row = y, column = w / 3;
+        const int row = y, column = w / 4;
         w = column;
         check("CRT filter", edit.crt);
         x += column; y = row;
         check("Fullscreen", edit.fullscreen);
         x += column; y = row;
         check("Show frame rate", edit.show_fps);
+        x += column; y = row;
+        check("Show frametime graph", edit.show_frametime);
         x = 28; w = 564;
         if (!edit.show_advanced) break;
         beginAdvanced();
@@ -791,7 +806,6 @@ void App::Win32Ui::buildOptionsPage() {
             break;
         case 1:
             columns([&] {
-                slider("Curvature:", edit.crt_curvature, 0, 100, "%", true);
                 slider("Vignette:", edit.crt_vignette, 0, 100, "%", true);
             }, [&] { slider("Convergence:", edit.crt_convergence, 0, 100, "%", true); });
             break;
@@ -833,8 +847,8 @@ void App::Win32Ui::buildOptionsPage() {
         slider("Volume:", edit.volume, 0, 100);
         if (edit.show_advanced) {
             beginAdvanced();
-            pick("Buffer:", edit.audio_ms, {16, 24, 32, 48, 64, 96},
-                 {"16 ms", "24 ms", "32 ms", "48 ms", "64 ms", "96 ms"});
+            pick("Buffer:", edit.audio_ms, {16, 20, 24, 32, 48, 64, 96},
+                 {"16 ms", "20 ms", "24 ms", "32 ms", "48 ms", "64 ms", "96 ms"});
             check("Interpolation", edit.interpolation);
             check("Echo", edit.echo);
             endAdvanced();
@@ -1255,6 +1269,8 @@ void App::Win32Ui::layout() {
     }
     place(folders_add, panel_x + 14, folders_end - 38, 118, 28, show_folders);
     place(folders_refresh, panel_x + 140, folders_end - 38, 100, 28, show_folders);
+    lowerControl(game_box);
+    lowerControl(folders_box);
     place(status, 0, H - status_h, W, status_h);
     const int parts[] = {px(110), -1};
     SendMessageW(status, SB_SETPARTS, 2, reinterpret_cast<LPARAM>(parts));
@@ -1321,11 +1337,12 @@ LRESULT CALLBACK App::Win32Ui::libraryProc(HWND hwnd, UINT event, WPARAM wp, LPA
     }
     case WM_CTLCOLORSTATIC: {
         const auto child = reinterpret_cast<HWND>(lp);
-        if (child != ui->empty_title && child != ui->empty_hint && child != ui->empty_path) break;
+        const bool empty = child == ui->empty_title || child == ui->empty_hint || child == ui->empty_path;
+        const int background = empty ? COLOR_WINDOW : COLOR_BTNFACE;
         auto dc = reinterpret_cast<HDC>(wp);
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-        SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+        SetTextColor(dc, GetSysColor(empty ? COLOR_WINDOWTEXT : COLOR_BTNTEXT));
+        SetBkColor(dc, GetSysColor(background));
+        return reinterpret_cast<LRESULT>(GetSysColorBrush(background));
     }
     }
     return DefWindowProcW(hwnd, event, wp, lp);

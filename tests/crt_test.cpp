@@ -130,12 +130,32 @@ void masks() {
            "the three mask layouts are distinct");
 }
 
+void consumerBeamProfile() {
+    crt::Filter filter;
+    auto p = crt::presetParams(crt::Preset::ConsumerTV);
+    p.curvature = p.convergence = p.vignette = p.noise = 0.0f;
+    p.mask = crt::Mask::None;
+    const uint32_t dim = 0xFF606060u, bright = 0xFFEEEEEEu;
+    const auto profile = [&](int n, uint32_t level) {
+        const auto image = draw(filter, std::vector<uint32_t>(5, level), 1, 5, 1, 5 * n, p);
+        const auto extrema = std::minmax_element(image.begin() + 2 * n, image.begin() + 3 * n);
+        return float(red(*extrema.first)) / red(*extrema.second);
+    };
+    const float dim_native = profile(3, dim);
+    const float dim_detailed = profile(8, dim);
+    const float bright_detailed = profile(8, bright);
+    expect(dim_native < 0.70f && dim_detailed < 0.50f && dim_detailed < dim_native - 0.12f,
+           "Consumer TV shows dim line gaps at native size and resolves deeper gaps with more samples");
+    expect(bright_detailed > dim_detailed + 0.30f,
+           "bright Consumer TV traces fill more of the gap than dim traces at the same scale");
+}
+
 void optics() {
     const auto flat_point = crt::warp(0.5f, -0.75f, 0.0f);
     const auto aim = crt::warp(0.5f, -0.75f, 1.0f);
     const auto corner = crt::warp(0.95f, 0.95f, 1.0f);
     expect(flat_point.x == 0.5f && flat_point.y == -0.75f, "flat pointer coordinates map unchanged");
-    expect(std::abs(aim.x - 0.5675f) < 0.0001f && std::abs(aim.y + 0.795f) < 0.0001f,
+    expect(std::abs(aim.x - 0.53375f) < 0.0001f && std::abs(aim.y + 0.7725f) < 0.0001f,
            "pointer maps to the same source coordinates as barrel distortion");
     expect(corner.x > 1.0f && corner.y > 1.0f, "curved borders map beyond the active picture");
 
@@ -298,6 +318,7 @@ int main() {
     passthrough();
     scanlines();
     masks();
+    consumerBeamProfile();
     optics();
     tuning();
     cachedSampling();

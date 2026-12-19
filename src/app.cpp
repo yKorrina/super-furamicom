@@ -184,7 +184,10 @@ int App::run(const Options& options) {
 
     fps_since = SDL_GetTicks();
 #ifdef SF_DEV_HOOKS
-    if (const char* vt = std::getenv("SF_VISTAB")) vis.selectTab(std::atoi(vt));
+    if (const char* vt = std::getenv("SF_VISTAB")) {
+        const char* view = std::getenv("SF_VISVIEW");
+        vis.selectTab(std::atoi(vt), view ? std::atoi(view) : 0);
+    }
     // development aid: SF_SNAPSHOT=file.bmp SF_FRAMES=n [SF_DIALOG=settings|about|pause|controls|netplay] [SF_MENU=n]
     const char* snap = std::getenv("SF_SNAPSHOT");
     int snap_frames = std::getenv("SF_FRAMES") ? std::atoi(std::getenv("SF_FRAMES")) : 30;
@@ -297,7 +300,7 @@ int App::run(const Options& options) {
                     timing = {in_game ? sys.frameRate() : 0.0, pacer.frameDelay() * 1000.0, pacer.videoSync(),
                               !sound_held && trace_path.empty() && !net.active() ? run_ahead_now : 0};
                 }
-                vis.draw(sys, perf, settings, timing);
+                vis.draw(sys, perf, settings, timing, in_game);
             }
             if (man.isOpen()) man.draw(sys, settings);
         }
@@ -453,7 +456,7 @@ void App::shutdown() {
         settings.window_h = (int)(h / scale);
     }
     settings.save(settings_file);
-    vis.close();
+    vis.close(sys.bus);
     man.close();
     closeAudio();
     for (auto* p : pads) SDL_GameControllerClose(p);
@@ -709,6 +712,7 @@ void App::stopGame() {
     sys.flushSave();
     in_game = false;
     perf.reset();
+    sys.bus.setTraceEnabled(false);
     sys.apu.clearAudio();
     SDL_SetWindowTitle(window, "Super Furamicom");
 }
@@ -1029,8 +1033,8 @@ void App::pumpEvents(bool wait) {
         default: break;
         }
         if (wid && vis.isOpen() && wid == vis.windowID()) {
-            if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == settings.hotkeys[HotVisualizer]) { vis.close(); continue; }
-            if (!vis.handleEvent(e)) vis.close();
+            if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == settings.hotkeys[HotVisualizer]) { vis.close(sys.bus); continue; }
+            if (!vis.handleEvent(e)) vis.close(sys.bus);
             continue;
         }
         if (wid && man.isOpen() && wid == man.windowID()) {
@@ -1145,7 +1149,7 @@ void App::handleKey(const SDL_KeyboardEvent& k) {
         return;
     }
     if (sc == settings.hotkeys[HotVisualizer]) {
-        if (vis.isOpen()) vis.close(); else openTool(vis, "Visualizer", 980, 720);
+        if (vis.isOpen()) vis.close(sys.bus); else openTool(vis, "Visualizer", 980, 720);
         return;
     }
     if (sc == settings.hotkeys[HotManipulator]) {
@@ -1564,7 +1568,7 @@ void App::onMenu(int id) {
         break;
     case MSetup: startSetup(); break;
     case MVisualizer:
-        if (vis.isOpen()) vis.close(); else openTool(vis, "Visualizer", 980, 720);
+        if (vis.isOpen()) vis.close(sys.bus); else openTool(vis, "Visualizer", 980, 720);
         break;
     case MManipulator:
         if (man.isOpen()) man.close(); else openTool(man, "Manipulator", 640, 400);
@@ -1828,7 +1832,7 @@ constexpr const char* aboutLines[] = {
         "Written from public hardware documentation and",
         "tested against public test ROMs.",
         "",
-        "MIT license. Uses SDL2 (zlib license).",
+        "MIT license. Uses SDL (zlib license).",
 };
 }
 
@@ -2044,6 +2048,8 @@ void App::optionsPage(int page, const Rect& p) {
                  {"Automatic", "100%", "125%", "150%", "175%", "200%", "250%"});
             if (combo("set.crt_preset", "CRT preset:", edit.crt_preset, {"Custom", "Consumer TV", "PVM", "Arcade", "Living Room"}))
                 edit.applyCrtPreset(edit.crt_preset);
+            if (slider("set.crt_curvature", "Curvature:", edit.crt_curvature, 0, 100))
+                edit.crt_preset = 0;
         });
         const int row = y, column = w / 2;
         w = column / 2;
@@ -2073,7 +2079,6 @@ void App::optionsPage(int page, const Rect& p) {
                 break;
             case 1:
                 columns([&] {
-                    custom |= slider("set.crt_curvature", "Curvature:", edit.crt_curvature, 0, 100);
                     custom |= slider("set.crt_vignette", "Vignette:", edit.crt_vignette, 0, 100);
                 }, [&] {
                     custom |= slider("set.crt_convergence", "Convergence:", edit.crt_convergence, 0, 100);

@@ -61,6 +61,7 @@ public:
     std::size_t bufferedFrames() const;
     void clearAudio();
     void copyScope(int16_t* out, std::size_t count) const;
+    bool recentStereoPeak(int& left, int& right) const;
 
     void setVoiceMask(uint8_t mask) { dsp.setVoiceMask(mask); }
     uint8_t getVoiceMask() const { return dsp.getVoiceMask(); }
