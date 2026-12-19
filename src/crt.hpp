@@ -44,28 +44,36 @@ public:
                const Params& params, bool interlace = false, uint32_t frame_index = 0);
 
 private:
-    struct Pixel { float r, g, b; };
+    struct alignas(16) Pixel { float r, g, b, unused = 0.0f; };
     struct Sample {
-        std::size_t pixel;
-        signed char red, blue;
-        float r, g, b, light, gap;
+        uint32_t pixel;
+        int8_t red, blue;
+        uint16_t dy;
+        std::array<uint16_t, 4> weights;
     };
 
     static Pixel mix(Pixel a, Pixel b, float t);
     static Pixel blur(Pixel a, Pixel b, Pixel c);
     static std::array<Pixel, 24> maskTile(Mask mask, float strength);
     void prepareGeometry(int w, int h, int sw, int sh, float curvature, float vignette,
-                         float convergence, unsigned field_index);
+                         float convergence, bool beam, unsigned field_index);
     void prepareGamma(float gamma);
-    const Pixel* preparePicture(const uint32_t* src, int w, int h, int pitch,
-                                float bloom, float brightness, float contrast, float saturation);
+    void preparePicture(const uint32_t* src, int w, int h, int pitch,
+                        float bloom, float brightness, float contrast, float saturation);
+    void prepareTrace(int w, int h, float scan, float bloom, uint32_t frame_index, bool reset);
 
     int width_ = 0, height_ = 0, src_width_ = 0, src_height_ = 0;
     float curvature_ = -1.0f, vignette_ = -1.0f, convergence_ = -1.0f, gamma_ = -1.0f;
+    float scan_ = -1.0f;
+    bool beam_ = false;
+    uint32_t last_frame_ = 0;
     std::array<std::vector<Sample>, 3> geometry_;
     std::array<float, 256> input_{};
     std::array<uint8_t, 4096> output_{};
-    std::vector<Pixel> picture_, horizontal_, glow_;
+    static constexpr int phases = 3, levels = 64;
+    std::array<std::array<std::array<float, levels>, 3>, phases> beam_weights_{};
+    std::vector<Pixel> picture_, horizontal_, glow_, spot_, trace_;
+    std::vector<uint8_t> current_;
 };
 
 } // namespace crt
