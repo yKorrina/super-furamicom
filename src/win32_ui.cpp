@@ -752,7 +752,11 @@ void App::Win32Ui::buildOptionsPage() {
             pick("Interface size:", edit.ui_scale, {0, 100, 125, 150, 175, 200, 250},
                  {"Automatic", "100%", "125%", "150%", "175%", "200%", "250%"});
             preset = select("CRT preset:", edit.crt_preset, {"Custom", "Consumer TV", "PVM", "Arcade", "Living Room"},
-                            [this, &edit](int i) { edit.applyCrtPreset(i); buildOptionsPage(); });
+                            [this, &edit](int i) {
+                                if (i == 0) edit.crt_preset = 0;
+                                else edit.applyCrtPreset(i);
+                                buildOptionsPage();
+                            });
         });
         const int row = y, column = w / 3;
         w = column;

@@ -52,6 +52,11 @@ def click(hwnd):
     assert hwnd
     u.SendMessageW(hwnd, 0xF5, 0, 0)  # BM_CLICK
 
+def combo_with_option(parent, option):
+    text = c.create_unicode_buffer(option)
+    return next((h for h in enumerate_windows(parent) if get_class(h) == "ComboBox"
+                 and u.SendMessageW(h, 0x158, -1, c.addressof(text)) >= 0), None)  # CB_FINDSTRINGEXACT
+
 def is_above(hwnd, other):
     while other := u.GetWindow(other, 3):  # GW_HWNDPREV
         if other == hwnd:
@@ -186,6 +191,10 @@ with tempfile.TemporaryDirectory() as test:
         advanced = child(settings, "Show advanced settings")
         tabs = child(settings, cls="SysTabControl32")
         assert u.SendMessageW(tabs, 0x1304, 0, 0) == 4  # TCM_GETITEMCOUNT
+        preset = eventually(lambda: combo_with_option(settings, "Consumer TV"))
+        press(preset, 0x26)  # Up selects Custom
+        eventually(lambda: (combo := combo_with_option(settings, "Consumer TV")) and combo != preset
+                   and u.SendMessageW(combo, 0x147, 0, 0) == 0)  # CB_GETCURSEL
         click(advanced)
         eventually(lambda: u.SendMessageW(tabs, 0x1304, 0, 0) == 5 and child(settings, "Advanced"))
         press(tabs, 0x27)  # Right selects Sound
