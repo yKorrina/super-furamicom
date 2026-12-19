@@ -46,7 +46,7 @@ def get_class(hwnd):
     return text.value
 
 def get_title(hwnd):
-    text = c.create_unicode_buffer(256)
+    text = c.create_unicode_buffer(512)
     u.GetWindowTextW(hwnd, text, len(text))
     return text.value
 
@@ -146,6 +146,8 @@ with tempfile.TemporaryDirectory() as test:
         play = next(h for h in controls if get_title(h) == "Play")
         status = next(h for h in controls if get_class(h) == "msctls_statusbar32")
         eventually(lambda: u.SendMessageW(listing, 0x1004, 0, 0) == 1 and u.IsWindowEnabled(play))
+        assert is_above(child(lib, "Region:", "Static"), child(lib, "Game", "Button"))
+        assert is_above(child(lib, str(roms), "Static"), child(lib, "ROM Folders", "Button"))
         print("native menu, report ListView, status bar, and enabled Play for one game")
 
         set_text(edit, "not found")
@@ -263,7 +265,12 @@ with tempfile.TemporaryDirectory() as test:
         u.SendMessageW(main, 0x117, tools_menu, 3)
         u.PostMessageW(main, 0x111, u.GetMenuItemID(tools_menu, 4), 0)
         netplay = dialog("Netplay")
-        assert child(netplay, "Host (player 1)") and child(netplay, "Join (player 2)")
+        edits = [h for h in enumerate_windows(netplay) if get_class(h) == "Edit"]
+        for group, label, field, action in zip(("Host (player 1)", "Join (player 2)"), ("Port:", "Address:"),
+                                               edits, ("Host Game", "Join Game"), strict=True):
+            box = child(netplay, group)
+            assert box
+            assert all(is_above(control, box) for control in (child(netplay, label), field, child(netplay, action)))
         assert child(netplay, "Start the game first.")
         for name in ("Host Game", "Join Game", "Disconnect"):
             assert not u.IsWindowEnabled(child(netplay, name))
@@ -275,6 +282,7 @@ with tempfile.TemporaryDirectory() as test:
         u.PostMessageW(main, 0x111, u.GetMenuItemID(about_menu, 1), 0)
         about = eventually(lambda: next((h for h in owned(proc.pid) if get_title(h) == "About Super Furamicom"), None))
         assert get_class(about) == "#32770"
+        assert any("Uses SDL (zlib license)." in get_title(h) for h in enumerate_windows(about))
         u.PostMessageW(about, 0x10, 0, 0)
         eventually(lambda: about not in owned(proc.pid))
         set_text(edit, "broken")

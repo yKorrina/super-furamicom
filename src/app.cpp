@@ -1829,7 +1829,7 @@ constexpr const char* aboutLines[] = {
         "Written from public hardware documentation and",
         "tested against public test ROMs.",
         "",
-        "MIT license. Uses SDL2 (zlib license).",
+        "MIT license. Uses SDL (zlib license).",
 };
 }
 

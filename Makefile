@@ -15,7 +15,7 @@ EXE =
 ifeq ($(OS),Windows_NT)
   EXE = .exe
   FRONT += win32_ui
-  LDLIBS += -lcomctl32 -lcomdlg32 -lole32 -lshell32 -luuid -lws2_32 -lwinmm -mwindows
+  LDLIBS += -lcomctl32 -lcomdlg32 -lole32 -lshell32 -luuid -lws2_32 -lwinmm -luxtheme -mwindows
   RES = $(OBJ)/furamicom_res.o
 endif
 
