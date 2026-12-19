@@ -15,6 +15,7 @@ constexpr int kRefreshPoint = 538;     // DRAM refresh steals 40 clocks here
 constexpr int kRenderPoint = 1100;
 constexpr int kHDMAPoint = 1104;
 constexpr int kVIRQPoint = 10;
+constexpr int kIRQHoldClocks = 4;
 
 // B-bus register offsets touched by each DMA transfer mode
 constexpr uint8_t kPattern[8][4] = {
@@ -67,6 +68,7 @@ void Bus::resetRegisters() {
     irq_control = 0;
     htime = vtime = 0x1FF;
     nmi_flag = irq_flag = nmi_edge = false;
+    irq_hold_until = 0;
     mul_a = 0xFF;
     dividend = 0xFFFF;
     quotient = product = 0;
@@ -266,7 +268,7 @@ uint8_t Bus::readIO(uint16_t a) {
     }
     case 0x4211: {
         const uint8_t value = (uint8_t)((irq_flag ? 0x80 : 0) | (mdr & 0x7F));
-        irq_flag = false;
+        if (h >= irq_hold_until) irq_flag = false;
         return value;
     }
     case 0x4212: {
@@ -322,7 +324,10 @@ void Bus::writeIO(uint16_t a, uint8_t value) {
         const bool nmi_was = irq_control & 0x80;
         irq_control = value;
         event_at = 0;
-        if (!(value & 0x30)) irq_flag = false;
+        if (!(value & 0x30)) {
+            irq_flag = false;
+            irq_hold_until = 0;
+        }
         if (!nmi_was && (value & 0x80) && nmi_flag) nmi_edge = true;   // enabling NMI mid-VBlank fires it
         break;
     }
@@ -484,7 +489,10 @@ void Bus::startFrame() {
 void Bus::handleEvent(int point) {
     if (point == irqPoint()) {
         const int mode = (irq_control >> 4) & 3;
-        if (mode == 1 || v == vtime) irq_flag = true;
+        if (mode == 1 || v == vtime) {
+            irq_flag = true;
+            irq_hold_until = (uint16_t)(h + kIRQHoldClocks);
+        }
     }
     switch (point) {
     case kRefreshPoint:
@@ -498,6 +506,7 @@ void Bus::handleEvent(int point) {
         break;
     case kLineClocks:
         h = 0;
+        irq_hold_until = (uint16_t)std::max(0, irq_hold_until - kLineClocks);
         ++v;
         apu.sync();
         if (v == visible_lines + 1) startVBlank();
@@ -548,8 +557,10 @@ void Bus::serialize(State& s) {
     s.io(wram);
     s.all(wram_addr, mdr, h, v, lines_per_frame, visible_lines, stall, frames, frame_ready, in_vblank);
     s.all(irq_control, htime, vtime, nmi_flag, irq_flag, nmi_edge, mul_a, dividend, quotient, product);
-    std::array<uint16_t, 2> joy12 = {auto_read[0], auto_read[1]}, unused{};
-    s.all(wrio, fast_rom, hdma_enable, dma_pending, channels, unused, joy12, strobe);
+    std::array<uint16_t, 2> joy12 = {auto_read[0], auto_read[1]};
+    uint16_t hold = h < irq_hold_until ? irq_hold_until : 0, reserved = 0;
+    s.all(wrio, fast_rom, hdma_enable, dma_pending, channels, hold, reserved, joy12, strobe);
+    irq_hold_until = hold;
     auto_read[0] = joy12[0];
     auto_read[1] = joy12[1];
     event_at = 0;

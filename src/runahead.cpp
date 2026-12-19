@@ -58,6 +58,16 @@ void RunAhead::frame(System& sys, int ahead, const Inputs& in) {
     valid = true;
 }
 
+bool RunAhead::flushSave(System& sys) const {
+    if (!valid) return sys.flushSave();
+    if (!sys.cart || !sys.cart->hasBattery()) return false;
+    const auto shown = sys.saveState();
+    sys.restoreState(real);
+    const bool saved = sys.flushSave();
+    sys.restoreState(shown);
+    return saved;
+}
+
 void RunAhead::settle(System& sys) {
     if (valid) sys.restoreState(real);
     forget();

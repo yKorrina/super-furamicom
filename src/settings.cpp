@@ -173,7 +173,7 @@ bool Settings::load(const std::string& path) {
         else if (k == "volume") volume = std::clamp(n, 0, 100);
         else if (k == "audio_buffer_ms") audio_ms = std::clamp(n, 16, 128);
         else if (k == "frame_delay") frame_delay = asBool(v);
-        else if (k == "run_ahead") run_ahead = std::clamp(n, 0, 2);
+        else if (k == "run_ahead") run_ahead = std::clamp(n, 0, 4);
         else if (k == "interpolation") interpolation = asBool(v);
         else if (k == "echo") echo = asBool(v);
         else if (k == "region") region = std::clamp(n, 0, 2);
