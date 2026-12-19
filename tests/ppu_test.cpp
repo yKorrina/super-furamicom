@@ -5,6 +5,30 @@
 #include <cstring>
 #include <vector>
 
+static int testDisplayBrightness() {
+    PPU ppu;
+    ppu.write(0x21, 0);
+    ppu.write(0x22, 0x41);
+    ppu.write(0x22, 0x7C); // backdrop RGB555 = (1, 2, 31)
+    struct Sample { uint8_t brightness; uint32_t pixel; };
+    const Sample samples[] = {
+        {0, 0xFF000000u}, {8, 0xFF08088Cu}, {14, 0xFF0810EFu}, {15, 0xFF0810FFu},
+    };
+    int failures = 0;
+    for (const auto& sample : samples) {
+        ppu.write(0x00, sample.brightness);
+        ppu.lineStart(1);
+        ppu.lineEnd();
+        if (ppu.frame()[0] != sample.pixel ||
+            ppu.rawFrame()[0] != ((uint32_t)sample.brightness << 16 | 0x7C41u)) {
+            std::printf("FAIL: brightness %u: pixel=%08X raw=%08X (expected pixel=%08X)\n",
+                        sample.brightness, ppu.frame()[0], ppu.rawFrame()[0], sample.pixel);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 static int testTimeupReadHold() {
     System sys;
     Bus& bus = sys.bus;
@@ -549,6 +573,7 @@ int main() {
     failures += testNMIEarlyEnable();
     failures += testNMIVBlankState();
     failures += testTimeupReadHold();
+    failures += testDisplayBrightness();
     failures += testMemorySpeedAndRefresh();
     for (int row = 20; row < 200; row += 30) {
         const uint32_t* line = sys.ppu.frame() + row * PPU::kWidth;
