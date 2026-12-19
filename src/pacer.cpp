@@ -25,7 +25,9 @@ void Pacer::chooseMode() {
     probe_sum = 0.0;
     delay = 0.0;
     delay_limit = 0.0;
+    delay_ceiling = refresh_period;
     delay_resume_at = 0.0;
+    missed_delay = 0.0;
     mode = Mode::Timer;
     if (!vsync || vsync_failed || refresh_period <= 0.0) return;
     const int k = (int)std::lround(frame_period / refresh_period);
@@ -104,6 +106,11 @@ void Pacer::presented(double now) {
                     next_due = now;
                 } else if (dt > refresh_period * 1.5) {
                     // Back off until the display has had a second of steady refreshes.
+                    constexpr double margin = 0.0005;
+                    if (delay_resume_at > 0.0 && now >= delay_resume_at && now < delay_resume_at + 2.0 &&
+                        delay >= missed_delay - margin)
+                        delay_ceiling = std::min(delay_ceiling, std::max(0.0, delay - margin));
+                    missed_delay = delay;
                     delay_limit = std::max(0.0, delay - 0.002);
                     delay_resume_at = now + 1.0;
                 }
@@ -122,7 +129,7 @@ void Pacer::presented(double now) {
         } else {
             vblank = now;
         }
-        if (now >= delay_resume_at) delay_limit = std::min(refresh_period, delay_limit + 0.0001);
+        if (now >= delay_resume_at) delay_limit = std::min(delay_ceiling, delay_limit + 0.0001);
         const double room = refresh_period - work_peak * 1.2 - 0.0025;
         delay = delay_on ? std::clamp(std::min(room, delay_limit), 0.0, std::max(0.0, refresh_period - 0.004)) : 0.0;
     }

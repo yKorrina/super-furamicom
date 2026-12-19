@@ -29,7 +29,7 @@ struct Result {
 
 // display at `hz`; present waits for the next refresh when `blocking` and
 // returns up to `jitter` seconds late, like a busy OS waking the thread
-Result simulate(double hz, bool blocking, double work, double seconds, double jitter = 0.0) {
+Result simulate(double hz, bool blocking, double work, double seconds, double jitter = 0.0, double present_work = 0.0) {
     std::mt19937 rng(1);
     std::uniform_real_distribution<double> late(0.0, jitter);
     Pacer p;
@@ -47,6 +47,7 @@ Result simulate(double hz, bool blocking, double work, double seconds, double ji
         now += work * n + 0.0002;
         p.workDone(now - start);
         if (now > 2.0) frames += n;
+        now += present_work;
         if (blocking) {
             const double next = std::ceil(now / period + 1e-9) * period;
             if (next - last_refresh > period * 1.5 && last_refresh > 0 && now > 2.0) ++missed;
@@ -117,6 +118,12 @@ void frameDelayRecovery() {
     expect(p.videoSync() && std::abs(recovered - steady) < 0.0001, "frame delay recovers after stable refreshes");
     std::printf("frame delay: steady %.2f ms, after two misses %.2f ms, recovered %.2f ms\n",
                 steady * 1000, second_backoff * 1000, recovered * 1000);
+
+    const auto costly_present = simulate(60.0, true, 0.003, 20.0, 0.0, 0.0043);
+    expect(costly_present.video && costly_present.missed <= 2, "frame delay stops re-testing a missed deadline");
+    expect(costly_present.delay > 0.006, "the safe frame delay is still used");
+    std::printf("frame delay with present work: %d missed refreshes after warmup, %.2f ms final delay\n",
+                costly_present.missed, costly_present.delay * 1000);
 }
 
 void audio() {
