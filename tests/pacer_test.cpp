@@ -126,6 +126,28 @@ void frameDelayRecovery() {
                 costly_present.missed, costly_present.delay * 1000);
 }
 
+void frameDelayRecoversAfterHeavyWork() {
+    constexpr double period = 1.0 / 60.0;
+    Pacer p;
+    p.setDisplay(60.0, true);
+    double now = 1.0;
+    p.restart(now);
+    const auto present = [&](int count, double work) {
+        for (int i = 0; i < count; ++i) {
+            p.workDone(work);
+            p.presented(now += period);
+        }
+    };
+    present(120, 0.013);
+    expect(p.videoSync() && p.frameDelay() == 0.0, "heavy work leaves no room for frame delay");
+    p.presented(now += 2 * period);
+    present(90, 0.013);
+    p.presented(now += 2 * period);
+    present(300, 0.003);
+    expect(p.videoSync() && p.frameDelay() > 0.008, "misses without frame delay do not prevent recovery");
+    std::printf("frame delay after heavy work clears: %.2f ms\n", p.frameDelay() * 1000);
+}
+
 void audio() {
     APU apu;
     AudioOut out;
@@ -198,6 +220,7 @@ void audio24ms() {
 int main() {
     pacing();
     frameDelayRecovery();
+    frameDelayRecoversAfterHeavyWork();
     audio();
     audioStall();
     audio24ms();

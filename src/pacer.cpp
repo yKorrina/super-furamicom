@@ -107,8 +107,8 @@ void Pacer::presented(double now) {
                 } else if (dt > refresh_period * 1.5) {
                     // Back off until the display has had a second of steady refreshes.
                     constexpr double margin = 0.0005;
-                    if (delay_resume_at > 0.0 && now >= delay_resume_at && now < delay_resume_at + 2.0 &&
-                        delay >= missed_delay - margin)
+                    if (delay > 0.0 && missed_delay > 0.0 && now >= delay_resume_at &&
+                        now < delay_resume_at + 2.0 && delay >= missed_delay - margin)
                         delay_ceiling = std::min(delay_ceiling, std::max(0.0, delay - margin));
                     missed_delay = delay;
                     delay_limit = std::max(0.0, delay - 0.002);
