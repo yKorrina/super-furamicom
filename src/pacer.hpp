@@ -57,7 +57,9 @@ private:
 
     double delay = 0.0;
     double delay_limit = 0.0;
-    bool missed = false;
+    double delay_ceiling = 0.0;
+    double delay_resume_at = 0.0;
+    double missed_delay = 0.0;
     double work_peak = 0.0;
 
     void chooseMode();
