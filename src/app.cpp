@@ -22,6 +22,7 @@
 #endif
 #include <windows.h>
 #include "windows_path.hpp"
+#include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -102,6 +103,75 @@ std::string baseDir() {
 
 } // namespace
 
+#ifdef _WIN32
+struct App::WindowMotion {
+    static void watch(App& app, SDL_Window* window) {
+        SDL_SysWMinfo wm{};
+        SDL_VERSION(&wm.version);
+        if (SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS)
+            SetWindowSubclass(wm.info.win.window, proc, 0, reinterpret_cast<DWORD_PTR>(&app));
+    }
+
+    static LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+        static char timer;
+        const auto timer_id = reinterpret_cast<UINT_PTR>(&timer);
+        auto& app = *reinterpret_cast<App*>(data);
+        switch (message) {
+        case WM_ENTERSIZEMOVE:
+            if (app.pumping_native_events && app.in_game) {
+                app.drag_pacer.setGameRate(app.sys.frameRate());
+                app.drag_pacer.restart(seconds());
+                app.drag_advanced = false;
+                SetTimer(hwnd, timer_id, USER_TIMER_MINIMUM, nullptr);
+            }
+            break;
+        case WM_TIMER:
+            if (wp == timer_id) {
+                app.tickWindowMotion();
+                return 0;
+            }
+            break;
+        case WM_EXITSIZEMOVE:
+            KillTimer(hwnd, timer_id);
+            if (app.drag_advanced) {
+                app.pacer.restart(seconds());
+                app.display_changed = true;
+                app.drag_advanced = false;
+            }
+            break;
+        case WM_NCDESTROY:
+            KillTimer(hwnd, timer_id);
+            RemoveWindowSubclass(hwnd, proc, id);
+            break;
+        }
+        return DefSubclassProc(hwnd, message, wp, lp);
+    }
+};
+
+void App::tickWindowMotion() {
+    if (!pumping_native_events || drag_ticking || !running || !canRun()) return;
+    const int frames = drag_pacer.framesDue(seconds());
+    if (!frames) return;
+    drag_ticking = drag_advanced = true;
+    if (settings.gamepads && !pads.empty()) SDL_GameControllerUpdate();
+    emulate(frames);
+    if (!(SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
+        int w = 0, h = 0;
+        SDL_GetRendererOutputSize(renderer, &w, &h);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_RenderClear(renderer);
+        drawGame(w, h);
+        // Paint the last overlay without dispatching any UI actions from the native loop.
+        if (ui_tex && ui_rows_bottom > ui_rows_top) {
+            const SDL_Rect rows{0, ui_rows_top, ui_tex_w, ui_rows_bottom - ui_rows_top};
+            SDL_RenderCopy(renderer, ui_tex, &rows, &rows);
+        }
+        present();
+    }
+    drag_ticking = false;
+}
+#endif
+
 int App::run(const Options& options) {
     if (!init(options)) return 1;
     if (!options.rom.empty() && startGame(options.rom) && !options.state_path.empty()) loadStateFile(options.state_path);
@@ -109,8 +179,8 @@ int App::run(const Options& options) {
     if (options.visualizer) settings.visualizer = true;
     if (options.manipulator) settings.manipulator = true;
     if (in_game) {
-        if (settings.visualizer) vis.open("Visualizer", 980, 720, window);
-        if (settings.manipulator) man.open("Manipulator", 640, 400, window);
+        if (settings.visualizer) openTool(vis, "Visualizer", 980, 720);
+        if (settings.manipulator) openTool(man, "Manipulator", 640, 400);
     }
 
     fps_since = SDL_GetTicks();
@@ -218,7 +288,7 @@ bool App::canRun() const {
     if (!in_game) return false;
     if (net.active()) return true;
     return !user_paused && dialog == Dialog::None && !ctx.popupOpen() &&
-           (focused || !settings.pause_unfocused || vis.isOpen() || man.isOpen());
+           (!settings.pause_unfocused || SDL_GetKeyboardFocus() == window || vis.isOpen() || man.isOpen());
 }
 
 double App::displayRefresh() const {
@@ -301,6 +371,9 @@ bool App::init(const Options& options) {
         std::fprintf(stderr, "can't open a window: %s\n", SDL_GetError());
         return false;
     }
+#ifdef _WIN32
+    WindowMotion::watch(*this, window);
+#endif
     SDL_SetWindowMinimumSize(window, (int)(640 * scale), (int)(480 * scale));
     if (SDL_Surface* icon = SDL_CreateRGBSurfaceWithFormatFrom((void*)kIcon32, 32, 32, 32, 32 * 4, SDL_PIXELFORMAT_ARGB8888)) {
         SDL_SetWindowIcon(window, icon);
@@ -437,6 +510,13 @@ void App::openPads() {
         if (!SDL_IsGameController(i)) continue;
         if (SDL_GameController* c = SDL_GameControllerOpen(i)) pads.push_back(c);
     }
+}
+
+void App::openTool(ToolWindow& tool, const char* title, int width, int height) {
+    if (!tool.open(title, width, height, window)) return;
+#ifdef _WIN32
+    WindowMotion::watch(*this, SDL_GetWindowFromID(tool.windowID()));
+#endif
 }
 
 void App::ensureTextures() {
@@ -748,7 +828,7 @@ Inputs App::gatherInput() {
     Inputs in{};
     int mx = 0, my = 0;
     const uint32_t mb = SDL_GetMouseState(&mx, &my);
-    const bool playing = dialog == Dialog::None && focused;
+    const bool playing = dialog == Dialog::None && SDL_GetKeyboardFocus() == window;
     for (int i = 0; i < 2; ++i) {
         PortInput& p = in[i];
         switch (port_device[i]) {
@@ -840,8 +920,17 @@ uint16_t App::padState(int player) {
 
 void App::pumpEvents(bool wait) {
     SDL_Event e;
-    bool have = wait ? SDL_WaitEventTimeout(&e, 20) == 1 : SDL_PollEvent(&e) == 1;
-    for (; have; have = SDL_PollEvent(&e) == 1) {
+    auto nextEvent = [&](bool idle) {
+#ifdef _WIN32
+        pumping_native_events = true;
+#endif
+        const bool have = idle ? SDL_WaitEventTimeout(&e, 20) == 1 : SDL_PollEvent(&e) == 1;
+#ifdef _WIN32
+        pumping_native_events = false;
+#endif
+        return have;
+    };
+    for (bool have = nextEvent(wait); have; have = nextEvent(false)) {
         // events for the tool windows
         uint32_t wid = 0;
         switch (e.type) {
@@ -875,12 +964,10 @@ void App::pumpEvents(bool wait) {
             break;
         case SDL_WINDOWEVENT:
             if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
-                focused = true;
                 // pick up ROMs copied into the folders while the window was away
                 if (!in_game && libraryStamp(settings.rom_folders) != library_stamp) refreshLibrary();
             }
             if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
-                focused = false;
                 captureMouse(false);
             }
             if (e.window.event == SDL_WINDOWEVENT_CLOSE) running = false;
@@ -969,11 +1056,11 @@ void App::handleKey(const SDL_KeyboardEvent& k) {
         return;
     }
     if (sc == settings.hotkeys[HotVisualizer]) {
-        if (vis.isOpen()) vis.close(); else vis.open("Visualizer", 980, 720, window);
+        if (vis.isOpen()) vis.close(); else openTool(vis, "Visualizer", 980, 720);
         return;
     }
     if (sc == settings.hotkeys[HotManipulator]) {
-        if (man.isOpen()) man.close(); else man.open("Manipulator", 640, 400, window);
+        if (man.isOpen()) man.close(); else openTool(man, "Manipulator", 640, 400);
         return;
     }
     if ((k.keysym.mod & KMOD_CTRL) && sc == SDL_SCANCODE_O) {
@@ -1162,27 +1249,7 @@ void App::draw() {
 
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
-    if (in_game) {
-        if (new_frame) {
-            if (settings.video_out > 0) {
-                const int lines = sys.ppu.visibleLines();
-                encoder.encode(sys.ppu.rawFrame(), lines, sys.ppu.interlace(), (analog::Output)settings.video_out, signal);
-                tv_picture.assign((std::size_t)PPU::kWidth * PPU::kHeight, 0xFF000000u);
-                decoder.decode(signal, lines, tv_picture.data(), PPU::kWidth);
-                SDL_UpdateTexture(game_tex, nullptr, tv_picture.data(), PPU::kWidth * 4);
-            } else {
-                SDL_UpdateTexture(game_tex, nullptr, sys.ppu.frame(), PPU::kWidth * 4);
-            }
-            new_frame = false;
-            sharp_dirty = true;
-        }
-        const bool menu = settings.menu_in_game && !settings.fullscreen;
-        const Rect g = gameRect(out_w, out_h, menu ? (int)std::lround(kMenuHeight * scale) : 0);
-        const SDL_Rect src{0, 0, PPU::kWidth, sys.ppu.visibleLines()};
-        const SDL_Rect dst{g.x, g.y, g.w, g.h};
-        picture = dst;
-        drawPicture(src, dst);
-    }
+    if (in_game) drawGame(out_w, out_h);
     if (bottom > top) {
         const SDL_Rect rows{0, top, cw, bottom - top};
         SDL_RenderCopy(renderer, ui_tex, &rows, &rows);
@@ -1202,6 +1269,27 @@ void App::draw() {
                      pacer.frameDelay() * 1000, pacer.workPeak() * 1000, run_ahead_now, audio_out.rate(), audio_out.underruns());
     }
 #endif
+}
+
+void App::drawGame(int width, int height) {
+    if (new_frame) {
+        if (settings.video_out > 0) {
+            const int lines = sys.ppu.visibleLines();
+            encoder.encode(sys.ppu.rawFrame(), lines, sys.ppu.interlace(), (analog::Output)settings.video_out, signal);
+            tv_picture.assign((std::size_t)PPU::kWidth * PPU::kHeight, 0xFF000000u);
+            decoder.decode(signal, lines, tv_picture.data(), PPU::kWidth);
+            SDL_UpdateTexture(game_tex, nullptr, tv_picture.data(), PPU::kWidth * 4);
+        } else {
+            SDL_UpdateTexture(game_tex, nullptr, sys.ppu.frame(), PPU::kWidth * 4);
+        }
+        new_frame = false;
+        sharp_dirty = true;
+    }
+    const bool menu = settings.menu_in_game && !settings.fullscreen;
+    const Rect g = gameRect(width, height, menu ? (int)std::lround(kMenuHeight * scale) : 0);
+    const SDL_Rect src{0, 0, PPU::kWidth, sys.ppu.visibleLines()};
+    picture = {g.x, g.y, g.w, g.h};
+    drawPicture(src, picture);
 }
 
 void App::present() {
@@ -1327,10 +1415,10 @@ void App::onMenu(int id) {
         break;
     case MSetup: startSetup(); break;
     case MVisualizer:
-        if (vis.isOpen()) vis.close(); else vis.open("Visualizer", 980, 720, window);
+        if (vis.isOpen()) vis.close(); else openTool(vis, "Visualizer", 980, 720);
         break;
     case MManipulator:
-        if (man.isOpen()) man.close(); else man.open("Manipulator", 640, 400, window);
+        if (man.isOpen()) man.close(); else openTool(man, "Manipulator", 640, 400);
         break;
     case MScreenshot: takeScreenshot(); break;
     case MControls:

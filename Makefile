@@ -7,13 +7,13 @@ LDLIBS   += $(shell sdl2-config --libs)
 
 CORE = controller cpu spc700 dsp apu ppu bus cartridge superfx sa1 dsp1 necdsp sdd1 srtc spc7110 cx4 bsx msu1 system rewind analog audioout pacer runahead
 FRONT = main app ui font settings library toolwindow visualizer manipulator netplay
-TESTS = superfx_test apu_test sa1_test dsp1_test ppu_test necdsp_test pacer_test runahead_test spc7110_test cx4_test bsx_test controller_test cart_test
+TESTS = superfx_test apu_test sa1_test dsp1_test ppu_test necdsp_test pacer_test runahead_test spc7110_test cx4_test bsx_test controller_test cart_test cpu_test
 
 OBJ = build/obj
 EXE =
 ifeq ($(OS),Windows_NT)
   EXE = .exe
-  LDLIBS += -lcomdlg32 -lole32 -lshell32 -luuid -lws2_32 -lwinmm -mwindows
+  LDLIBS += -lcomctl32 -lcomdlg32 -lole32 -lshell32 -luuid -lws2_32 -lwinmm -mwindows
   RES = $(OBJ)/furamicom_res.o
 endif
 

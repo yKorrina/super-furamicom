@@ -63,7 +63,8 @@ void APU::tick() {
             TimerState& t = timers[n];
             if (n < 2 && (cycle & 127) != 0) continue;   // timers 0/1 run at 8 kHz, timer 2 at 64 kHz
             if (!t.enabled) continue;
-            if (++t.stage >= t.target) {
+            t.stage = (uint8_t)(t.stage + 1);
+            if (t.stage == (uint8_t)t.target) {
                 t.stage = 0;
                 t.counter = (uint8_t)((t.counter + 1) & 0x0F);
             }

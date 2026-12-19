@@ -69,7 +69,7 @@ struct Settings {
     bool sprite_limit = true;
     int superfx_speed = 100;        // percent of the real clock
     int fast_forward = 4;           // frames per frame while held
-    bool pause_unfocused = true;
+    bool pause_unfocused = false;
     int save_interval = 10;         // seconds between battery save checks
     int power_on_ram = 0;           // 0 console pattern, 1 zeros, 2 random
     bool allow_opposite = false;    // let left+right / up+down through
