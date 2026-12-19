@@ -294,11 +294,11 @@ int App::run(const Options& options) {
 
 bool App::canRun() const {
     if (!in_game) return false;
+    if (net.active()) return true;
 #ifdef _WIN32
     if (native_ui && native_ui->hasModelessDialog())
         return !user_paused && dialog != Dialog::Pause;
 #endif
-    if (net.active()) return true;
     return !user_paused && dialog == Dialog::None && !ctx.popupOpen() &&
            (!settings.pause_unfocused || SDL_GetKeyboardFocus() == window || vis.isOpen() || man.isOpen());
 }
