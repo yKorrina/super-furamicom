@@ -259,7 +259,7 @@ int App::run(const Options& options) {
             work_start = seconds();
             emulate(pacer.framesDue(work_start));
         }
-        if (mouse_captured && dialog != Dialog::None) captureMouse(false);
+        if (mouse_captured && !allowsGamePointer()) captureMouse(false);
         draw();
         updateCursor();
         if (active && pacer.videoSync()) SDL_RenderFlush(renderer);
@@ -848,6 +848,13 @@ bool App::overPicture(int x, int y) const {
     return x >= picture.x && y >= picture.y && x < picture.x + picture.w && y < picture.y + picture.h;
 }
 
+bool App::allowsGamePointer() const {
+#ifdef _WIN32
+    if (native_ui && native_ui->hasModelessDialog()) return dialog != Dialog::Pause;
+#endif
+    return dialog == Dialog::None;
+}
+
 void App::captureMouse(bool on) {
     if (on == mouse_captured) return;
     mouse_captured = on;
@@ -861,7 +868,10 @@ void App::captureMouse(bool on) {
 void App::updateCursor() {
     int x = 0, y = 0;
     SDL_GetMouseState(&x, &y);
-    const bool want = in_game && dialog == Dialog::None && port_device[1] == Device::SuperScope && overPicture(x, y);
+    bool want = in_game && allowsGamePointer() && port_device[1] == Device::SuperScope && overPicture(x, y);
+#ifdef _WIN32
+    want = want && SDL_GetMouseFocus() == window;
+#endif
     if (want == crosshair_shown) return;
     crosshair_shown = want;
     if (want && !crosshair) crosshair = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR);
@@ -872,7 +882,7 @@ Inputs App::gatherInput() {
     Inputs in{};
     int mx = 0, my = 0;
     const uint32_t mb = SDL_GetMouseState(&mx, &my);
-    const bool playing = dialog == Dialog::None && SDL_GetKeyboardFocus() == window;
+    const bool playing = allowsGamePointer() && SDL_GetKeyboardFocus() == window;
     for (int i = 0; i < 2; ++i) {
         PortInput& p = in[i];
         switch (port_device[i]) {
@@ -1068,7 +1078,7 @@ void App::pumpEvents(bool wait) {
         case SDL_MOUSEBUTTONDOWN:
             if (mouse_captured) break;
             // a click on the picture hands the mouse to the game's SNES mouse
-            if (in_game && dialog == Dialog::None && !ctx.popupOpen() && e.button.button == SDL_BUTTON_LEFT &&
+            if (in_game && allowsGamePointer() && !ctx.popupOpen() && e.button.button == SDL_BUTTON_LEFT &&
                 (port_device[0] == Device::Mouse || port_device[1] == Device::Mouse) && overPicture(e.button.x, e.button.y)) {
                 captureMouse(true);
                 break;
@@ -2223,6 +2233,15 @@ void App::countSetupFolder() {
     for (const auto& g : found) setup_saves += g.has_save;
 }
 
+std::string App::setupFolderStatus() const {
+    if (setup_choice != 0 || setup_have.empty() || setup_counted != setup_have) return {};
+    if (setup_games < 0) return "Folder not found.";
+    if (setup_games == 0) return "No games in this folder yet.";
+    const auto games = std::to_string(setup_games) + (setup_games == 1 ? " game" : " games");
+    if (setup_saves == 0) return games + " found.";
+    return games + " and " + std::to_string(setup_saves) + (setup_saves == 1 ? " save found." : " saves found.");
+}
+
 void App::setupDialog() {
     const ui::Theme& t = *ctx.theme;
     bool close = false;
@@ -2292,16 +2311,8 @@ void App::setupDialog() {
                 countSetupFolder();
             }
         }
-        if (setup_choice == 0 && !setup_have.empty() && setup_counted == setup_have) {
-            char line[96];
-            if (setup_games < 0) std::snprintf(line, sizeof line, "Folder not found.");
-            else if (setup_games == 0) std::snprintf(line, sizeof line, "No games in this folder yet.");
-            else if (setup_saves > 0)
-                std::snprintf(line, sizeof line, "%d game%s and %d save%s found.", setup_games, setup_games == 1 ? "" : "s",
-                              setup_saves, setup_saves == 1 ? "" : "s");
-            else std::snprintf(line, sizeof line, "%d game%s found.", setup_games, setup_games == 1 ? "" : "s");
+        if (const auto line = setupFolderStatus(); !line.empty())
             ctx.label({have_field.x, have_field.y + 30, field_w, 20}, line);
-        }
         if (ctx.radio(ui::id("su.new"), {body.x, y + 86, body.w, 24}, "Make a new folder", setup_choice == 1)) setup_choice = 1;
         ctx.textField(ui::id("su.newpath"), new_field, setup_new, setup_focus == 2);
         if (ctx.button(ui::id("su.change"), {new_field.x + field_w + 8, new_field.y, 102, 26}, "Change...")) {
@@ -2336,20 +2347,28 @@ void App::setupDialog() {
         binding = -1;
     }
     if (cancel) {
-        binding = -1;
-        dialog = Dialog::None;
-        settings.save(settings_file);
+        cancelSetup();
         return;
     }
-    if (!next) return;
+    if (next) advanceSetup();
+}
+
+void App::cancelSetup() {
+    binding = -1;
+    dialog = Dialog::None;
+    settings.save(settings_file);
+}
+
+void App::advanceSetup() {
     if (setup_page == 1) {
+        if ((setup_choice == 0 ? setup_have : setup_new).empty()) return;
         setup_focus = 0;
         if (setup_choice == 0) {
             countSetupFolder();
             if (setup_games < 0) return;
         }
     }
-    if (setup_page < last) {
+    if (setup_page < (setup_custom ? 4 : 1)) {
         ++setup_page;
         return;
     }
