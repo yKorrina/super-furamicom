@@ -1306,12 +1306,10 @@ void App::drawGame(int width, int height) {
     if (new_frame) {
         decoder.sharpness = settings.video_sharpness / 100.0f;
         decoder.hue_deg = float(settings.video_hue);
-        decoder.saturation = settings.crt ? 1.0f : settings.crt_saturation / 100.0f;
         decoder.comb_filter = settings.video_comb;
-        decoder.noise = settings.crt ? 0.0f : settings.crt_noise / 100.0f;
         decoder.rgb_bandwidth = settings.video_rgb_bw;
         const uint32_t* src_frame = sys.ppu.frame();
-        if (settings.video_out > 0 || settings.video_rgb_bw || settings.crt_saturation != 100 || settings.crt_noise > 0) {
+        if (settings.video_out > 0 || settings.video_rgb_bw) {
             encoder.encode(sys.ppu.rawFrame(), lines, sys.ppu.interlace(), (analog::Output)settings.video_out, signal);
             tv_picture.resize((std::size_t)PPU::kWidth * PPU::kHeight, 0xFF000000u);
             decoder.decode(signal, lines, tv_picture.data(), PPU::kWidth);
@@ -1906,6 +1904,7 @@ void App::optionsPage(int page, const Rect& p) {
 
     switch (page) {
     case 0: {
+        edit.refreshCrtPreset();
         columns([&] {
             combo("set.aspect", "Shape:", edit.aspect, {"TV (8:7)", "4:3", "Square pixels"});
             combo("set.filter", "Scaling:", edit.filter, {"Sharp", "Pixelated", "Smooth"});
