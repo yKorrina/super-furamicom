@@ -66,8 +66,9 @@ void ControllerPort::load() {
         const bool pause_bit = pause && !pause_was && !fire && !cursor;
         fire_was = fire;
         pause_was = pause;
-        if (fire_bit || cursor) offscreen = !latched;
-        aiming = fire_bit || cursor;
+        const bool saw_beam = latched;
+        if (fire_bit || cursor) offscreen = !saw_beam;
+        aiming = (fire_bit && !saw_beam) || cursor;
         latched = false;
         // eight report bits, then four more ID bits and the ID itself, all ones
         shift[0] = (uint32_t)fire_bit << 31 | (uint32_t)cursor << 30 | (uint32_t)turbo << 29 | (uint32_t)pause_bit << 28 |
@@ -136,7 +137,11 @@ uint8_t ControllerPort::peek(bool select) const {
 }
 
 bool ControllerPort::scopeSees(int& x, int& y) const {
-    if (kind != Device::SuperScope || !aiming || latched) return false;
+    if (kind != Device::SuperScope || latched) return false;
+    const bool fire = now.buttons & PortInput::ScopeFire;
+    const bool cursor = now.buttons & PortInput::ScopeCursor;
+    const bool firing = (now.buttons & PortInput::ScopeTurbo) ? fire : (fire && !fire_was);
+    if (!aiming && !firing && !cursor) return false;
     if (now.x < 0 || now.x >= 256 || now.y < 0 || now.y >= 239) return false;
     x = now.x;
     y = now.y;
