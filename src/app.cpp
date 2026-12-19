@@ -22,6 +22,7 @@
 #endif
 #include <windows.h>
 #include "windows_path.hpp"
+#include "win32_ui.hpp"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
@@ -38,15 +39,6 @@ namespace fs = std::filesystem;
 using ui::Rect;
 
 namespace {
-
-enum MenuId {
-    MOpenRom = 1, MAddFolder, MRefresh, MCloseGame, MExit,
-    MPlay, MPause, MReset, MPower, MSaveState, MLoadState, MNextSlot, MRewind,
-    MIntegerScale, MAspect87, MAspect43, MAspectSquare, MFullscreen, MShowFps,
-    MSettings, MSetup, MVisualizer, MManipulator, MScreenshot, MControls, MAbout, MNetplay, MNetStop,
-    MFilter = 420,
-    MRecent = 1000,
-};
 
 Device automaticDevice(int port, const Cartridge& cart);
 
@@ -104,6 +96,9 @@ std::string baseDir() {
 } // namespace
 
 #ifdef _WIN32
+App::App() = default;
+App::~App() = default;
+
 struct App::WindowMotion {
     static void watch(App& app, SDL_Window* window) {
         SDL_SysWMinfo wm{};
@@ -395,6 +390,14 @@ bool App::init(const Options& options) {
         std::fprintf(stderr, "can't create a renderer: %s\n", SDL_GetError());
         return false;
     }
+#ifdef _WIN32
+    SDL_SysWMinfo wm{};
+    SDL_VERSION(&wm.version);
+    if (SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS) {
+        native_ui = std::make_unique<Win32Ui>(*this);
+        if (!native_ui->init(wm.info.win.window)) native_ui.reset();
+    }
+#endif
     shortenSwapQueue();
     SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);
     SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
@@ -426,6 +429,9 @@ void App::shutdown() {
         crosshair = nullptr;
     }
     if (renderer) SDL_DestroyRenderer(renderer);
+#ifdef _WIN32
+    native_ui.reset();
+#endif
     if (window) SDL_DestroyWindow(window);
 #ifdef _WIN32
     timeEndPeriod(1);
@@ -449,6 +455,9 @@ void App::applySettings() {
     canvas.setScale(scale);
     vis.setScale(scale);
     man.setScale(scale);
+#ifdef _WIN32
+    if (native_ui && in_game && settings.fullscreen) native_ui->setMenuVisible(false);
+#endif
     SDL_SetWindowFullscreen(window, settings.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
 #if SDL_VERSION_ATLEAST(2, 0, 18)
     SDL_RenderSetVSync(renderer, settings.vsync ? 1 : 0);
@@ -604,6 +613,9 @@ void App::updateShown() {
         if (needle.empty() || hay.find(needle) != std::string::npos) shown.push_back(i);
     }
     selected = std::clamp(selected, 0, std::max(0, (int)shown.size() - 1));
+#ifdef _WIN32
+    if (native_ui) native_ui->invalidateLibrary();
+#endif
 }
 
 const GameEntry* App::selectedGame() const {
@@ -1040,6 +1052,9 @@ void App::pumpEvents(bool wait) {
             break;
         }
     }
+#ifdef _WIN32
+    if (native_ui) native_ui->dispatch();
+#endif
 }
 
 void App::handleKey(const SDL_KeyboardEvent& k) {
@@ -1211,6 +1226,17 @@ Rect App::gameRect(int out_w, int out_h, int menu_h) const {
 }
 
 void App::draw() {
+#ifdef _WIN32
+    if (native_ui) {
+        if (dialog == Dialog::Message) messageDialog();
+        if (dialog == Dialog::About) aboutDialog();
+        native_library_visible = native_ui->sync();
+        if (native_library_visible) {
+            ctx.in.beginFrame();
+            return;
+        }
+    }
+#endif
     int out_w = 0, out_h = 0;
     SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
     const int cw = std::max(1, out_w), ch = std::max(1, out_h);
@@ -1230,6 +1256,10 @@ void App::draw() {
         drawGameOverlay();
     } else {
         canvas.resetDirty();
+#ifdef _WIN32
+        if (native_ui) canvas.clear(ctx.theme->face);
+        else
+#endif
         drawLibrary();
     }
     drawDialog();
@@ -1293,7 +1323,10 @@ void App::drawGame(int width, int height) {
         new_frame = false;
         sharp_dirty = true;
     }
-    const bool menu = settings.menu_in_game && !settings.fullscreen;
+    bool menu = settings.menu_in_game && !settings.fullscreen;
+#ifdef _WIN32
+    if (native_ui) menu = false;
+#endif
     const Rect g = gameRect(width, height, menu ? (int)std::lround(kMenuHeight * scale) : 0);
     const SDL_Rect src{0, 0, PPU::kWidth, sys.ppu.visibleLines()};
     picture = {g.x, g.y, g.w, g.h};
@@ -1301,6 +1334,9 @@ void App::drawGame(int width, int height) {
 }
 
 void App::present() {
+#ifdef _WIN32
+    if (native_library_visible) return;
+#endif
     SDL_RenderPresent(renderer);
     if (gl_finish) gl_finish();
 }
@@ -1321,7 +1357,7 @@ std::vector<ui::Menu> App::menus() const {
 
     ui::Menu game{"Game", {}};
     const bool solo = in_game && !net.active();
-    if (!in_game) game.items.push_back({"Play", "Enter", MPlay, false, !games.empty()});
+    if (!in_game) game.items.push_back({"Play", "Enter", MPlay, false, selectedGame() != nullptr});
     game.items.push_back({"Pause", SDL_GetScancodeName(settings.hotkeys[HotPause]), MPause, user_paused, solo});
     game.items.push_back({"Reset", SDL_GetScancodeName(settings.hotkeys[HotReset]), MReset, false, solo});
     game.items.push_back({"Power Cycle", "", MPower, false, solo});
@@ -1580,7 +1616,10 @@ void App::drawLibrary() {
 void App::drawGameOverlay() {
     const ui::Theme& t = *ctx.theme;
     const int W = canvas.width();
-    const bool menu_shown = settings.menu_in_game && !settings.fullscreen;
+    bool menu_shown = settings.menu_in_game && !settings.fullscreen;
+#ifdef _WIN32
+    if (native_ui) menu_shown = false;
+#endif
     int top = 0;
     if (menu_shown) {
         const int menu = ctx.menuBar({0, 0, W, kMenuHeight}, menus());
@@ -1621,6 +1660,13 @@ void App::drawDialog() {
 }
 
 void App::messageDialog() {
+#ifdef _WIN32
+    if (native_ui) {
+        native_ui->message(message_title, message_text);
+        dialog = Dialog::None;
+        return;
+    }
+#endif
     bool close = false;
     const int w = std::min(std::max(340, ui::Canvas::textWidth(message_text) + 48), std::min(520, canvas.width() - 20));
     // break the text into lines that fit
@@ -1654,9 +1700,8 @@ void App::messageDialog() {
 }
 
 void App::aboutDialog() {
-    bool close = false;
-    const Rect c = ctx.beginDialog("About Super Furamicom", 480, 340, &close);
-    canvas.textIn({c.x, c.y + 4, c.w, 24}, "Super Furamicom " SF_VERSION_STRING, ctx.theme->text, ui::FontId::Bold, 0);
+    const char* const title = "About Super Furamicom";
+    const char* const version = "Super Furamicom " SF_VERSION_STRING;
     const char* lines[] = {
         "A Super Nintendo / Super Famicom emulator.",
         "",
@@ -1669,6 +1714,18 @@ void App::aboutDialog() {
         "",
         "MIT license. Uses SDL2 (zlib license).",
     };
+#ifdef _WIN32
+    if (native_ui) {
+        std::string text = std::string(version) + "\r\n";
+        for (const char* line : lines) text += std::string("\r\n") + line;
+        native_ui->message(title, text);
+        dialog = Dialog::None;
+        return;
+    }
+#endif
+    bool close = false;
+    const Rect c = ctx.beginDialog(title, 480, 340, &close);
+    canvas.textIn({c.x, c.y + 4, c.w, 24}, version, ctx.theme->text, ui::FontId::Bold, 0);
     int y = c.y + 36;
     for (const char* l : lines) {
         ctx.label({c.x, y, c.w, 20}, l, 0);
@@ -2159,24 +2216,9 @@ void App::setupDialog() {
     dialog = Dialog::None;
     applySettings();
     settings.save(settings_file);
-    refreshLibrary();
     filter.clear();
+    refreshLibrary();
 }
-
-#ifdef _WIN32
-namespace {
-
-std::wstring utf8ToWide(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out((std::size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
-    return out;
-}
-
-} // namespace
-#endif
 
 void App::openFolder(const std::string& path) {
 #ifdef _WIN32

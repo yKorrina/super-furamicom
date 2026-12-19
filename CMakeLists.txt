@@ -34,7 +34,7 @@ set(FRONTEND_SOURCES
   src/toolwindow.cpp src/visualizer.cpp src/manipulator.cpp)
 if(WIN32)
   enable_language(RC)
-  list(APPEND FRONTEND_SOURCES assets/furamicom.rc)
+  list(APPEND FRONTEND_SOURCES src/win32_ui.cpp assets/furamicom.rc)
 endif()
 
 add_executable(furamicom WIN32 ${FRONTEND_SOURCES})
