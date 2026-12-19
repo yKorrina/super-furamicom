@@ -126,6 +126,33 @@ void frameDelayRecovery() {
                 costly_present.missed, costly_present.delay * 1000);
 }
 
+void frameDelayForgetsStaleCeiling() {
+    constexpr double period = 1.0 / 60.0;
+    Pacer p;
+    p.setDisplay(60.0, true);
+    double now = 1.0;
+    p.restart(now);
+    const auto present = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            p.workDone(0.003);
+            p.presented(now += period);
+        }
+    };
+    present(300);
+    const double steady = p.frameDelay();
+    p.presented(now += 2 * period);
+    present(150);
+    expect(std::abs(p.frameDelay() - steady) < 0.0001, "one missed refresh does not lower the ceiling");
+    p.presented(now += 2 * period);
+    present(600);
+    const double capped = p.frameDelay();
+    expect(steady - capped > 0.0004, "a second miss at the same delay lowers the ceiling");
+    present(1800);
+    expect(std::abs(p.frameDelay() - steady) < 0.0001, "a stale ceiling is lifted after sustained stable refreshes");
+    std::printf("frame delay ceiling: steady %.2f ms, capped %.2f ms, recovered %.2f ms\n",
+                steady * 1000, capped * 1000, p.frameDelay() * 1000);
+}
+
 void frameDelayRecoversAfterHeavyWork() {
     constexpr double period = 1.0 / 60.0;
     Pacer p;
@@ -220,6 +247,7 @@ void audio24ms() {
 int main() {
     pacing();
     frameDelayRecovery();
+    frameDelayForgetsStaleCeiling();
     frameDelayRecoversAfterHeavyWork();
     audio();
     audioStall();

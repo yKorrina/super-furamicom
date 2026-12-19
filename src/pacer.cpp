@@ -129,7 +129,10 @@ void Pacer::presented(double now) {
         } else {
             vblank = now;
         }
-        if (now >= delay_resume_at) delay_limit = std::min(delay_ceiling, delay_limit + 0.0001);
+        if (now >= delay_resume_at) {
+            if (now >= delay_resume_at + 30.0) delay_ceiling = refresh_period;
+            delay_limit = std::min(delay_ceiling, delay_limit + 0.0001);
+        }
         const double room = refresh_period - work_peak * 1.2 - 0.0025;
         delay = delay_on ? std::clamp(std::min(room, delay_limit), 0.0, std::max(0.0, refresh_period - 0.004)) : 0.0;
     }
