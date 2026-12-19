@@ -50,8 +50,6 @@ RTC4513::RTC4513() {
 void RTC4513::reset() {
     step = Step::Off;
     index = 0;
-    sim_seconds = clock_util::hostSeconds() + offset_seconds;
-    sim_clocks = 0;
 }
 
 void RTC4513::setOffset(int64_t seconds) {

@@ -3,6 +3,7 @@
 // deterministic emulated-time ticking.
 
 #include "../src/bsx.hpp"
+#include "../src/runahead.hpp"
 #include "../src/state.hpp"
 #include "../src/system.hpp"
 
@@ -171,6 +172,36 @@ int main() {
         for (int i = 0; i < 18; ++i) sys->cart->readB(0x92, pkt[i]);
         expect(pkt[10] == sec0, "BS-X save state restores emulated clock");
         (void)b;
+
+        sys->cart->run(21477272ll * 2);
+        sys->softReset();
+        sys->cart->writeB(0x8E, 0);
+        sys->cart->writeB(0x8F, 0);
+        for (int i = 0; i < 18; ++i) sys->cart->readB(0x92, pkt[i]);
+        expect(pkt[10] == (sec0 + 2) % 60, "BS-X reset preserves emulated clock");
+    }
+
+    {
+        auto sys = std::make_unique<System>();
+        sys->cart = std::make_unique<Cartridge>();
+        std::string error;
+        expect(sys->cart->loadBsx(makeBios(), makeFlash(), error), "load BS-X for run-ahead power cycle");
+        sys->bus.attach(sys->cart.get());
+        sys->powerCycle();
+        const auto seconds = [&] {
+            sys->cart->writeB(0x8E, 0);
+            sys->cart->writeB(0x8F, 0);
+            uint8_t second = 0;
+            for (int i = 0; i <= 10; ++i) sys->cart->readB(0x92, second);
+            return second;
+        };
+        const int before = seconds();
+        sys->cart->run(21477272 - 500000);
+        RunAhead ahead;
+        ahead.frame(*sys, 1, 0, 0);
+        expect(seconds() == (before + 1) % 60, "the speculative frame crosses the RTC second boundary");
+        ahead.powerCycle(*sys);
+        expect(seconds() == before, "power cycle keeps only committed RTC time");
     }
 
     {

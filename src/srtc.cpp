@@ -10,8 +10,6 @@ SRTC::SRTC() {
 void SRTC::reset() {
     mode = Mode::Idle;
     index = -1;
-    sim_seconds = hostSeconds() + offset_seconds;
-    sim_clocks = 0;
 }
 
 void SRTC::setOffset(int64_t seconds) {
