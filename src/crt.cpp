@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
@@ -17,7 +18,19 @@ float range(float value, float low, float high, float fallback = 0.0f) {
 }
 
 float luma(float r, float g, float b) {
-    return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    return 0.21238f * r + 0.70106f * g + 0.08656f * b;
+}
+
+// SMPTE RP 145 primaries (D65) converted through XYZ to linear sRGB.
+constexpr float phosphor_to_srgb[3][3] = {
+    {0.93954206f, 0.05018136f, 0.01027658f},
+    {0.01777222f, 0.96579286f, 0.01643491f},
+    {-0.00162160f, -0.00436975f, 1.00599135f},
+};
+constexpr float sample_scale = 1.0f / 65535.0f;
+
+uint16_t weight(float x) {
+    return uint16_t(x * 65535.0f + 0.5f);
 }
 
 void copyPicture(const uint32_t* src, int sw, int sh, int sp,
@@ -93,9 +106,9 @@ std::array<Filter::Pixel, 24> Filter::maskTile(Mask mask, float strength) {
 }
 
 void Filter::prepareGeometry(int w, int h, int sw, int sh, float curvature, float vignette,
-                             float convergence, unsigned field_index) {
+                             float convergence, bool beam, unsigned field_index) {
     if (width_ != w || height_ != h || src_width_ != sw || src_height_ != sh ||
-        curvature_ != curvature || vignette_ != vignette || convergence_ != convergence) {
+        curvature_ != curvature || vignette_ != vignette || convergence_ != convergence || beam_ != beam) {
         for (auto& map : geometry_) map.clear();
         width_ = w;
         height_ = h;
@@ -104,6 +117,7 @@ void Filter::prepareGeometry(int w, int h, int sw, int sh, float curvature, floa
         curvature_ = curvature;
         vignette_ = vignette;
         convergence_ = convergence;
+        beam_ = beam;
     }
     auto& map = geometry_[field_index];
     if (!map.empty()) return;
@@ -121,17 +135,18 @@ void Filter::prepareGeometry(int w, int h, int sw, int sh, float curvature, floa
             if (light == 0.0f) continue;
             const float ux = (u + 1.0f) * 0.5f;
             const float sy = (v + 1.0f) * 0.5f * sh + field;
-            const int line = std::clamp(int(sy), 0, sh - 1);
-            const float gap = std::min(1.0f, 2.0f * std::abs(sy - line - 0.5f));
+            const float ty = beam ? std::clamp(sy * phases - 0.5f, 0.0f, float(sh * phases - 1)) :
+                                    std::clamp(sy - 0.5f, 0.0f, float(sh - 1));
+            const int line = int(ty);
             const float sx = std::clamp(ux * sw - 0.5f, 0.0f, float(sw - 1));
             const float side = 2.0f * ux - 1.0f;
             const float shift = convergence * side * std::abs(side);
             const float r = std::clamp(sx - shift, 0.0f, float(sw - 1));
             const float b = std::clamp(sx + shift, 0.0f, float(sw - 1));
             const std::size_t base = std::size_t(line) * (std::size_t(sw) + 1);
-            row[x] = {base + int(sx), static_cast<signed char>(int(r) - int(sx)),
-                      static_cast<signed char>(int(b) - int(sx)),
-                      r - int(r), sx - int(sx), b - int(b), light, gap};
+            row[x] = {uint32_t(base + int(sx)), int8_t(int(r) - int(sx)),
+                      int8_t(int(b) - int(sx)), weight(ty - line),
+                      {weight(r - int(r)), weight(sx - int(sx)), weight(b - int(b)), weight(light)}};
         }
     }
 }
@@ -148,15 +163,13 @@ void Filter::prepareGamma(float gamma) {
     }
     gamma_ = gamma;
     for (std::size_t i = 0; i < input_.size(); ++i) {
-        const float code = float(i) / 255.0f;
-        const float linear = code <= 0.04045f ? code / 12.92f :
-            std::pow((code + 0.055f) / 1.055f, 2.4f);
-        input_[i] = std::pow(linear, gamma / 2.4f);
+        const float voltage = float(i) / 255.0f;
+        input_[i] = std::pow(voltage, gamma);
     }
 }
 
-const Filter::Pixel* Filter::preparePicture(const uint32_t* src, int w, int h, int pitch,
-                                            float bloom, float brightness, float contrast, float saturation) {
+void Filter::preparePicture(const uint32_t* src, int w, int h, int pitch,
+                            float bloom, float brightness, float contrast, float saturation) {
     const auto stride = std::size_t(w) + 1;
     picture_.resize(stride * h);
     const float bias = 0.18f * (1.0f - contrast) + brightness;
@@ -178,7 +191,7 @@ const Filter::Pixel* Filter::preparePicture(const uint32_t* src, int w, int h, i
         }
         out[w] = out[w - 1];
     }
-    if (bloom == 0.0f) return picture_.data();
+    if (bloom == 0.0f) return;
 
     horizontal_.resize(picture_.size());
     glow_.resize(picture_.size());
@@ -193,15 +206,104 @@ const Filter::Pixel* Filter::preparePicture(const uint32_t* src, int w, int h, i
         const auto* top = horizontal_.data() + std::size_t(std::max(0, y - 1)) * stride;
         const auto* mid = horizontal_.data() + std::size_t(y) * stride;
         const auto* bot = horizontal_.data() + std::size_t(std::min(h - 1, y + 1)) * stride;
-        const auto* row = picture_.data() + std::size_t(y) * stride;
         auto* out = glow_.data() + std::size_t(y) * stride;
         for (int x = 0; x < w; ++x) {
             const Pixel halo = blur(top[x], mid[x], bot[x]);
-            out[x] = {row[x].r + halo.r * gain, row[x].g + halo.g * gain, row[x].b + halo.b * gain};
+            out[x] = {halo.r * gain, halo.g * gain, halo.b * gain};
         }
         out[w] = out[w - 1];
     }
-    return glow_.data();
+}
+
+void Filter::prepareTrace(int w, int h, float scan, float bloom, uint32_t frame_index, bool reset) {
+    const auto stride = std::size_t(w) + 1;
+    const bool beam = scan > 0.0f;
+    const std::size_t rows = beam ? std::size_t(h) * phases : h;
+    const auto size = (rows + 1) * stride;
+    // A frame-rate approximation to the residual P22 tail, not millisecond-resolved raster timing.
+    const uint32_t age = reset || trace_.size() != size || frame_index <= last_frame_ ? 0 : frame_index - last_frame_;
+    const Pixel decay = age ? Pixel{std::pow(0.007f, float(age)), std::pow(0.003f, float(age)),
+                                    std::pow(0.002f, float(age))} : Pixel{};
+    trace_.resize(size);
+    last_frame_ = frame_index;
+#ifdef CRT_SSE2
+    const auto decay_rgb = _mm_set_ps(0.0f, decay.b, decay.g, decay.r);
+#endif
+    if (beam) {
+        if (scan_ != scan) {
+            scan_ = scan;
+            for (int i = 0; i < levels; ++i) {
+                const float current = float(i) / (levels - 1);
+                const float sigma = (0.44f - 0.24f * scan) + (0.11f + 0.12f * scan) * current;
+                const float falloff = -0.5f / (sigma * sigma);
+                const float gain = 1.0f / (1.0f + 2.0f * std::exp(falloff));
+                for (int phase = 0; phase < phases; ++phase) {
+                    for (int line = 0; line < 3; ++line) {
+                        const float dy = (phase + 0.5f) / phases + 0.5f - line;
+                        beam_weights_[phase][line][i] = gain * std::exp(dy * dy * falloff);
+                    }
+                }
+            }
+        }
+        spot_.resize(picture_.size());
+        current_.resize(picture_.size());
+        for (int y = 0; y < h; ++y) {
+            const auto* row = picture_.data() + std::size_t(y) * stride;
+            auto* spot = spot_.data() + std::size_t(y) * stride;
+            auto* current = current_.data() + std::size_t(y) * stride;
+            spot[0] = mix(row[0], row[1], 0.15f);
+            for (int x = 1; x < w; ++x)
+                spot[x] = mix(row[x], mix(row[x - 1], row[x + 1], 0.5f), 0.30f);
+            spot[w] = spot[w - 1];
+            for (int x = 0; x < w; ++x)
+                current[x] = uint8_t(std::min(1.0f, luma(spot[x].r, spot[x].g, spot[x].b)) * (levels - 1) + 0.5f);
+            current[w] = current[w - 1];
+        }
+    }
+
+    for (std::size_t y = 0; y < rows; ++y) {
+        const int line = beam ? int(y / phases) : int(y);
+        const auto offset = std::size_t(line) * stride;
+        Pixel* out = trace_.data() + y * stride;
+        const Pixel* halo = bloom > 0.0f ? glow_.data() + offset : nullptr;
+        if (!beam) {
+            for (int x = 0; x < w; ++x) {
+                const auto p = picture_[offset + x];
+                out[x] = {p.r + decay.r * out[x].r, p.g + decay.g * out[x].g, p.b + decay.b * out[x].b};
+            }
+        } else {
+            const auto above = line == 0 ? offset : offset - stride;
+            const auto below = line == h - 1 ? offset : offset + stride;
+            const auto& weights = beam_weights_[y % phases];
+            const bool upper_edge = line == 0, lower_edge = line == h - 1;
+            for (int x = 0; x < w; ++x) {
+                const float a = upper_edge ? 0.0f : weights[0][current_[above + x]];
+                const float b = weights[1][current_[offset + x]];
+                const float c = lower_edge ? 0.0f : weights[2][current_[below + x]];
+#ifdef CRT_SSE2
+                const auto top = _mm_mul_ps(_mm_load_ps(&spot_[above + x].r), _mm_set1_ps(a));
+                const auto mid = _mm_mul_ps(_mm_load_ps(&spot_[offset + x].r), _mm_set1_ps(b));
+                const auto bot = _mm_mul_ps(_mm_load_ps(&spot_[below + x].r), _mm_set1_ps(c));
+                const auto tail = _mm_mul_ps(_mm_load_ps(&out[x].r), decay_rgb);
+                _mm_store_ps(&out[x].r, _mm_add_ps(_mm_add_ps(_mm_add_ps(top, mid), bot), tail));
+#else
+                const Pixel top = spot_[above + x], mid = spot_[offset + x], bot = spot_[below + x];
+                out[x] = {a * top.r + b * mid.r + c * bot.r + decay.r * out[x].r,
+                          a * top.g + b * mid.g + c * bot.g + decay.g * out[x].g,
+                          a * top.b + b * mid.b + c * bot.b + decay.b * out[x].b};
+#endif
+            }
+        }
+        if (halo) {
+            for (int x = 0; x < w; ++x) {
+                out[x].r += halo[x].r;
+                out[x].g += halo[x].g;
+                out[x].b += halo[x].b;
+            }
+        }
+        out[w] = out[w - 1];
+    }
+    std::copy_n(trace_.data() + (rows - 1) * stride, stride, trace_.data() + rows * stride);
 }
 
 void Filter::apply(const uint32_t* src, int sw, int sh, int sp,
@@ -209,22 +311,26 @@ void Filter::apply(const uint32_t* src, int sw, int sh, int sp,
                    const Params& params, bool interlace, uint32_t frame_index) {
     if (!src || !dst || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || sp < sw || dp < dw) return;
     if (!params.enabled) {
+        trace_.clear();
         copyPicture(src, sw, sh, sp, dst, dw, dh, dp);
         return;
     }
 
     const float convergence = 1.5f * range(params.convergence, 0.0f, 1.0f);
     const auto field_index = !interlace ? 0u : (frame_index & 1) ? 2u : 1u;
-    prepareGeometry(dw, dh, sw, sh, range(params.curvature, 0.0f, 1.0f),
-                    range(params.vignette, 0.0f, 1.0f), convergence, field_index);
-    prepareGamma(range(params.gamma, 1.8f, 2.8f, 2.4f));
-    const auto* picture = preparePicture(src, sw, sh, sp, range(params.bloom, 0.0f, 1.0f),
-                                         range(params.brightness, -0.5f, 0.5f),
-                                         range(params.contrast, 0.5f, 1.5f, 1.0f),
-                                         range(params.saturation, 0.0f, 2.0f, 1.0f));
-    const auto tile = maskTile(params.mask, range(params.mask_strength, 0.0f, 1.0f));
     const float scan = range(params.scanline_strength, 0.0f, 1.0f) *
         std::clamp(float(dh) / sh - 1.0f, 0.0f, 1.0f);
+    const auto rows = uint64_t(sh) * (scan > 0.0f ? phases : 1);
+    if (rows * (uint64_t(sw) + 1) > std::numeric_limits<uint32_t>::max()) return;
+    const bool reset = dw != width_ || dh != height_ || sw != src_width_ || sh != src_height_;
+    prepareGeometry(dw, dh, sw, sh, range(params.curvature, 0.0f, 1.0f),
+                    range(params.vignette, 0.0f, 1.0f), convergence, scan > 0.0f, field_index);
+    prepareGamma(range(params.gamma, 1.8f, 2.8f, 2.4f));
+    const float bloom = range(params.bloom, 0.0f, 1.0f);
+    preparePicture(src, sw, sh, sp, bloom, range(params.brightness, -0.5f, 0.5f),
+                   range(params.contrast, 0.5f, 1.5f, 1.0f), range(params.saturation, 0.0f, 2.0f, 1.0f));
+    prepareTrace(sw, sh, scan, bloom, frame_index, reset);
+    const auto tile = maskTile(params.mask, range(params.mask_strength, 0.0f, 1.0f));
     const float noise = 0.025f * range(params.noise, 0.0f, 1.0f);
     uint32_t random = frame_index ^ 0x9e3779b9u;
     std::array<float, 256> noise_values;
@@ -232,81 +338,75 @@ void Filter::apply(const uint32_t* src, int sw, int sh, int sp,
         for (int i = 0; i < 256; ++i) noise_values[i] = noise * (float(i) / 127.5f - 1.0f);
     }
     const float codes = float(output_.size() - 1);
+    const auto stride = std::size_t(sw) + 1;
+#ifdef CRT_SSE2
+    const auto inputColumn = [](int i) {
+        return _mm_set_ps(0.0f, phosphor_to_srgb[2][i], phosphor_to_srgb[1][i], phosphor_to_srgb[0][i]);
+    };
+    const auto col_r = inputColumn(0), col_g = inputColumn(1), col_b = inputColumn(2);
+    __m128 masks[24];
+    for (int i = 0; i < 24; ++i) masks[i] = _mm_set_ps(0.0f, tile[i].b, tile[i].g, tile[i].r);
+#else
     const auto code = [codes](float value) {
         return int(std::min(1.0f, std::max(0.0f, value)) * codes + 0.5f);
     };
-    constexpr int block = 48;
-    float red[block], green[block], blue[block], light[block], gap[block], grain[block];
-    float mask_r[block], mask_g[block], mask_b[block];
-    int rr[block], gg[block], bb[block];
+    const auto at = [stride](const Pixel* pix, float Pixel::*channel, float x, float y) {
+        const float a = pix[0].*channel, b = pix[stride].*channel;
+        const float top = a + (pix[1].*channel - a) * x;
+        const float bot = b + (pix[stride + 1].*channel - b) * x;
+        return top + (bot - top) * y;
+    };
+#endif
     for (int y = 0; y < dh; ++y) {
         const auto* map = geometry_[field_index].data() + std::size_t(y) * dw;
         auto* out = dst + std::size_t(y) * dp;
-        const auto* mask = tile.data() + (y % 4) * 6;
-        for (int i = 0; i < block; ++i) {
-            mask_r[i] = mask[i % 6].r;
-            mask_g[i] = mask[i % 6].g;
-            mask_b[i] = mask[i % 6].b;
-        }
-        for (int x = 0; x < dw; x += block) {
-            const int count = std::min(block, dw - x);
-            for (int i = 0; i < count; ++i) {
-                const Sample& p = map[x + i];
-                const Pixel* center = picture + p.pixel;
-                const Pixel* red_sample = center + p.red;
-                const Pixel* blue_sample = center + p.blue;
-                red[i] = red_sample[0].r + (red_sample[1].r - red_sample[0].r) * p.r;
-                green[i] = center[0].g + (center[1].g - center[0].g) * p.g;
-                blue[i] = blue_sample[0].b + (blue_sample[1].b - blue_sample[0].b) * p.b;
-                light[i] = p.light;
-                gap[i] = p.gap;
+        for (int x = 0; x < dw; ++x) {
+            const Sample& p = map[x];
+            if (p.weights[3] == 0) {
+                out[x] = 0xFF000000u;
+                continue;
             }
-            if (noise == 0.0f) {
-                std::fill_n(grain, count, 0.0f);
-            } else {
-                for (int i = 0; i < count; ++i) {
-                    if (light[i] != 0.0f) random = 1664525u * random + 1013904223u;
-                    grain[i] = noise_values[random >> 24];
-                }
+            const int mask_index = (y % 4) * 6 + x % 6;
+            const Pixel* center = trace_.data() + p.pixel;
+            float grain = 0.0f;
+            if (noise != 0.0f) {
+                random = 1664525u * random + 1013904223u;
+                grain = noise_values[random >> 24];
             }
-            int i = 0;
 #ifdef CRT_SSE2
-            const auto code4 = [codes](__m128 value) {
-                const auto clamped = _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(_mm_setzero_ps(), value));
-                return _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(clamped, _mm_set1_ps(codes)), _mm_set1_ps(0.5f)));
+            const auto fetch = [&](const Pixel* c) {
+                if (p.red || p.blue) return _mm_set_ps(0.0f, c[p.blue].b, c->g, c[p.red].r);
+                return _mm_load_ps(&c->r);
             };
-            for (; i + 4 <= count; i += 4) {
-                const auto r = _mm_loadu_ps(red + i), g = _mm_loadu_ps(green + i), b = _mm_loadu_ps(blue + i);
-                const auto level = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(0.2126f), r),
-                                                         _mm_mul_ps(_mm_set1_ps(0.7152f), g)),
-                                               _mm_mul_ps(_mm_set1_ps(0.0722f), b));
-                const auto one = _mm_set1_ps(1.0f);
-                const auto beam = _mm_min_ps(one, level);
-                const auto beam_gap = _mm_mul_ps(_mm_loadu_ps(gap + i), _mm_sub_ps(one,
-                    _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.45f), beam), _mm_sub_ps(_mm_set1_ps(2.0f), beam))));
-                const auto glow = _mm_mul_ps(_mm_loadu_ps(light + i), _mm_sub_ps(one,
-                    _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(scan), beam_gap), beam_gap)));
-                const auto n = _mm_loadu_ps(grain + i);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(rr + i),
-                    code4(_mm_mul_ps(_mm_mul_ps(_mm_add_ps(r, n), glow), _mm_loadu_ps(mask_r + i))));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(gg + i),
-                    code4(_mm_mul_ps(_mm_mul_ps(_mm_add_ps(g, n), glow), _mm_loadu_ps(mask_g + i))));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(bb + i),
-                    code4(_mm_mul_ps(_mm_mul_ps(_mm_add_ps(b, n), glow), _mm_loadu_ps(mask_b + i))));
-            }
+            const auto lerp = [](__m128 a, __m128 b, __m128 t) {
+                return _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), t));
+            };
+            const auto coefficients = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p.weights.data()));
+            const auto dx = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(coefficients, _mm_setzero_si128())),
+                                       _mm_set1_ps(sample_scale));
+            const auto top = lerp(fetch(center), fetch(center + 1), dx);
+            const auto bot = lerp(fetch(center + stride), fetch(center + stride + 1), dx);
+            const auto sample = lerp(top, bot, _mm_set1_ps(p.dy * sample_scale));
+            const auto guns = _mm_mul_ps(_mm_add_ps(sample, _mm_set1_ps(grain)), masks[mask_index]);
+            const auto linear = _mm_add_ps(_mm_add_ps(_mm_mul_ps(col_r, _mm_shuffle_ps(guns, guns, 0x00)),
+                _mm_mul_ps(col_g, _mm_shuffle_ps(guns, guns, 0x55))), _mm_mul_ps(col_b, _mm_shuffle_ps(guns, guns, 0xAA)));
+            const auto scaled = _mm_mul_ps(linear, _mm_shuffle_ps(dx, dx, 0xFF));
+            const auto clamped = _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(_mm_setzero_ps(), scaled));
+            const auto rgb = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(clamped, _mm_set1_ps(codes)), _mm_set1_ps(0.5f)));
+            const int rr = _mm_cvtsi128_si32(rgb);
+            const int gg = _mm_cvtsi128_si32(_mm_srli_si128(rgb, 4));
+            const int bb = _mm_cvtsi128_si32(_mm_srli_si128(rgb, 8));
+#else
+            const Pixel m = tile[mask_index];
+            const float dy = p.dy * sample_scale;
+            const float r = (at(center + p.red, &Pixel::r, p.weights[0] * sample_scale, dy) + grain) * m.r;
+            const float g = (at(center, &Pixel::g, p.weights[1] * sample_scale, dy) + grain) * m.g;
+            const float b = (at(center + p.blue, &Pixel::b, p.weights[2] * sample_scale, dy) + grain) * m.b;
+            const float light = p.weights[3] * sample_scale;
+            const auto convert = [&](const float* m) { return code(light * (m[0] * r + m[1] * g + m[2] * b)); };
+            const int rr = convert(phosphor_to_srgb[0]), gg = convert(phosphor_to_srgb[1]), bb = convert(phosphor_to_srgb[2]);
 #endif
-            for (; i < count; ++i) {
-                const float beam = std::min(1.0f, luma(red[i], green[i], blue[i]));
-                const float beam_gap = gap[i] * (1.0f - 0.45f * beam * (2.0f - beam));
-                const float glow = light[i] * (1.0f - scan * beam_gap * beam_gap);
-                rr[i] = code((red[i] + grain[i]) * glow * mask_r[i]);
-                gg[i] = code((green[i] + grain[i]) * glow * mask_g[i]);
-                bb[i] = code((blue[i] + grain[i]) * glow * mask_b[i]);
-            }
-            for (int i = 0; i < count; ++i) {
-                out[x + i] = 0xFF000000u | (uint32_t(output_[rr[i]]) << 16) |
-                    (uint32_t(output_[gg[i]]) << 8) | uint32_t(output_[bb[i]]);
-            }
+            out[x] = 0xFF000000u | (uint32_t(output_[rr]) << 16) | (uint32_t(output_[gg]) << 8) | uint32_t(output_[bb]);
         }
     }
 }

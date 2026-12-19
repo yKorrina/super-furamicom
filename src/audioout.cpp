@@ -15,13 +15,14 @@ void AudioOut::configure(int rate, int target_frames) {
     step = (double)APU::kSampleRate / (double)out_rate;
     target = base_target = std::max(256, target_frames);
     depth_ms = framesToMs(target);
-    calm_frames = 0;
     restart_flag = true;
 }
 
 void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
     if (restart_flag.exchange(false)) {
         starving = true;
+        calm_frames = 0;
+        recovery_room = kTargetStep;
         pos = 0.0;
         err_avg = integral = 0.0;
         std::memset(hist, 0, sizeof hist);
@@ -29,7 +30,8 @@ void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
 
     const std::size_t queued = apu.bufferedFrames();
     if (starving) {
-        if (queued < (std::size_t)target) {
+        const auto headroom = (std::size_t)(frames * step / 2);
+        if (queued < (std::size_t)target + headroom) {
             std::memset(out, 0, frames * 4);
             return;
         }
@@ -40,8 +42,8 @@ void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
     // settles on the real ratio between the two clocks
     const double err = std::clamp(((double)queued - target) / target, -1.0, 1.0);
     err_avg += (err - err_avg) * 0.05;
-    integral = std::clamp(integral + err_avg * 0.00005, -0.01, 0.01);
-    const double adjust = std::clamp(1.0 + 0.004 * err_avg + integral, 0.98, 1.02);
+    integral = std::clamp(integral + err_avg * 0.000025, -0.01, 0.01);
+    const double adjust = std::clamp(1.0 + 0.012 * err_avg + integral, 0.98, 1.02);
     last_adjust = adjust;
     const double s = step * adjust;
 
@@ -59,11 +61,18 @@ void AudioOut::render(APU& apu, int16_t* out, std::size_t frames, int volume) {
     if (got < need) {
         starving = true;
         ++underrun_count;
-        target = std::min(target + 256, std::max(base_target * 4, 4096));
+        target = std::min(target + kTargetStep, std::max(base_target * 4, 4096));
         calm_frames = 0;
-    } else if ((calm_frames += frames) > (std::size_t)out_rate * 60 && target > base_target) {
-        target = std::max(base_target, target - 256);
-        calm_frames = 0;
+        recovery_room = kTargetStep;
+    } else if (target > base_target) {
+        // Only lower the target if the thinnest queue could spare the step with some margin.
+        const std::size_t reserve = need + need / 2;
+        recovery_room = std::min(recovery_room, queued > reserve ? queued - reserve : 0);
+        if ((calm_frames += frames) >= (std::size_t)out_rate * 60) {
+            target -= std::min(target - base_target, (int)recovery_room);
+            calm_frames = 0;
+            recovery_room = kTargetStep;
+        }
     }
     depth_ms = framesToMs(target);
 

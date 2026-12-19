@@ -65,6 +65,17 @@ int main() {
         expect(!input.finished(), "S-RTC rejects a negative clock remainder");
     }
 
+    {
+        Cartridge cart;
+        std::string error;
+        expect(cart.loadFromMemory(sufamiBios(), error) && cart.info().mapper == Cartridge::Mapper::SufamiTurbo,
+               "standalone BIOS uses the Sufami Turbo mapper");
+        uint8_t byte = 0;
+        expect(cart.read(0x808000, byte) && byte == 'B', "standalone BIOS is still mapped");
+        expect(!cart.read(0x208000, byte) && !cart.read(0xA08000, byte) && !cart.read(0x408000, byte),
+               "standalone BIOS leaves both game slots empty");
+    }
+
     // BIOS and game given separately
     {
         System sys;

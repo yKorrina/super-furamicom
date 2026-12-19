@@ -166,6 +166,7 @@ private:
     bool drag_ticking = false;
     bool drag_advanced = false;
     void tickWindowMotion();
+    void trackWindowMotion(void* hwnd);
 #endif
 
     void pumpEvents(bool wait);
@@ -191,6 +192,7 @@ private:
     Inputs gatherInput();
     void captureMouse(bool on);
     bool overPicture(int x, int y) const;
+    bool allowsGamePointer() const;
     void updateCursor();
 
     bool startGame(const std::string& path);
@@ -214,16 +216,23 @@ private:
     void drawGameOverlay();
     void drawDialog();
     void settingsDialog();
+    void commitSettings();
     void optionsPage(int page, const ui::Rect& p);
     void setupDialog();
     void startSetup();
     void countSetupFolder();
+    std::string setupFolderStatus() const;
+    void cancelSetup();
+    void advanceSetup();
     void openFolder(const std::string& path);
     void aboutDialog();
+    static std::string aboutText();
     void pauseDialog();
     void messageDialog();
     void pathDialog();
     void netplayDialog();
+    void hostNetplay();
+    void joinNetplay();
     std::vector<ui::Menu> menus() const;
     void onMenu(int id);
 
