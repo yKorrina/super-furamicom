@@ -277,6 +277,28 @@ int main() {
     expect(h == 120 + 40 && v == 101, "scope latches the counters where it points");
     expect(((machine.bus.read(0x421B) >> 6) & 1) == 1, "auto-read sees the cursor button");
 
+    // single-shot fire must latch on the same frame it is pressed, not report offscreen
+    machine.powerCycle();
+    machine.bus.port(1).setDevice(Device::SuperScope);
+    machine.bus.setInput(1, PortInput{});
+    machine.runFrame();
+    while (machine.bus.vLine() != 0) machine.bus.advance(4);
+    machine.bus.read(0x213F);
+    PortInput shot;
+    shot.buttons = PortInput::ScopeFire;
+    shot.x = 140;
+    shot.y = 90;
+    machine.bus.setInput(1, shot);
+    machine.runFrame();
+    const uint8_t stat = machine.bus.read(0x213F);
+    const uint16_t shl = machine.bus.read(0x213C), shh = machine.bus.read(0x213C) & 1;
+    const uint16_t svl = machine.bus.read(0x213D), svh = machine.bus.read(0x213D) & 1;
+    while (machine.bus.vLine() < 229) machine.bus.advance(4);
+    const uint8_t sbits = machine.bus.read(0x421B);
+    expect((stat & 0x40) != 0, "scope: single-shot fire latches PPU counters on the press frame");
+    expect((shl | shh << 8) == 140 + 40 && (svl | svh << 8) == 91, "scope: single-shot fire latches aim coords");
+    expect((sbits & 0x80) != 0 && (sbits & 0x02) == 0, "scope: single-shot fire reports on-screen");
+
     if (failures) return 1;
     std::printf("controller_test: ok\n");
     return 0;
