@@ -4,8 +4,12 @@
 #include "../src/runahead.hpp"
 #include "../src/system.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <vector>
 
@@ -89,6 +93,47 @@ Run play(int ahead) {
     return r;
 }
 
+bool batterySaveUsesRealFrame() {
+    namespace fs = std::filesystem;
+    const std::string name = "furamicom-runahead-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path dir = fs::temp_directory_path() / name;
+    if (!fs::create_directory(dir)) return false;
+    struct Cleanup {
+        const fs::path& dir;
+        ~Cleanup() { std::error_code error; fs::remove_all(dir, error); }
+    } cleanup{dir};
+    const auto rom_path = (dir / (name + ".sfc")).string();
+    auto rom = makeRom();
+    rom[0x7FD6] = 0x02; // ROM + RAM + battery
+    rom[0x7FD8] = 1;    // 2 KiB SRAM
+    const uint8_t nmi[] = {0xAD, 0x10, 0x42, 0xAF, 0, 0, 0x70, 0x1A, 0x8F, 0, 0, 0x70, 0x40};
+    std::copy(nmi, nmi + sizeof nmi, rom.begin() + 0x40); // increment $700000 on NMI
+    {
+        std::ofstream out(rom_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(rom.data()), rom.size());
+        if (!out) return false;
+    }
+
+    System sys;
+    std::string error;
+    if (!sys.load(rom_path, error) || !sys.cart->hasBattery()) return false;
+    RunAhead ra;
+    const auto savedByte = [&] { return std::ifstream(sys.savePath(), std::ios::binary).get(); };
+    ra.frame(sys, 0, 0, 0);
+    ra.frame(sys, 2, 0, 0);
+    const auto speculative = sys.cart->saveRAM()[0];
+    const auto shown = sys.saveState();
+    if (!ra.flushSave(sys) || ra.flushSave(sys) || !ra.active() || shown != sys.saveState()) return false;
+    const int saved = savedByte();
+    ra.frame(sys, 2, 0, 0);
+    ra.settle(sys);
+    const auto real = (uint8_t)(sys.cart->saveRAM()[0] - 1);
+    std::printf("battery save: real %u, speculative %u, saved %d\n", unsigned(real), unsigned(speculative), saved);
+    return real != speculative && saved == real &&
+           sys.flushSave() && savedByte() == sys.cart->saveRAM()[0];
+}
+
 } // namespace
 
 int main() {
@@ -114,6 +159,10 @@ int main() {
     if (one.sound != plain.sound || two.sound != plain.sound ||
         three.sound != plain.sound || four.sound != plain.sound) {
         std::printf("FAIL: audio samples differ with run-ahead\n");
+        ++failures;
+    }
+    if (!batterySaveUsesRealFrame()) {
+        std::printf("FAIL: battery saves must contain real-frame SRAM\n");
         ++failures;
     }
     if (failures) return 1;

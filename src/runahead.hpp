@@ -28,6 +28,7 @@ public:
     bool active() const { return valid; }
     // state of the real frame (only while active)
     const std::vector<uint8_t>& realState() const { return real; }
+    bool flushSave(System& sys) const;
 
     // put the console back on the real frame and stop running ahead
     void settle(System& sys);

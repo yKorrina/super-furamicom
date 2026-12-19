@@ -282,7 +282,7 @@ int App::run(const Options& options) {
         }
         if (in_game && now - last_save_check >= (uint32_t)settings.save_interval * 1000u) {
             last_save_check = now;
-            if (sys.flushSave()) notify("Game saved to " + fs::path(sys.savePath()).filename().string());
+            if (ahead.flushSave(sys)) notify("Game saved to " + fs::path(sys.savePath()).filename().string());
         }
     }
     shutdown();
@@ -648,6 +648,7 @@ void App::stopGame() {
     if (!in_game) return;
     captureMouse(false);
     net.stop();
+    ahead.settle(sys);
     sys.flushSave();
     in_game = false;
     sys.apu.clearAudio();
@@ -1401,7 +1402,7 @@ void App::onMenu(int id) {
         break;
     case MPause: user_paused = !user_paused; break;
     case MReset: ahead.settle(sys); sys.softReset(); break;
-    case MPower: ahead.forget(); sys.powerCycle(); rewind.clear(); break;
+    case MPower: ahead.settle(sys); sys.powerCycle(); rewind.clear(); break;
     case MSaveState: saveSlot(); break;
     case MLoadState: if (!net.active()) loadSlot(); break;
     case MNextSlot: settings.state_slot = settings.state_slot % 9 + 1; break;
@@ -1692,7 +1693,7 @@ void App::pauseDialog() {
     if (btn("p.save", "Save State")) { saveSlot(); dialog = Dialog::None; }
     if (btn("p.load", "Load State", false, solo)) { loadSlot(); dialog = Dialog::None; }
     if (btn("p.reset", "Reset", false, solo)) { ahead.settle(sys); sys.softReset(); dialog = Dialog::None; }
-    if (btn("p.power", "Power Cycle", false, solo)) { ahead.forget(); sys.powerCycle(); rewind.clear(); dialog = Dialog::None; }
+    if (btn("p.power", "Power Cycle", false, solo)) { ahead.settle(sys); sys.powerCycle(); rewind.clear(); dialog = Dialog::None; }
     if (btn("p.shot", "Save Screenshot")) { takeScreenshot(); dialog = Dialog::None; }
     if (btn("p.settings", "Settings...")) { edit = settings; dialog = Dialog::Settings; }
     if (btn("p.library", "Back to Game List")) { stopGame(); dialog = Dialog::None; }
