@@ -1,6 +1,7 @@
 #include "spc7110.hpp"
 
 #include "clock.hpp"
+#include "mirror.hpp"
 #include "state.hpp"
 
 namespace {
@@ -215,6 +216,9 @@ void RTC4513::serializeClock(State& s) {
 SPC7110::SPC7110(const std::vector<uint8_t>& rom, std::vector<uint8_t>& sram, bool with_rtc)
     : rom(rom), sram(sram), has_rtc(with_rtc) {
     data_size = rom.size() > 0x100000 ? rom.size() - 0x100000 : 0;
+    std::size_t window = 1;
+    while (window < data_size) window <<= 1;
+    data_mask = window - 1;
     reset();
 }
 
@@ -249,7 +253,10 @@ void SPC7110::reset() {
 
 uint8_t SPC7110::dataRom(uint32_t offset) const {
     if (data_size == 0) return 0x00;
-    return rom[0x100000 + offset % data_size];
+    const unsigned size_code = r4834 & 3;
+    if (size_code != 3 && (offset & 0x400000)) return 0x00;
+    const uint32_t mask = (0x100000u << size_code) - 1;
+    return rom[0x100000 + mirrorOffset(offset & mask & data_mask, data_size)];
 }
 
 uint8_t SPC7110::mappedRom(uint8_t bank, uint16_t addr) const {

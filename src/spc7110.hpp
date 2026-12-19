@@ -65,6 +65,7 @@ private:
     const bool has_rtc;
     RTC4513 clock;
     std::size_t data_size = 0;
+    std::size_t data_mask = 0;
 
     // $4800-$480C
     uint32_t dir_base = 0;
