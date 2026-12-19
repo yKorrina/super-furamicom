@@ -11,13 +11,17 @@
 namespace {
 
 constexpr int kLineClocks = 1364;
-constexpr int kRefreshPoint = 538;     // DRAM refresh steals 40 clocks here
 constexpr int kRenderPoint = 1100;
 constexpr int kHDMAPoint = 1104;
 constexpr int kVIRQPoint = 10;
 constexpr int kNMIFlagPoint = 2;
 constexpr int kNMIEdgePoint = kNMIFlagPoint + 4;
 constexpr int kIRQHoldClocks = 4;
+
+constexpr int refreshPoint(int line) {
+    const int phase = ((unsigned)line * kLineClocks) & 7;
+    return 538 - phase;
+}
 
 // B-bus register offsets touched by each DMA transfer mode
 constexpr uint8_t kPattern[8][4] = {
@@ -495,6 +499,7 @@ void Bus::startFrame() {
 }
 
 void Bus::handleEvent(int point) {
+    if (point == refreshPoint(v)) stall += 40;
     if (point == irqPoint()) {
         const int mode = (irq_control >> 4) & 3;
         if (mode == 1 || v == vtime) {
@@ -509,9 +514,6 @@ void Bus::handleEvent(int point) {
     case kNMIEdgePoint:
         nmi_poll_pending = false;
         if (irq_control & 0x80) nmi_edge = true;
-        break;
-    case kRefreshPoint:
-        stall += 40;
         break;
     case kRenderPoint:
         ppu.lineEnd();
@@ -546,7 +548,7 @@ int Bus::nextEvent() const {
         consider(kNMIFlagPoint);
         consider(kNMIEdgePoint);
     }
-    consider(kRefreshPoint);
+    consider(refreshPoint(v));
     consider(kRenderPoint);
     consider(kHDMAPoint);
     consider(irqPoint());
