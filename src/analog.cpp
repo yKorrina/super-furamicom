@@ -4,6 +4,11 @@
 #include <array>
 #include <cmath>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define ANALOG_SSE2
+#endif
+
 namespace analog {
 
 namespace {
@@ -37,6 +42,30 @@ uint32_t pack(float r, float g, float b) {
     const auto c = [](float v) { return uint32_t(std::min(1.0f, std::max(0.0f, v)) * 255.0f + 0.5f); };
     return 0xFF000000u | c(r) << 16 | c(g) << 8 | c(b);
 }
+
+#ifdef ANALOG_SSE2
+void packNTSCLine(const float* y, const float* u, const float* v, uint32_t* out,
+                  float black, float to_norm) {
+    const auto code = [](__m128 value) {
+        const auto clamped = _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(value, _mm_setzero_ps()));
+        return _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(clamped, _mm_set1_ps(255.0f)), _mm_set1_ps(0.5f)));
+    };
+    for (int x = 0; x < 512; x += 4) {
+        const auto first = _mm_loadu_ps(y + 2 * x), second = _mm_loadu_ps(y + 2 * x + 4);
+        const auto even = _mm_shuffle_ps(first, second, _MM_SHUFFLE(2, 0, 2, 0));
+        const auto odd = _mm_shuffle_ps(first, second, _MM_SHUFFLE(3, 1, 3, 1));
+        const auto yy = _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(_mm_set1_ps(0.5f), _mm_add_ps(even, odd)),
+                                             _mm_set1_ps(black)), _mm_set1_ps(to_norm));
+        const auto r = _mm_add_ps(yy, _mm_mul_ps(_mm_set1_ps(1.140f), _mm_loadu_ps(v + x)));
+        const auto b = _mm_add_ps(yy, _mm_mul_ps(_mm_set1_ps(2.032f), _mm_loadu_ps(u + x)));
+        const auto g = _mm_div_ps(_mm_sub_ps(_mm_sub_ps(yy, _mm_mul_ps(_mm_set1_ps(0.299f), r)),
+                                             _mm_mul_ps(_mm_set1_ps(0.114f), b)), _mm_set1_ps(0.587f));
+        const auto rg = _mm_or_si128(_mm_slli_epi32(code(r), 16), _mm_slli_epi32(code(g), 8));
+        const auto ba = _mm_or_si128(code(b), _mm_set1_epi32(-16777216));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + x), _mm_or_si128(rg, ba));
+    }
+}
+#endif
 
 float bounded(float value, float lo, float hi, float fallback) {
     return std::isfinite(value) ? std::clamp(value, lo, hi) : fallback;
@@ -341,7 +370,11 @@ void Decoder::decode(const Signal& s, int visible_lines, uint32_t* argb, int pit
             return packPixel(r, g, bl);
         };
         if (grain == 0.0f) {
+#ifdef ANALOG_SSE2
+            packNTSCLine(y_samples + kPictureStart, u_pixels, v_pixels, out, black, to_norm);
+#else
             for (int x = 0; x < 512; ++x) out[x] = ntscPixel(x, pack);
+#endif
         } else {
             for (int x = 0; x < 512; ++x) out[x] = ntscPixel(x, output);
         }
