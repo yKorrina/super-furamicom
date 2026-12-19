@@ -152,9 +152,9 @@ private:
     uint8_t readCart(uint32_t address);
 
     int runDMA(uint8_t mask, int alignment = 0);
-    int serviceDMAHDMA();
-    void hdmaInit();
-    void hdmaLine();
+    int serviceDMAHDMA(bool during_dma_startup = false);
+    void hdmaInit(bool bus_owned = false);
+    void hdmaLine(bool bus_owned = false);
     void hdmaReload(int n);
     void startVBlank();
     void startFrame();

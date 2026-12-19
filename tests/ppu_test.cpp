@@ -532,10 +532,12 @@ static int testHDMADuringDMAAlignment() {
         const uint8_t hdma = bus.peek(0x1002), dma = bus.peek(0x7E2010);
         const uint8_t low = bus.read(0x213C);
         const int latched = low | ((bus.read(0x213C) & 1) << 8);
+        const int resume = bus.hClock();
         if (hdma != (overlap ? 0x12 : 0xEE) || (dma == 0xEE) != overlap ||
-            bus.dma(0).count != overlap || bus.dma(1).count != 0 || latched != (overlap ? 292 : 286)) {
-            std::printf("FAIL: HDMA during DMA alignment (overlap=%d): HDMA=%02X DMA=%02X DAS0=%04X DAS1=%04X H=%d\n",
-                        overlap, hdma, dma, bus.dma(0).count, bus.dma(1).count, latched);
+            bus.dma(0).count != overlap || bus.dma(1).count != 0 || latched != (overlap ? 288 : 286) ||
+            resume != (overlap ? 1166 : 1158)) {
+            std::printf("FAIL: HDMA during DMA alignment (overlap=%d): HDMA=%02X DMA=%02X DAS0=%04X DAS1=%04X H=%d resume=%d\n",
+                        overlap, hdma, dma, bus.dma(0).count, bus.dma(1).count, latched, resume);
             ++failures;
         }
     }

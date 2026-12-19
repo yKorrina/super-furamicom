@@ -427,9 +427,7 @@ int Bus::runDMA(uint8_t mask, int alignment) {
     if (alignment) {
         // Service HDMA at the end of global setup, before any channel starts.
         dma_transferring = false;
-        const int hdma_clocks = serviceDMAHDMA();
-        dma_clocks += hdma_clocks;
-        if (dma_pending) dma_clocks += advance((8 - hdma_clocks % 8) % 8);
+        dma_clocks += serviceDMAHDMA(true);
     }
     dma_transferring = true;
     for (int n = 0; n < 8; ++n) {
@@ -463,25 +461,25 @@ int Bus::runDMA(uint8_t mask, int alignment) {
     return dma_clocks + serviceDMAHDMA();
 }
 
-int Bus::serviceDMAHDMA() {
+int Bus::serviceDMAHDMA(bool during_dma_startup) {
     if (!hdma_request || (dma_transferring && h - hdma_request < kHDMADMARequestDelay)) return 0;
     const int point = hdma_request;
     hdma_request = 0;
-    if (point == kHDMASetupPoint) hdmaInit();
-    else hdmaLine();
+    if (point == kHDMASetupPoint) hdmaInit(during_dma_startup);
+    else hdmaLine(during_dma_startup);
     const int clocks = stall;
     stall = 0;
     return advance(clocks);
 }
 
-void Bus::hdmaInit() {
+void Bus::hdmaInit(bool bus_owned) {
     for (auto& c : channels) {
         c.finished = false;
         c.do_transfer = false;
     }
     if (!hdma_enable) return;
     dma_pending &= (uint8_t)~hdma_enable;
-    stall += 18;
+    stall += bus_owned ? 8 : 18;
     for (int n = 0; n < 8; ++n) {
         if (!(hdma_enable & (1 << n))) continue;
         DMAChannel& c = channels[n];
@@ -491,7 +489,7 @@ void Bus::hdmaInit() {
     }
 }
 
-void Bus::hdmaLine() {
+void Bus::hdmaLine(bool bus_owned) {
     if (!hdma_enable) return;
     uint8_t active = 0;
     for (int n = 0; n < 8; ++n) {
@@ -519,7 +517,7 @@ void Bus::hdmaLine() {
         c.do_transfer = c.line & 0x80;
         if ((c.line & 0x7F) == 0) hdmaReload(n);
     }
-    if (active) stall += 18;
+    if (active) stall += bus_owned ? 8 : 18;
 }
 
 void Bus::hdmaReload(int n) {
