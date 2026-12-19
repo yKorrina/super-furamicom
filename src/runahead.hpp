@@ -33,6 +33,7 @@ public:
     void settle(System& sys);
     // something replaced the console's state (load, reset): start over
     void forget();
+    void powerCycle(System& sys);
 
     int reruns() const { return rerun_count; }
 

@@ -70,3 +70,8 @@ void RunAhead::forget() {
         chain.pop_front();
     }
 }
+
+void RunAhead::powerCycle(System& sys) {
+    settle(sys);
+    sys.powerCycle();
+}
