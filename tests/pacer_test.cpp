@@ -220,13 +220,13 @@ void audio() {
     out.configure(48000, 1024);
     std::vector<int16_t> buf(256 * 2);
     // the emulator runs 0.25% slower than real time, like a 59.94 Hz display
-    const double produce_per_block = 256.0 * 32000.0 / 48000.0 * 0.9975;
+    const double produce_per_block = 256.0 * APU::kSampleRate / 48000.0 * 0.9975;
     double owed = 0.0;
     std::size_t low = 1u << 30, high = 0;
     for (int block = 0; block < 6000; ++block) {
         owed += produce_per_block;
-        const int64_t clocks = (int64_t)(owed * 21477272.0 / 32000.0);
-        owed -= clocks * 32000.0 / 21477272.0;
+        const int64_t clocks = (int64_t)(owed * 21477272.0 / APU::kSampleRate);
+        owed -= clocks * (double)APU::kSampleRate / 21477272.0;
         apu.addMasterClocks(clocks);
         apu.sync();
         out.render(apu, buf.data(), 256, 100);
@@ -251,9 +251,9 @@ void audioStall() {
     for (int block = 0; block < 3000; ++block) {
         // the emulator stops for a moment now and then
         const bool stalled = block >= 1000 && block < 1040;
-        if (!stalled) owed += 256.0 * 32000.0 / 48000.0;
-        const int64_t clocks = (int64_t)(owed * 21477272.0 / 32000.0);
-        owed -= clocks * 32000.0 / 21477272.0;
+        if (!stalled) owed += 256.0 * APU::kSampleRate / 48000.0;
+        const int64_t clocks = (int64_t)(owed * 21477272.0 / APU::kSampleRate);
+        owed -= clocks * (double)APU::kSampleRate / 21477272.0;
         apu.addMasterClocks(clocks);
         apu.sync();
         out.render(apu, buf.data(), 256, 100);
@@ -267,12 +267,12 @@ void audio24ms() {
     AudioOut out;
     out.configure(48000, 24 * APU::kSampleRate / 1000);
     std::vector<int16_t> buf(256 * 2);
-    const double produce_per_block = 256.0 * 32000.0 / 48000.0 * (60.0 / 60.0988);
+    const double produce_per_block = 256.0 * APU::kSampleRate / 48000.0 * (60.0 / 60.0988);
     double owed = 0.0;
     for (int block = 0; block < 4000; ++block) {
         owed += produce_per_block;
-        const int64_t clocks = (int64_t)(owed * 21477272.0 / 32000.0);
-        owed -= clocks * 32000.0 / 21477272.0;
+        const int64_t clocks = (int64_t)(owed * 21477272.0 / APU::kSampleRate);
+        owed -= clocks * (double)APU::kSampleRate / 21477272.0;
         apu.addMasterClocks(clocks);
         apu.sync();
         out.render(apu, buf.data(), 256, 100);

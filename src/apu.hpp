@@ -28,7 +28,7 @@ public:
 
 class APU : private SPC700Bus {
 public:
-    static constexpr int kSampleRate = 32000;
+    static constexpr int kSampleRate = 32040;
     static constexpr std::size_t kScopeSize = 1024;
 
     struct TimerState {
@@ -79,9 +79,9 @@ public:
     int peakLevel() const { return peak; }
 
 private:
-    // master clock (21.477 MHz) vs SMP clock (1.024 MHz)
+    // master clock vs SMP clock (32 cycles per DSP sample)
     static constexpr int64_t kMasterHz = 21477272;
-    static constexpr int64_t kSmpHz = 1024000;
+    static constexpr int64_t kSmpHz = kSampleRate * 32;
     static constexpr std::size_t kFifoFrames = 8192;
     static constexpr std::size_t kStageFrames = 64;
 
