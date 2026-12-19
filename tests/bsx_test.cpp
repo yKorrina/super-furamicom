@@ -136,6 +136,27 @@ static void testFlashPersistence() {
             return;
         }
         expect(sys->cart->flashData()[0x10] == 0xFF && sys->cart->flashData()[0] == 0xFF, "committed erase survives reload");
+        const auto expectPartialFlush = [&](const fs::path& blocked, const fs::path& writable) {
+            auto temp = blocked;
+            temp += ".tmp";
+            if (!fs::create_directory(temp, ec)) {
+                expect(false, "block one save output");
+                return;
+            }
+            const auto before = read(blocked);
+            const auto before_writable = read(writable);
+            expect(!sys->flushSave(), "a partial save reports failure");
+            expect(read(blocked) == before && read(writable) != before_writable,
+                   "a failed write does not prevent the other save");
+            fs::remove(temp, ec);
+            expect(sys->flushSave() && read(blocked) != before, "the failed write is retried");
+        };
+        command(0x10, 0x3C);
+        sys->cart->write(0x105010, 0xA5);
+        expectPartialFlush(sidecar, sram);
+        command(0x20, 0xD0);
+        sys->cart->write(0x105010, 0x5A);
+        expectPartialFlush(sram, sidecar);
         auto different = original;
         different[0x10] = 0xA5;
         if (!write(pack, different) || !sys->load(pack.string(), error)) {

@@ -121,17 +121,23 @@ void System::runFrame() {
 bool System::flushSave() {
     if (!cart) return false;
     bool saved = false;
-    if (hasFlashPack() && cart->flashData() != saved_flash && cart->writeFlashSave(flash_save_path)) {
-        saved_flash = cart->flashData();
-        saved = true;
+    bool failed = false;
+    if (hasFlashPack() && cart->flashData() != saved_flash) {
+        if (cart->writeFlashSave(flash_save_path)) {
+            saved_flash = cart->flashData();
+            saved = true;
+        } else {
+            failed = true;
+        }
     }
     // a clock set by the game counts as a change too
-    if (cart->hasBattery() && (cart->saveRAM() != saved_copy || cart->clockOffset() != saved_clock) && cart->writeSave(save_path)) {
+    if (cart->hasBattery() && (cart->saveRAM() != saved_copy || cart->clockOffset() != saved_clock)) {
+        if (!cart->writeSave(save_path)) return false;
         saved_copy = cart->saveRAM();
         saved_clock = cart->clockOffset();
         saved = true;
     }
-    return saved;
+    return saved && !failed;
 }
 
 bool System::cpuLost() {
