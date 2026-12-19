@@ -199,10 +199,6 @@ int runHeadless(const Headless& h) {
     crt::Filter crt_filter;
     std::vector<uint32_t> crt_picture;
     const auto crt_params = crt::presetParams(h.crt_preset);
-    if (h.crt) {
-        decoder.saturation = crt_params.saturation;
-        decoder.noise = crt_params.noise;
-    }
     FILE* signal_file = h.signal.empty() ? nullptr : std::fopen(h.signal.c_str(), "wb");
     const int video_out = h.video_out >= 0 ? h.video_out : (signal_file ? 3 : -1);
     const auto analogFrame = [&](bool decode_picture) {
